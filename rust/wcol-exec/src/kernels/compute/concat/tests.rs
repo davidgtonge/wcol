@@ -1,4 +1,4 @@
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType};
 use wcol_data::{DictEntries, DictRef, FloatValues, IntValues};
 
 use super::*;
@@ -8,9 +8,8 @@ use crate::program::compute::{ColumnExpr, Computed, Value};
 
 /// A text column 0, an INT32 column 1, a text column 2 of dictionary ids and an INT64 one 3.
 fn catalog() -> Vec<CatalogColumn> {
-    let column = |kind, physical| CatalogColumn {
+    let column = |physical| CatalogColumn {
         name: String::new(),
-        kind,
         physical,
         type_length: 0,
         logical: Logical::None,
@@ -19,10 +18,10 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column(ColumnKind::Text, PhysicalType::ByteArray),
-        column(ColumnKind::Number, PhysicalType::Int32),
-        column(ColumnKind::Text, PhysicalType::ByteArray),
-        column(ColumnKind::Number, PhysicalType::Int64),
+        column(PhysicalType::ByteArray),
+        column(PhysicalType::Int32),
+        column(PhysicalType::ByteArray),
+        column(PhysicalType::Int64),
     ]
 }
 
@@ -36,25 +35,21 @@ fn parts_join_as_duckdb_writes_them() {
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I32(&[0, -7, i32::MAX, 5, i32::MIN]),
-            nulls: &[1, 1, 1, 1, 1],
+            present: &[1, 1, 1, 1, 1],
         },
         WcolColumn::DictId {
             column: 2,
             ids: &[1, 0, 1, 9, 0],
-            nulls: &[1, 1, 1, 0, 1],
+            present: &[1, 1, 1, 0, 1],
             dictionary: DictRef::Shared(&words),
         },
         WcolColumn::I64 {
             column: 3,
             values: IntValues::I64(&[i64::MIN, 10, 0, 0, -1]),
-            nulls: &[1, 1, 0, 1, 1],
+            present: &[1, 1, 0, 1, 1],
         },
     ];
-    let batch = WcolBatch {
-        row_count: 5,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(5, 0, &columns).unwrap();
     let exprs = [
         Computed {
             id: 4,
@@ -113,20 +108,16 @@ fn a_pair_of_floats_joins_by_its_bytes() {
         WcolColumn::F64 {
             column: 0,
             values: FloatValues::F32(&[1.5, -0.0, 3.0]),
-            nulls: &[1, 1, 0],
+            present: &[1, 1, 0],
         },
         WcolColumn::DictId {
             column: 1,
             ids: &[1, 0, 1],
-            nulls: &[1, 1, 1],
+            present: &[1, 1, 1],
             dictionary: DictRef::Shared(&doubles),
         },
     ];
-    let batch = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(3, 0, &columns).unwrap();
     let pair = Computed {
         id: 4,
         expr: ColumnExpr::Concat { parts: vec![0, 1] },
@@ -134,10 +125,10 @@ fn a_pair_of_floats_joins_by_its_bytes() {
     let mut computing = Computing::open(&[pair], &catalog(), |id| id < 4, limits(3)).unwrap();
     computing.fill(&batch, None).unwrap();
     let written = computing.with(&batch, |lent| {
-        let WcolColumn::Utf8 { bytes, nulls, .. } = lent.columns[2] else {
+        let WcolColumn::Utf8 { bytes, present, .. } = lent.columns[2] else {
             panic!("pairs are text");
         };
-        Ok((bytes[..32].to_vec(), nulls.to_vec()))
+        Ok((bytes[..32].to_vec(), present.to_vec()))
     });
     let pairs = [1.5, 0.1, -0.0, 0.0].map(f64::to_le_bytes).concat();
     assert_eq!(written.unwrap(), (pairs, vec![1, 1, 0]));
@@ -159,16 +150,12 @@ fn an_integer_writes_its_decimal_digits() {
 #[test]
 fn a_batch_past_its_bound_fails() {
     let columns = [text_column(0, &[0, 3, 6], b"abcdef", &[1, 1])];
-    let batch = WcolBatch {
-        row_count: 2,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(2, 0, &columns).unwrap();
     let mut concat = Concat::new(&[0, 0], 2, 12);
-    let mut nulls = [0; 2];
-    concat.compute(9, &batch, None, &mut nulls).unwrap();
+    let mut present = [0; 2];
+    concat.compute(9, &batch, None, &mut present).unwrap();
     assert_eq!(concat.bytes.capacity(), 12);
     let mut concat = Concat::new(&[0, 0, 0], 2, 12);
-    let failed = concat.compute(9, &batch, None, &mut nulls).unwrap_err();
+    let failed = concat.compute(9, &batch, None, &mut present).unwrap_err();
     assert!(failed.as_str().contains("18 bytes"), "{failed}");
 }

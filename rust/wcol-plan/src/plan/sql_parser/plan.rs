@@ -6,7 +6,7 @@ use std::ops::Range;
 use super::fold;
 use super::inline::has_window;
 use super::walk::{visit_all, visit_mut};
-use super::{Expr, OrderItem, Query, Reads, SelectItem};
+use super::{is_with_schema, Expr, OrderItem, Query, Reads, SelectItem};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_data::catalog::{ColumnKind, PhysicalType, MAX_GROUP_KEYS};
 use wcol_exec::program::result_columns::Print;
@@ -31,6 +31,9 @@ mod pattern;
 #[cfg(feature = "iceberg")]
 mod read_filters;
 mod scaled;
+mod single;
+mod to_decimal;
+mod truth;
 #[cfg(test)]
 mod typed_tests;
 mod window;
@@ -41,14 +44,20 @@ use filter::collect_filters;
 use guard::Rows;
 use output::{group_items, row_items};
 use scaled::Groups;
+use single::round_beside_singles;
 
 pub(super) use aggregate::has_aggregate;
+pub use columns::{null_print, null_type};
 pub(super) use day::field as date_field;
 pub use decimal::NumberKind;
 pub(super) use exact::{exact_number, timestamp, Exact};
-pub(super) use interval::{moved, unit as interval_unit, Interval, DAY as MICROS_PER_DAY};
+pub(super) use interval::{
+    moved, unit as interval_unit, written as interval, Interval, DAY as MICROS_PER_DAY,
+};
 pub(super) use literal::expr_to_literal;
-pub(super) use output::output_name;
+pub(super) use output::{output_name, unfiltered};
+#[cfg(feature = "trino")]
+pub(super) use pattern::whole_text;
 #[cfg(feature = "iceberg")]
 pub use read_filters::read_filters;
 pub(super) use scaled::literal as decimal_literal;
@@ -95,6 +104,9 @@ pub struct Column<'a> {
     pub print: Print,
     /// In a join, the name of the side whose column it is ([`super::Reads::Join`]).
     pub side: Option<&'a str>,
+    /// Whether WCOL reads its type. If not, a query that reads it is refused by that type once
+    /// it is planned, so no refusal here may say what the column holds.
+    pub read: bool,
 }
 
 /// One result column, in `SELECT` order.
@@ -103,8 +115,8 @@ pub struct OutputItem {
     pub name: String,
     pub source: OutputSource,
     pub print: Print,
-    /// What DuckDB computes it as, where it is a number.
-    pub number: NumberKind,
+    /// What DuckDB computes it as: `None` of a text.
+    pub number: Option<NumberKind>,
 }
 
 /// Where one result column comes from.
@@ -124,6 +136,9 @@ pub enum PlanError {
     /// As [`Self::Unsupported`], with why this query's own text is: what its pattern has that the
     /// scan does not run.
     UnsupportedFor(&'static str, Box<str>),
+    /// An aggregate of numbers, of a value that is none. Boxed, as every frame of the planner's
+    /// recursion has room for an error.
+    NotNumbers(Box<NotNumbers>),
     /// A name no column of what the query reads has.
     UnknownColumn(Box<str>),
     TextForNumber,
@@ -142,15 +157,39 @@ pub enum PlanError {
     Bug(&'static str),
 }
 
+/// An `aggregate` that needs numbers, the `value` it is of, each as the query wrote it, and what
+/// the value is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotNumbers {
+    pub(super) aggregate: String,
+    pub(super) value: String,
+    pub(super) is: &'static str,
+}
+
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported(what) => write!(f, "unsupported sql: {what}"),
             Self::UnsupportedFor(what, why) => write!(f, "unsupported sql: {what}: {why}"),
+            Self::NotNumbers(why) => {
+                let NotNumbers {
+                    aggregate,
+                    value,
+                    is,
+                } = why.as_ref();
+                write!(
+                    f,
+                    "unsupported sql: {aggregate} needs numbers, and {value} is {is}"
+                )
+            }
             Self::UnknownColumn(what) => write!(f, "unknown column \"{what}\""),
             Self::TextForNumber => f.write_str("a text literal is compared with a numeric column"),
             Self::NumberForText => f.write_str("a number literal is compared with a text column"),
             Self::LiteralType(what) => write!(f, "a literal is not of its column's type: {what}"),
+            // With its schema's, it has its quotes.
+            Self::UnknownTable(what) if is_with_schema(what) => {
+                write!(f, "the query reads no table named {what}")
+            }
             Self::UnknownTable(what) => write!(f, "the query reads no table named \"{what}\""),
             Self::AmbiguousColumn { name, could_be } => {
                 write!(f, "column \"{name}\" is ambiguous: it could be {could_be}")
@@ -212,7 +251,8 @@ pub fn plan_query(
     plan_lowered(query, &written, columns)
 }
 
-/// `query`, each of its names that only `columns` settle ([`Expr::ColumnOr`]) settled.
+/// `query`, what only `columns` settle settled: its names ([`Expr::ColumnOr`]), and then each
+/// literal beside a FLOAT.
 fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
     let mut settle = |expr: &mut Expr<'a>| {
         while let Expr::ColumnOr { column, otherwise } = expr {
@@ -224,13 +264,19 @@ fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
         }
         true
     };
-    visit_all(&mut query, &mut settle);
+    visit_clauses(&mut query, &mut settle);
+    visit_clauses(&mut query, &mut round_beside_singles(columns));
+    query
+}
+
+/// Visits each expression of `query`, its JOIN's ON among them.
+fn visit_clauses<'a>(query: &mut Query<'a>, visit: &mut impl FnMut(&mut Expr<'a>) -> bool) {
+    visit_all(query, visit);
     if let Reads::Join(join) = &mut query.from {
         if let Some(on) = &mut join.on {
-            visit_mut(on, &mut settle);
+            visit_mut(on, visit);
         }
     }
-    query
 }
 
 /// [`plan_query`] of a query of one table in the forms [`super::inline`] gives, whose result columns
@@ -272,7 +318,7 @@ pub fn plan_lowered_join<'a>(
     let mut cols = Columns::new(columns);
     let on = match &query.from {
         Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
-        Reads::Table(_) => JoinOn::default(),
+        Reads::Table(_) | Reads::Made(_) => JoinOn::default(),
     };
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
@@ -384,9 +430,9 @@ fn plan_groups(
         let source = source(operand).ok_or(PlanError::Unsupported(
             "selected column is neither a key nor an aggregate",
         ))?;
-        sources.push((source, groups.print(source, cols)));
+        sources.push(source);
     }
-    let output = group_items(&query.select, written, sources, cols);
+    let output = group_items(&query.select, written, &sources, &groups, cols);
     Ok((Body::Aggregate(groups.agg), sort, output))
 }
 
@@ -477,10 +523,7 @@ fn order_columns(
 fn sort_key(target: SortTarget, item: &OrderItem<'_>) -> SortKey {
     SortKey {
         target,
-        order: KeyOrder {
-            descending: item.desc,
-            nulls_first: item.nulls_first,
-        },
+        order: item.order,
     }
 }
 
@@ -495,7 +538,7 @@ fn scanned(plan: &WcolLogicalPlan, on: &JoinOn, columns: usize) -> Vec<u32> {
     match &plan.body {
         Body::Aggregate(agg) => {
             scanned.extend(&agg.group_by);
-            scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
+            scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column()));
         }
         Body::Rows { project, windows } => {
             scanned.extend(project.iter().flatten());
@@ -591,7 +634,11 @@ fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
             left,
             right,
         } => (left, right, false),
-        Expr::NotDistinct { left, right } => (left, right, true),
+        Expr::Distinct {
+            left,
+            right,
+            negated: true,
+        } => (left, right, true),
         _ => return None,
     };
     let column = |expr: &Expr<'_>| {
@@ -599,7 +646,8 @@ fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
         Some((id, cols.table.get(id as usize)?))
     };
     let ((left, a), (right, b)) = (column(left)?, column(right)?);
-    let alike = (a.kind, a.print) == (b.kind, b.print);
+    let stored = a.print.is_stored() && b.print.is_stored();
+    let alike = a.kind == b.kind && (stored || a.print == b.print);
     (a.side != b.side && alike).then_some(OnKey {
         columns: [left, right],
         null_safe,

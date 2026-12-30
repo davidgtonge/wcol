@@ -61,7 +61,7 @@ impl Asked {
         let run = move || {
             let (query, first) = match &self {
                 Self::Query(query) => (query, None),
-                Self::Planned(planned) => (&planned.query, Some(&planned.first)),
+                Self::Planned(planned) => (&planned.query, planned.first.as_ref()),
             };
             query.rows_from(first, threads, &stopped, |columns, ahead| {
                 let gone = || WcolError::from("an answer's reader is gone");

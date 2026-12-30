@@ -14,12 +14,11 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use wcol_parquet::codec::Decompressor;
-use wcol_parquet::decode;
-use wcol_parquet::encoding;
-use wcol_parquet::encoding::Physical;
-use wcol_parquet::page;
-use wcol_parquet::page::Kind;
+use wcol_parquet::internals::codec::Decompressor;
+use wcol_parquet::internals::encoding;
+use wcol_parquet::internals::page;
+use wcol_parquet::internals::page::Kind;
+use wcol_parquet::Physical;
 
 fn main() {
     let path = std::env::args()
@@ -110,7 +109,7 @@ fn main() {
         let mut bytes = 0usize;
         for &(n, ref page) in &pages {
             let mut at = 0;
-            decode::plain::byte_arrays(page, &mut at, page.len(), n as usize, |s| {
+            encoding::plain_byte_arrays(page, &mut at, page.len(), n as usize, |s| {
                 bytes += s.len();
             })
             .unwrap();

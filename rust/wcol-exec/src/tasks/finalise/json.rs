@@ -12,6 +12,7 @@ use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
+use crate::kernels::print_time::{write_date, write_time_of_day, write_timestamp};
 use crate::program::result_columns::{Print, ResultColumn};
 
 /// `{"columns":[..],"rows":[[..],..]}`, written as rows arrive. With a row cap above zero, at
@@ -73,8 +74,7 @@ impl JsonRows {
                     .ok_or_else(|| format!("rows have no column {}", result.column).into())
             })
             .collect::<WcolResult<Vec<_>>>()?;
-        let mask = batch.effective_selection_mask();
-        for row in (from..view.row_count).filter(|&row| mask.is_selected(row)) {
+        for row in from..view.row_count {
             if self.left == 0 {
                 self.truncated = true;
                 return Ok(view.row_count);
@@ -238,7 +238,7 @@ fn write_cell(
 /// One value, printed as `print` says.
 pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<()> {
     match (print, value) {
-        (Print::Plain, Entry::Int(value)) => write_i64(out, value),
+        (Print::Plain | Print::Boolean, Entry::Int(value)) => write_i64(out, value),
         (Print::Plain, Entry::Float(value)) => write_f64(out, value),
         (Print::Plain, Entry::Bytes(bytes)) => write_json_string(out, bytes),
         (Print::Decimal { scale }, Entry::Int(value)) => {
@@ -273,14 +273,8 @@ pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResu
             out.push('"');
         }
         (Print::Timestamp { unit, utc }, Entry::Int(value)) => {
-            let per_day = ticks_per_day(unit);
             out.push('"');
-            write_date(out, value.div_euclid(per_day));
-            out.push(' ');
-            write_time_of_day(out, value.rem_euclid(per_day), unit);
-            if utc {
-                out.push_str("+00");
-            }
+            write_timestamp(out, value, unit, utc);
             out.push('"');
         }
         (Print::Uuid, Entry::Bytes(bytes)) if bytes.len() == 16 => {
@@ -339,33 +333,6 @@ fn write_decimal(
     }
     if quoted {
         out.push('"');
-    }
-}
-
-/// `YYYY-MM-DD`, `days` after 1970-01-01, and as DuckDB prints a year before 1, its count back
-/// from 1 BC and ` (BC)`.
-fn write_date(out: &mut String, days: i64) {
-    let (year, month, day) = wcol_data::date::civil_from_days(days);
-    let (year, era) = if year < 1 {
-        (1 - year, " (BC)")
-    } else {
-        (year, "")
-    };
-    let _ = write!(out, "{year:04}-{month:02}-{day:02}{era}");
-}
-
-/// `HH:MM:SS`, then the fraction of a second without its trailing zeros, of `value`, a time
-/// of day in `unit`.
-fn write_time_of_day(out: &mut String, value: i64, unit: TimeUnit) {
-    let per_second = 10i64.pow(u32::from(unit.digits()));
-    let (seconds, fraction) = (value.div_euclid(per_second), value.rem_euclid(per_second));
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    let _ = write!(out, "{hours:02}:{minutes:02}:{seconds:02}");
-    if fraction > 0 {
-        let digits = usize::from(unit.digits());
-        let _ = write!(out, ".{fraction:0digits$}");
-        // The fraction is not zero, so only its own trailing zeros go.
-        out.truncate(out.trim_end_matches('0').len());
     }
 }
 

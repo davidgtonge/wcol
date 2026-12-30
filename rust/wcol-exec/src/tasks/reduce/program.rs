@@ -10,11 +10,9 @@ use crate::program::types::AggExpr;
 use wcol_aggregate::{CountBound, Cut};
 use wcol_data::catalog::CatalogColumn;
 
-/// The body's first byte, which its layout's every change bumps: a host refuses a program of a
-/// planner that lays it out otherwise.
-const REDUCER_WIRE_VERSION: u8 = 1;
+pub(super) const REDUCER_WIRE_VERSION: u8 = 2;
 
-/// The body of a hash reducer program, after its opcode, as [`decode_hash_reducer_program`]
+/// The body of a hash reducer program, after its version, as [`decode_hash_reducer_program`]
 /// reads it: the same for both reducers.
 pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>) {
     let HashReducerProgram {
@@ -30,7 +28,6 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         spill,
         emit_aggregates,
     } = program;
-    out.push(REDUCER_WIRE_VERSION);
     push_u32(out, *producer_count);
     encode_schema_inputs(out, catalog, group_by, aggregates);
     push_u64(out, *skip);

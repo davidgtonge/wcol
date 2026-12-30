@@ -5,7 +5,9 @@ use std::mem;
 use std::ops::Range;
 
 use crate::batch::emptied_views;
-use crate::dictionary_frame::{dictionary_chunk, write_dictionary_chunk, ScopedColumn};
+use crate::dictionary_frame::{
+    chunks_hold, dictionary_chunk, write_dictionary_chunk, ScopedColumn,
+};
 use crate::error::{ErrorClass, WcolError, WcolResult};
 use crate::projection::{
     max_rows_for_body_budget, projection_body_byte_len, write_projection, FrameSizes,
@@ -53,7 +55,9 @@ pub enum SendDictionaries {
     /// Whole, once a run of its scope, but only after the run has sent as many of its rows as
     /// it has entries: until then those rows go as plain values. A filtered or limited stream
     /// (a late read-back keeps one row of a row group) never ships a dictionary it barely uses,
-    /// and a full scan sends at most twice the bytes of the cheaper choice.
+    /// and a full scan sends at most twice the bytes of the cheaper choice. One with an entry no
+    /// frame holds is not sent: its rows go as plain values, and only one that has that entry is
+    /// refused.
     Whole,
     /// Only the entries its rows reference, appended as chunks. A partition holds about 1/N of
     /// the scan's rows: sending each scan dictionary whole to every reducer moved ~216 MB of URL
@@ -78,6 +82,8 @@ pub(super) enum Sent {
     PlainRows(usize),
     /// So many of its dictionary's entries.
     Entries(usize),
+    /// What came before an entry no frame holds: every row from there goes as plain values.
+    NoMoreEntries,
 }
 
 impl SentDictionaries {
@@ -200,7 +206,9 @@ impl RowBatchWcsEgress {
             Ok(())
         };
         let rows = match &mut self.dictionaries {
-            SentDictionaries::Whole(columns) => send_whole(columns, batch, &mut self.views, stage)?,
+            SentDictionaries::Whole(columns) => {
+                send_whole(columns, batch, payload, &mut self.views, stage)?
+            }
             SentDictionaries::Referenced(columns) => send_referenced(columns, batch, stage)?,
         };
         self.staged.push_back(Staged::Rows { rows, next_row: 0 });
@@ -302,13 +310,13 @@ impl RowBatchWcsEgress {
                 (FRAME_DATA_BATCH, self.partition, done)
             }
         };
-        wcs::write_header(
-            header,
+        let of = Header {
             frame_type,
-            self.next_sequence,
             partition,
-            next.payload,
-        );
+            payload: next.payload,
+            sequence: self.next_sequence,
+        };
+        wcs::write_header(header, of);
         self.next_sequence = self.next_sequence.wrapping_add(1);
         self.next = None;
         if done {
@@ -343,10 +351,12 @@ impl RowBatchWcsEgress {
 
 /// `batch`'s rows to write once `stage` has each of its dictionaries that pays, from its first
 /// entry not sent: the columns of the others as plain values, and those as they are, since a
-/// dictionary sent whole has the scan's numbers.
+/// dictionary sent whole has the scan's numbers. Its entries are asked once, before they are
+/// sent, whether `max_payload` holds each.
 fn send_whole(
     columns: &mut HashMap<u32, Sent>,
     mut batch: OwnedWcolBatch,
+    max_payload: usize,
     views: &mut Vec<WcolColumn<'static>>,
     mut stage: impl FnMut(StagedDictionary) -> WcolResult<()>,
 ) -> WcolResult<StreamRows> {
@@ -369,11 +379,20 @@ fn send_whole(
                 plain.push(column);
                 continue;
             }
+            Sent::NoMoreEntries => {
+                plain.push(column);
+                continue;
+            }
             Sent::Entries(entries) if *entries >= count => continue,
             // It goes even with no entries: the receiver decodes ids against it.
             Sent::PlainRows(_) => 0,
             Sent::Entries(entries) => *entries,
         };
+        if !chunks_hold(dictionary.as_entries(), next_entry, max_payload) {
+            *sent = Sent::NoMoreEntries;
+            plain.push(column);
+            continue;
+        }
         stage(StagedDictionary {
             of: ScopedColumn { scope, column },
             dictionary: dictionary.keep(),
@@ -397,14 +416,14 @@ fn send_referenced(
     mut stage: impl FnMut(StagedDictionary) -> WcolResult<()>,
 ) -> WcolResult<StreamRows> {
     let scope = batch.dict_scope();
-    batch.remap_dict_ids(|column, ids, nulls, dictionary| {
+    batch.remap_dict_ids(|column, ids, present, dictionary| {
         // The receiver decodes ids against the column's dictionary, so its first rows of the
         // scope bring one, even with no entries.
         let first = !columns.contains_key(&column);
         let local = columns.entry(column).or_default();
         let base = local.len();
         let mut added = Vec::new();
-        for (id, &present) in ids.iter_mut().zip(nulls) {
+        for (id, &present) in ids.iter_mut().zip(present) {
             // A null row's id is never read: it goes as 0, in range or not.
             *id = match present {
                 0 => 0,

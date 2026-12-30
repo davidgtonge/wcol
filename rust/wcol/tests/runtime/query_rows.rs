@@ -2,6 +2,9 @@
 //! their columns' types say, and each column holds what its type, given before the first row, says
 //! it does.
 
+#[path = "../common/temp.rs"]
+mod temp;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::PathBuf;
@@ -10,24 +13,26 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
+use temp::TempPath;
 use wcol::native_job::footer;
 use wcol::query::{Batch, Column, Limits, Planned, Query, Table, Tables};
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn, OwnedData};
+use wcol_data::{holds_null, DictEntries, Entry, FloatVec, OwnedColumn, OwnedData, OwnedWcolBatch};
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::tasks::finalise::json::write_value;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_host::run_native::{Executor, Order, Threads};
+use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::ResultType;
 
 /// One, so that of rows that tie, a query's two runs keep the same.
 const THREADS: usize = 1;
-const LIMITS: Limits = Limits {
-    scans: 2,
-    memory: 1 << 30,
-};
+const LIMITS: Limits = Limits::new(2, 1 << 30);
 const HITS: &str = "data/hits_subset_500k.parquet";
+const ORDERS: &str = "tests/fixtures/features/orders.parquet";
 const DECIMALS: &str = "tests/fixtures/features/decimals.parquet";
+const BIGINTS: &str = "tests/fixtures/limits/duckdb_limits.parquet";
 /// Two hundred rows of hits, every column in dictionary ids, no page compressed.
 const UNCOMPRESSED: &str = "tests/fixtures/features/codec_uncompressed.parquet";
 
@@ -37,21 +42,12 @@ fn root() -> PathBuf {
 
 /// Table `name` of `files` under the repository's root.
 fn table(name: &str, files: &[&str]) -> Table {
-    Table {
-        name: name.into(),
-        files: files.iter().map(|file| root().join(file)).collect(),
-        types: Vec::new(),
-        uncut: false,
-    }
+    Table::new(name, files.iter().map(|file| root().join(file)).collect())
 }
 
 /// `sql` over `tables`.
 fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
-    Ok(Query {
-        tables: Arc::new(Tables::open(tables)?),
-        sql: sql.into(),
-        limits: LIMITS,
-    })
+    Ok(Query::new(Arc::new(Tables::open(tables)?), sql, LIMITS))
 }
 
 /// `sql` over table `hits`, one file.
@@ -157,7 +153,7 @@ fn entry(column: &OwnedColumn, row: usize) -> Option<Entry<'_>> {
         }
         OwnedData::DictId { .. } => panic!("a dictionary's ids"),
     };
-    (column.nulls[row] != 0).then_some(entry)
+    (column.present[row] != 0).then_some(entry)
 }
 
 fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
@@ -175,7 +171,7 @@ fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
 
 /// Whether `rows` values are of `ty`.
 fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
-    let nulls = &column.nulls;
+    let present = &column.present;
     match &column.data {
         OwnedData::I64(values) => {
             let (least, most) = match ty {
@@ -190,12 +186,12 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
                 // Only where no row has a value.
                 _ => (1, 0),
             };
-            let mut held = nulls.iter().zip(values.view().iter());
-            nulls.len() == rows
+            let mut held = present.iter().zip(values.view().iter());
+            present.len() == rows
                 && held.all(|(valid, value)| *valid == 0 || (least..=most).contains(&value))
         }
         OwnedData::F64(_) => {
-            matches!(ty, ResultType::Float32 | ResultType::Float64) && nulls.len() == rows
+            matches!(ty, ResultType::Float32 | ResultType::Float64) && present.len() == rows
         }
         OwnedData::Utf8 { offsets, .. } => {
             let text = match ty {
@@ -204,11 +200,11 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
                 | ResultType::IntegerSum
                 | ResultType::Decimal { .. } => true,
                 ResultType::Uuid => {
-                    holds_null(nulls) || offsets.windows(2).all(|w| w[1] - w[0] == 16)
+                    holds_null(present) || offsets.windows(2).all(|w| w[1] - w[0] == 16)
                 }
                 _ => false,
             };
-            text && nulls.len() == rows && offsets.len() == rows + 1
+            text && present.len() == rows && offsets.len() == rows + 1
         }
         OwnedData::DictId { .. } => false,
     }
@@ -237,7 +233,7 @@ fn run(asked: &Asked) -> Ended {
     if let Some(odd) = odd {
         return Wrong(format!("a value that is not of {odd}"));
     }
-    let planned = match query.planned() {
+    let planned = match query.planned(Threads::new(2)) {
         Ok(planned) => Arc::new(planned),
         Err(why) => return Wrong(format!("not planned: {why}")),
     };
@@ -337,14 +333,67 @@ fn a_value_beside_an_empty_subquery_is_of_its_columns_type() {
     }
 }
 
+/// An answer's columns are of one type whether a subquery of it has a value, has NULL or has no
+/// row.
+#[test]
+fn an_answers_types_do_not_depend_on_a_subquerys_rows() {
+    let columns = "id customer status day created_at seen_at sent_ms gift amount";
+    let ordered = columns.split(' ').map(|value| (ORDERS, value));
+    let decimals = ["m", "r * 2", "w", "x", "FLOOR(x)", "id"].map(|value| (DECIMALS, value));
+    for (file, value) in ordered.chain(decimals) {
+        let greatest = format!("(SELECT MAX({value}) FROM hits WHERE id < BOUND)");
+        let one = format!("(SELECT {value} FROM hits WHERE id = BOUND - 1)");
+        for sql in [
+            format!("SELECT id, {greatest} AS v FROM hits LIMIT 1"),
+            format!("SELECT id, {one} AS v FROM hits LIMIT 1"),
+            format!("SELECT id, COALESCE({greatest}, {one}) AS v FROM hits LIMIT 1"),
+            format!("SELECT COUNT(*) AS n, {greatest} AS v FROM hits"),
+            format!("SELECT {greatest} AS v"),
+            format!("SELECT {one} AS v"),
+        ] {
+            let [some, none] = [2, 0].map(|bound| {
+                let sql = sql.replace("BOUND", &bound.to_string());
+                let (columns, _, odd) = rows(&open(file, &sql).unwrap()).unwrap();
+                assert_eq!(odd, None, "{sql}");
+                columns.last().unwrap().ty
+            });
+            assert_eq!(some, none, "{sql}");
+            let boolean = some.print() == Print::Boolean;
+            assert_eq!(boolean, value == "gift", "{sql}");
+        }
+    }
+}
+
 /// Its digits are not known where only a double holds it, as the message says.
 #[test]
-fn a_subquerys_decimal_past_64_bits_is_refused_but_as_a_double() {
-    let past = "NULLIF(id, 1) + (SELECT SUM(big) * 1.00001 FROM hits)";
-    let refused = rows(&open(DECIMALS, &format!("SELECT {past} FROM hits")).unwrap());
-    assert_eq!(refused.unwrap_err().class(), ErrorClass::Refused);
-    let double = format!("SELECT CAST({past} AS DOUBLE) AS v FROM hits");
-    assert_eq!(rows(&open(DECIMALS, &double).unwrap()).unwrap().2, None);
+fn a_subquerys_number_past_64_bits_is_refused_but_as_a_double() {
+    let decimal = "NULLIF(id, 1) + (SELECT SUM(big) * 1.00001 FROM hits)";
+    let integer = "1 + (SELECT SUM(b) FROM hits WHERE b > 0)";
+    for (file, past) in [(DECIMALS, decimal), (BIGINTS, integer)] {
+        let refused = rows(&open(file, &format!("SELECT {past} FROM hits")).unwrap());
+        assert_eq!(refused.unwrap_err().class(), ErrorClass::Refused);
+        let double = format!("SELECT CAST({past} AS DOUBLE) AS v FROM hits");
+        assert_eq!(rows(&open(file, &double).unwrap()).unwrap().2, None);
+    }
+}
+
+/// An integer SUM past 64 bits that a subquery gives is a column of the answer by its digits.
+#[test]
+fn a_subquerys_sum_past_64_bits_is_a_column_by_its_digits() {
+    let sum = "SELECT SUM(b) FROM hits WHERE b > 0";
+    let whole = rows(&open(BIGINTS, sum).unwrap()).unwrap().1;
+    for sql in [
+        format!("SELECT ({sum}) AS v FROM hits LIMIT 1"),
+        format!("SELECT ({sum}) AS v"),
+    ] {
+        let (columns, given, odd) = rows(&open(BIGINTS, &sql).unwrap()).unwrap();
+        assert_eq!(
+            (columns[0].ty, odd),
+            (ResultType::IntegerSum, None),
+            "{sql}"
+        );
+        assert_eq!(given, whole, "{sql}");
+    }
 }
 
 const EVERY_ROW: &str = "SELECT WatchID, URL FROM hits";
@@ -564,4 +613,52 @@ fn a_table_is_all_its_files() {
     let missing = sum(&[tiny, "none.parquet"]).unwrap_err();
     assert_eq!(missing.class(), ErrorClass::BadInput);
     assert!(missing.as_str().contains("none.parquet: "), "{missing}");
+}
+
+/// A text no frame holds is refused where a row the query keeps has it, by the scan that would
+/// send it, and nowhere else: a dictionary that has one goes as its rows' values.
+#[test]
+fn a_dictionarys_text_too_long_to_send_is_refused_only_where_a_row_has_it() {
+    let long = "x".repeat(70_000);
+    let texts = ["one", "two", &long];
+    let ids = Vec::from_iter((0..5_000).map(|row| if row == 777 { 2 } else { row % 2 }));
+    let present = vec![1; ids.len()];
+    let column = OwnedColumn::dict_id(0, ids, present, DictEntries::byte_arrays(&texts));
+    let schema = ParquetSinkColumn {
+        name: "s".into(),
+        optional: false,
+        physical: PhysicalType::ByteArray,
+        type_length: 0,
+        logical: Logical::String,
+        field_id: None,
+    };
+    let mut encode =
+        ParquetEncode::open_typed(vec![schema], ParquetEncodeConfig::default()).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![column]).unwrap();
+    encode.push_rows(&batch).unwrap();
+    encode.finish_file().unwrap();
+    let mut file = Vec::new();
+    encode.take_output(&mut file);
+    let path = TempPath::new("long-text.parquet");
+    std::fs::write(&path, file).unwrap();
+    let query = |sql: &str| query(vec![table("t", &[path.to_str().unwrap()])], sql).unwrap();
+
+    let kept = query("SELECT s FROM t WHERE length(s) < 10");
+    let texts = (0..5_000)
+        .filter(|row| row != &777)
+        .map(|row| texts[row % 2]);
+    let texts = Vec::from_iter(texts.map(|text| serde_json::json!([text])));
+    assert_eq!(json(&kept).unwrap()["rows"], Value::Array(texts.clone()));
+    assert_eq!(rows(&kept).unwrap().1, texts);
+
+    let all = query("SELECT s FROM t");
+    for refused in [json(&all).unwrap_err(), rows(&all).unwrap_err()] {
+        assert_eq!(refused.class(), ErrorClass::Refused, "{refused}");
+        let said = refused.as_str();
+        assert!(
+            said.contains(": a row takes 70044 bytes, more than the "),
+            "{said}"
+        );
+        assert!(said.ends_with(" WCOL can send in one frame"), "{said}");
+    }
 }

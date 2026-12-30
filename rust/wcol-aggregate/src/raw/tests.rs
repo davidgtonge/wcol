@@ -2,7 +2,7 @@ use super::*;
 use crate::columns::{Columns, Layout, Widths};
 use crate::frame::{self, DecodeError, RawRows};
 use crate::pack::Packing;
-use crate::schema::{Proofs, Schema};
+use crate::schema::{AggKind, KeyKind, Proofs, Schema};
 use crate::testutil::{runs_of, spec, NO_GROUP};
 
 type Edit = Box<dyn Fn(&mut Vec<u8>)>;
@@ -273,16 +273,16 @@ fn malformed_inputs_are_refused() {
 /// INT32 columns.
 fn q32() -> Schema {
     let specs = vec![
-        spec(0, Agg::Count),
-        spec(2, Agg::SumInt),
-        spec(3, Agg::SumInt),
+        spec(AggKind::CountStar, Agg::Count),
+        spec(AggKind::Sum, Agg::SumInt),
+        spec(AggKind::Avg, Agg::SumInt),
     ];
     let proofs = Proofs {
         key_widths: vec![8, 4],
         nullable_keys: 0,
         ..Proofs::none(2, &specs)
     };
-    Schema::new(2, 0, 0, specs)
+    Schema::new(&[KeyKind::Int; 2], specs)
         .unwrap()
         .with_proofs(proofs)
         .unwrap()
@@ -327,7 +327,7 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
         key_bytes: 24 * n,
     };
     let mut out = vec![0; crate::stream::HEADER_BYTES + bytes(2 * n)];
-    let section = frame::raw_parts(&s, room)[3];
+    let section = frame::raw_parts(&s, room).inputs;
     shape.put_head(&mut out[section..], &inputs);
     let mut held = RawRows::default();
     for part in [0..2, 2..n] {

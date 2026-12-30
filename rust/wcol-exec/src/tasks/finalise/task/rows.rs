@@ -7,7 +7,7 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, RowFrameForward};
 use super::FinaliseError;
 use crate::tasks::finalise::tail::Tail;
 use crate::tasks::row_spill::{Holding, Needs, RowSpill, Step};
-use crate::transport::spill::{Grant, HostAnswer, Room};
+use crate::transport::spill::{Grant, GrowPlan, HostAnswer, Room};
 
 /// A row finaliser: each producer's stream, the scope its rows leave in, and the room for what
 /// it holds past a slot's rows, which its host grants as they arrive: it reads no more, and
@@ -65,8 +65,8 @@ pub(super) enum RowPort {
 }
 
 impl Rows {
-    /// The growth it waits on its host for, encoded: room for the rows its tail holds.
-    pub(crate) fn growth(&self) -> Option<&[u8]> {
+    /// The growth it waits on its host for: room for the rows its tail holds.
+    pub(crate) fn growth(&self) -> Option<GrowPlan> {
         self.room.asking()
     }
 
@@ -75,9 +75,8 @@ impl Rows {
         (self.spill.as_ref()).filter(|spill| spill.host().waits())
     }
 
-    /// Where the bytes of the run read it waits on go.
-    pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
-        self.spill.as_mut()?.read_into()
+    pub(crate) fn spill_mut(&mut self) -> Option<&mut RowSpill> {
+        self.spill.as_mut()
     }
 
     /// The host has answered the growth it waited on, or run the run operation.
@@ -158,10 +157,14 @@ impl Rows {
         }
     }
 
+    /// What it needs for the rows `tail` holds. Those that may spill do unless there is room for
+    /// their copy too ([`Tail::copied`]); for others, which would fail, it asks no more than the
+    /// task allocates.
     fn needs(&self, tail: &Tail) -> Needs {
         let splits = self.spill.as_ref().is_some_and(RowSpill::splits);
+        let copied = if splits { tail.copied() } else { 0 };
         let holding = Holding {
-            held: self.held(tail),
+            held: self.held(tail).saturating_add(copied),
             besides: self.held_besides(),
             room: self.room.bytes(),
             splits,

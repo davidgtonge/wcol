@@ -100,7 +100,7 @@ pub fn retain(mask: &mut [u32], mut keep: impl FnMut(usize) -> bool) {
 /// or not, so that a `test` without a branch runs in vector lanes; the 32 are turned round
 /// together, as doing it in each lane doubled the cost of a range on x86-64 (2026-12-27).
 #[inline]
-pub fn retain_each<T: Copy>(
+pub(crate) fn retain_each<T: Copy>(
     mask: &mut [u32],
     start: usize,
     values: &[T],
@@ -114,17 +114,6 @@ pub fn retain_each<T: Copy>(
         let passed = (filter_word(values, &test) ^ turned) & valued;
         and_bits(mask, start + block * 32, passed, values.len() as u32);
     }
-}
-
-/// Keep a contiguous run of `count` rows starting at `row` when `keep` is true; otherwise drop them.
-///
-/// Rejected runs clear whole mask words rather than one bit at a time.
-#[inline]
-pub fn retain_run(mask: &mut [u32], row: usize, count: u32, keep: bool) {
-    if keep || count == 0 {
-        return;
-    }
-    clear_range(mask, row, row.saturating_add(count as usize));
 }
 
 /// Drop selected rows in `[start, end)` for which `keep` is false. Other rows are untouched.
@@ -162,7 +151,8 @@ pub fn retain_range(
     }
 }
 
-fn clear_range(mask: &mut [u32], start: usize, end: usize) {
+/// Drop the rows of `[start, end)`, whole mask words at a time where it holds them.
+pub fn clear_range(mask: &mut [u32], start: usize, end: usize) {
     if start >= end || mask.is_empty() {
         return;
     }

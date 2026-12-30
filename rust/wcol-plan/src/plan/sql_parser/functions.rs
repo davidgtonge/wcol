@@ -3,13 +3,14 @@
 //! each of those about one that is new.
 
 use super::plan::date_field;
-use super::quantiles::{BETWEEN, HIGH};
 use wcol_exec::program::compute::DateField;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Function {
     Abs,
-    /// [`BETWEEN`]
+    /// What a QUANTILE_CONT ends as, of a group's two values around its place and how far
+    /// between them it is, which the finaliser computes, and then how the query wrote the
+    /// quantile and its value. No query can write its name.
     Between,
     /// `STRLEN`.
     ByteLength,
@@ -30,15 +31,20 @@ pub enum Function {
     Extract,
     /// `YEAR(x)`, and so for each field.
     Field(DateField),
+    /// `FIRST_VALUE(x IGNORE NULLS)`, which has no name of its own ([`Function::of_present`]).
+    FirstPresent,
     FirstValue,
     Floor,
     Glob,
     Greatest,
     Grouping,
-    /// [`HIGH`]
+    /// The multiple of 2^32 an integer SUM is past what 32 bits hold, over 2^32, and 0 of a
+    /// float's, which the finaliser computes. No query can write its name either.
     High,
     ILike,
     Lag,
+    /// `LAST_VALUE(x IGNORE NULLS)`.
+    LastPresent,
     LastValue,
     Lead,
     Least,
@@ -52,6 +58,7 @@ pub enum Function {
     Log10,
     Lower,
     Ltrim,
+    Md5,
     Mod,
     Ntile,
     NullIf,
@@ -59,6 +66,7 @@ pub enum Function {
     Power,
     Rank,
     RegexpFullMatch,
+    RegexpExtract,
     RegexpMatches,
     RegexpReplace,
     Replace,
@@ -86,12 +94,27 @@ impl Function {
         matches!(self, Between | Coalesce | High | NullIf | Round)
     }
 
+    /// Whether it tests a text by a pattern, and so is a condition.
+    pub(super) fn matches(self) -> bool {
+        use Function::*;
+        matches!(
+            self,
+            Contains
+                | EndsWith
+                | Glob
+                | ILike
+                | LikeEscape
+                | RegexpFullMatch
+                | RegexpMatches
+                | StartsWith
+        )
+    }
+
     /// The one `name` is of, in any case.
     pub(super) fn named(name: &str) -> Option<Self> {
         let name = name.to_ascii_lowercase();
         Some(match name.as_str() {
             "abs" => Self::Abs,
-            BETWEEN => Self::Between,
             "strlen" => Self::ByteLength,
             "ceil" | "ceiling" => Self::Ceil,
             "coalesce" => Self::Coalesce,
@@ -111,7 +134,6 @@ impl Function {
             "~~~" => Self::Glob,
             "greatest" => Self::Greatest,
             "grouping" | "grouping_id" => Self::Grouping,
-            HIGH => Self::High,
             "~~*" => Self::ILike,
             "lag" => Self::Lag,
             "last_value" => Self::LastValue,
@@ -125,12 +147,14 @@ impl Function {
             "log10" => Self::Log10,
             "lower" | "lcase" => Self::Lower,
             "ltrim" => Self::Ltrim,
+            "md5" => Self::Md5,
             "mod" => Self::Mod,
             "ntile" => Self::Ntile,
             "nullif" => Self::NullIf,
             "percent_rank" => Self::PercentRank,
             "power" | "pow" => Self::Power,
             "rank" => Self::Rank,
+            "regexp_extract" => Self::RegexpExtract,
             "regexp_full_match" => Self::RegexpFullMatch,
             "regexp_matches" => Self::RegexpMatches,
             "regexp_replace" => Self::RegexpReplace,
@@ -152,6 +176,15 @@ impl Function {
             "upper" | "ucase" => Self::Upper,
             _ => Self::extracting(&name)?,
         })
+    }
+
+    /// This one of a window with `IGNORE NULLS`, if WCOL has it.
+    pub(super) fn of_present(self) -> Option<Self> {
+        match self {
+            Self::FirstValue => Some(Self::FirstPresent),
+            Self::LastValue => Some(Self::LastPresent),
+            _ => None,
+        }
     }
 
     /// The one that gives what `EXTRACT(field FROM time)` does, `field` in any case.

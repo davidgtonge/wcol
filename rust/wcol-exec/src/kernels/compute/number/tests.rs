@@ -1,5 +1,5 @@
 use wcol_data::catalog::PhysicalType::{Double, Int32, Int64};
-use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::mask::is_set;
 
 use super::*;
@@ -15,7 +15,6 @@ enum Num {
 fn catalog(physical: &[PhysicalType]) -> Vec<CatalogColumn> {
     let column = |&physical: &PhysicalType| CatalogColumn {
         name: String::new(),
-        kind: ColumnKind::Number,
         physical,
         type_length: 0,
         logical: Logical::None,
@@ -38,28 +37,24 @@ fn computed(
     let constant = |id| constants.iter().find(|c| c.0 == id).map(|c| c.1);
     let mut number = Number::new(&expr, &catalog(physical), constant, rows)
         .map_err(|error| error.to_string())?;
-    let batch = WcolBatch {
-        row_count: rows,
-        dict_scope: 0,
-        columns,
-    };
-    let mut nulls = vec![0; rows];
+    let batch = WcolBatch::new(rows, 0, columns).unwrap();
+    let mut present = vec![0; rows];
     number
-        .compute(9, &batch, selected, &mut nulls)
+        .compute(9, &batch, selected, &mut present)
         .map_err(|error| error.to_string())?;
-    let present = |row: usize| nulls[row] != 0;
-    Ok(match number.view(9, rows, &nulls) {
+    let valued = |row: usize| present[row] != 0;
+    Ok(match number.view(9, rows, &present) {
         WcolColumn::I64 {
             values: IntValues::I64(values),
             ..
         } => (0..rows)
-            .map(|r| present(r).then(|| Num::Int(values[r])))
+            .map(|r| valued(r).then(|| Num::Int(values[r])))
             .collect(),
         WcolColumn::F64 {
             values: FloatValues::F64(values),
             ..
         } => (0..rows)
-            .map(|r| present(r).then(|| Num::Float(values[r])))
+            .map(|r| valued(r).then(|| Num::Float(values[r])))
             .collect(),
         other => panic!("{other:?}"),
     })
@@ -80,33 +75,33 @@ fn arith(op: ArithOp, left: u32, right: u32, of: Type) -> ColumnExpr {
 /// NaN.
 #[test]
 fn numbers_compute_as_duckdb_does() {
-    let present = [1, 1, 1, 1, 0];
+    let valued = [1, 1, 1, 1, 0];
     let all = [1; 5];
     let columns = [
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I32(&[7, -7, i32::MAX, 5, 0]),
-            nulls: &present,
+            present: &valued,
         },
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I64(&[3, 0, 2, -3, 1]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::F64 {
             column: 2,
             values: FloatValues::F64(&[2.5, -2.5, 3.5, 1e308, f64::NAN]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::I64 {
             column: 3,
             values: IntValues::I64(&[2; 5]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::I64 {
             column: 4,
             values: IntValues::I64(&[3_000_000_000, 0, 0, 0, 0]),
-            nulls: &all,
+            present: &all,
         },
     ];
     let physical = [Int32, Int64, Double, Int64, Int64];
@@ -280,24 +275,24 @@ fn integer_arithmetic_matches_exact_arithmetic() {
         let wide: Vec<i64> = (0..rows).map(|_| value(&mut rng, false)).collect();
         let narrow_constant = rng.below(2) == 0;
         let constant = value(&mut rng, narrow_constant);
-        let present: Vec<u8> = (0..rows).map(|_| u8::from(rng.below(5) != 0)).collect();
+        let valued: Vec<u8> = (0..rows).map(|_| u8::from(rng.below(5) != 0)).collect();
         let constants = vec![constant; rows];
         let all = vec![1; rows];
         let columns = [
             WcolColumn::I64 {
                 column: 0,
                 values: IntValues::I32(&narrow),
-                nulls: &present,
+                present: &valued,
             },
             WcolColumn::I64 {
                 column: 1,
                 values: IntValues::I64(&wide),
-                nulls: &all,
+                present: &all,
             },
             WcolColumn::I64 {
                 column: 2,
                 values: IntValues::I64(&constants),
-                nulls: &all,
+                present: &all,
             },
         ];
         let op = [ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Rem][rng.below(4) as usize];
@@ -326,10 +321,10 @@ fn integer_arithmetic_matches_exact_arithmetic() {
                 ArithOp::Rem => (y != 0).then(|| x % y),
                 ArithOp::Div | ArithOp::Pow => unreachable!(),
             };
-            let present = (left != 0 && right != 0) || present[row] != 0;
+            let valued = (left != 0 && right != 0) || valued[row] != 0;
             let value = match exact {
                 Some(exact) if width.contains(&exact) => Some(exact as i64),
-                Some(_) if present && kept(row) => {
+                Some(_) if valued && kept(row) => {
                     expected = Err(row);
                     break;
                 }
@@ -337,7 +332,7 @@ fn integer_arithmetic_matches_exact_arithmetic() {
                 None => None,
             };
             if let Ok(values) = &mut expected {
-                values.push((row, (present).then_some(value).flatten()));
+                values.push((row, (valued).then_some(value).flatten()));
             }
         }
         let expr = arith(op, left, right, Type::Int);
@@ -381,17 +376,17 @@ fn dates_and_times_give_their_fields_and_starts() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&[1_373_864_767, -1]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I32(&[15_901, -1]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::I64 {
             column: 2,
             values: IntValues::I64(&[1_373_864_767_500_000, -1]),
-            nulls: &all,
+            present: &all,
         },
     ];
     let seconds = Ticks::Of(TimeUnit::Seconds);
@@ -439,6 +434,8 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(time(part!(Day)), [15, 31]);
     assert_eq!(time(part!(Week)), [29, 1]);
     assert_eq!(time(part!(Quarter)), [3, 4]);
+    assert_eq!(time(part!(MonthNumber)), [2013 * 12 + 7, 1969 * 12 + 12]);
+    assert_eq!(time(part!(QuarterNumber)), [2013 * 4 + 2, 1969 * 4 + 3]);
     assert_eq!(time(part!(DayOfWeek)), [1, 3]);
     assert_eq!(time(part!(IsoDayOfWeek)), [1, 3]);
     assert_eq!(time(part!(DayOfYear)), [196, 365]);
@@ -450,6 +447,7 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(time(trunc!(Week)), [1_373_846_400, -259_200]);
     let date = of(1, Ticks::Days);
     assert_eq!(date(part!(Day)), [15, 31]);
+    assert_eq!(date(part!(MonthNumber)), time(part!(MonthNumber)));
     assert_eq!(date(part!(Hour)), [0, 0]);
     assert_eq!(date(trunc!(Day)), [1_373_846_400, -86_400]);
     assert_eq!(date(trunc!(Week)), [1_373_846_400, -259_200]);
@@ -468,6 +466,35 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(date(trunc!(Millisecond)), [1_373_846_400, -86_400]);
     assert_eq!(time(day), [15_901, -1]);
     assert_eq!(micros(day), [15_901, -1]);
+}
+
+/// From 0001-01-01, DuckDB's `DATE_DIFF` counts 0 quarters to itself, -1 to the day before, and
+/// -4 to the first day of 1 BC, to the day before that one and to the November of 2 BC.
+#[test]
+fn quarters_before_year_1_round_toward_it() {
+    use crate::program::compute::{DateField, Ticks};
+    let days = [-719_162, -719_163, -719_528, -719_529, -719_560];
+    let column = [WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I32(&days),
+        present: &[1; 5],
+    }];
+    let number = |field| {
+        let part = ColumnExpr::DatePart {
+            column: 0,
+            field,
+            ticks: Ticks::Days,
+        };
+        computed(part, (5, &column), &[Int32], &[], None).unwrap()
+    };
+    assert_eq!(
+        number(DateField::QuarterNumber),
+        [4, 3, 0, 0, 0].map(|n| Some(Num::Int(n)))
+    );
+    assert_eq!(
+        number(DateField::MonthNumber),
+        [13, 12, 1, 0, -1].map(|n| Some(Num::Int(n)))
+    );
 }
 
 /// DuckDB's answers, checked by running it: a unit is counted once it is whole, either way round.
@@ -524,6 +551,34 @@ fn whole_fields_lie_between_two_times() {
     assert_eq!(whole_fields(Day, (i64::MIN, 0), (i64::MAX, 0)), None);
 }
 
+/// DuckDB's sums of a DATE and an INTEGER: an infinite DATE stays, NULL is NULL, and past the last
+/// DATE a row fails, unless no filter keeps it.
+#[test]
+fn a_number_of_days_moves_a_date() {
+    const INFINITY: i32 = i32::MAX;
+    let moved = |last: i64, selected: Option<&[u32]>| {
+        let columns = [
+            WcolColumn::I64 {
+                column: 0,
+                values: IntValues::I32(&[18_292, -INFINITY, 5, INFINITY - 1]),
+                present: &[1, 1, 0, 1],
+            },
+            WcolColumn::I64 {
+                column: 1,
+                values: IntValues::I64(&[-7, 7, 7, last]),
+                present: &[1; 4],
+            },
+        ];
+        let expr = ColumnExpr::AddDays { column: 0, days: 1 };
+        computed(expr, (4, &columns), &[Int32, Int64], &[], selected)
+    };
+    let day = |day: i32| Some(Num::Int(day.into()));
+    let kept = vec![day(18_285), day(-INFINITY), None, day(INFINITY - 2)];
+    assert_eq!(moved(-1, None), Ok(kept));
+    assert!(moved(1, None).unwrap_err().contains("the range of a DATE"));
+    assert!(moved(1, Some(&[0b0111])).is_ok());
+}
+
 /// DuckDB's sums of a DATE, or a time in seconds, and an INTERVAL, in microseconds: months
 /// before the rest, and past `i64` an error.
 #[test]
@@ -536,7 +591,7 @@ fn an_interval_moves_a_date_or_a_time() {
     let columns = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I32(&[18_292, -1]),
-        nulls: &all,
+        present: &all,
     }];
     let moved = |months, add| {
         let expr = ColumnExpr::AddInterval {
@@ -553,7 +608,148 @@ fn an_interval_moves_a_date_or_a_time() {
     let hour = 3_600_000_000;
     let expected = [18_321 * DAY + hour, 30 * DAY + hour];
     assert_eq!(moved(1, hour), ints(expected));
-    assert!(moved(0, i64::MAX).unwrap_err().contains("overflows"));
+    let past = moved(0, i64::MAX).unwrap_err();
+    assert!(past.contains("past the range of a TIMESTAMP"), "{past}");
+    // Milliseconds of the year 294248, and of an infinite time, as microseconds.
+    let micros = |millis: i64| {
+        let expr = ColumnExpr::AddInterval {
+            column: 0,
+            ticks: Ticks::Of(TimeUnit::Millis),
+            unit: TimeUnit::Micros,
+            months: 0,
+            add: 0,
+        };
+        let column = WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(&[millis]),
+            present: &[1],
+        };
+        computed(expr, (1, &[column]), &[Int64], &[], None)
+    };
+    let past = micros(9_223_372_800_000_000).unwrap_err();
+    assert!(past.contains("past the range of a TIMESTAMP"), "{past}");
+    assert_eq!(micros(i64::MAX), Ok(vec![Some(Num::Int(i64::MAX))]));
+}
+
+/// DuckDB's `infinity` and `-infinity`, of a DATE and of a TIMESTAMP, stay so cut to a field or
+/// moved, and no whole fields lie to or from one. The days beside them are finite.
+#[test]
+fn an_infinite_date_or_time_stays_so() {
+    use crate::program::compute::Ticks;
+    use wcol_data::catalog::TimeUnit;
+    let all = [1; 4];
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I32(&[i32::MAX, -i32::MAX, 31, -1]),
+            present: &all,
+        },
+        WcolColumn::I64 {
+            column: 1,
+            values: IntValues::I64(&[i64::MAX, -i64::MAX, 31 * 86_400_000_000, -1]),
+            present: &all,
+        },
+    ];
+    let units = [Ticks::Days, Ticks::Of(TimeUnit::Micros)];
+    let found = |expr| {
+        let found = computed(expr, (4, &columns), &[Int32, Int64], &[], None)?;
+        let int = |value| match value {
+            Some(Num::Int(value)) => Some(value),
+            _ => None,
+        };
+        Ok::<_, String>(found.into_iter().map(int).collect::<Vec<_>>())
+    };
+    let endless = [Some(i64::MAX), Some(-i64::MAX)];
+    for (column, ticks) in (0..).zip(units) {
+        for field in [DateField::Month, DateField::Hour] {
+            let start = ColumnExpr::DateTrunc {
+                column,
+                field,
+                ticks,
+            };
+            assert_eq!(found(start).unwrap()[..2], endless, "{ticks:?} {field:?}");
+        }
+        let moved = ColumnExpr::AddInterval {
+            column,
+            ticks,
+            unit: TimeUnit::Micros,
+            months: 1,
+            add: 1,
+        };
+        assert_eq!(found(moved).unwrap()[..2], endless, "{ticks:?}");
+        let since = ColumnExpr::DateSub {
+            field: DateField::Day,
+            from: column,
+            to: 1 - column,
+            ticks: [ticks, units[1 - column as usize]],
+        };
+        assert_eq!(found(since), Ok(vec![None, None, Some(0), Some(0)]));
+        for field in [DateField::Year, DateField::Minute] {
+            let part = ColumnExpr::DatePart {
+                column,
+                field,
+                ticks,
+            };
+            let part = found(part).unwrap();
+            assert_eq!(part[..2], [None; 2], "{ticks:?} {field:?}");
+            assert!(part[2..].iter().all(Option::is_some));
+        }
+    }
+    // Milliseconds from before 1970 to the last are more than an `i64` holds.
+    let millis = Ticks::Of(TimeUnit::Millis);
+    let before = [i64::MAX, i64::MAX, i64::MAX, -1];
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(&[-1; 4]),
+            present: &all,
+        },
+        WcolColumn::I64 {
+            column: 1,
+            values: IntValues::I64(&before),
+            present: &all,
+        },
+    ];
+    let since = ColumnExpr::DateSub {
+        field: DateField::Millisecond,
+        from: 0,
+        to: 1,
+        ticks: [millis; 2],
+    };
+    let since = computed(since, (4, &columns), &[Int64, Int64], &[], None).unwrap();
+    assert_eq!(since, [None, None, None, Some(Num::Int(0))]);
+    let day = ColumnExpr::Day {
+        column: 1,
+        unit: TimeUnit::Micros,
+    };
+    let last = i64::from(i32::MAX);
+    assert_eq!(
+        found(day),
+        Ok(vec![Some(last), Some(-last), Some(31), Some(-1)])
+    );
+}
+
+/// A finite DATE past a TIMESTAMP's range has none, as in DuckDB.
+#[test]
+fn a_date_past_a_timestamps_range_fails() {
+    use crate::program::compute::Ticks;
+    use wcol_data::catalog::TimeUnit;
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I32(&[i32::MAX - 1]),
+        present: &[1],
+    }];
+    let midnight = ColumnExpr::AddInterval {
+        column: 0,
+        ticks: Ticks::Days,
+        unit: TimeUnit::Micros,
+        months: 0,
+        add: 0,
+    };
+    let failed = computed(midnight, (1, &columns), &[Int32], &[], None);
+    assert!(failed
+        .unwrap_err()
+        .contains("the years 290309 BC to 294247"));
 }
 
 /// A quotient is a float's: a plan that asks for an integer one is refused when its scan opens,
@@ -566,4 +762,51 @@ fn an_integer_quotient_does_not_open() {
     };
     let said = "not a number expression: an integer quotient";
     assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
+}
+
+/// An integer is cast to a DECIMAL of so many digits, and to one of fewer places, as DuckDB casts
+/// one: half away from zero, and at 10^digits it fails or, tried, is NULL.
+#[test]
+fn a_decimals_digits_are_checked_and_rounded_off() {
+    const MOST: i64 = 1_000_000_000_000_000_000;
+    let cast = |values: &[i64], to| {
+        let rows = values.len();
+        let column = WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(values),
+            present: &vec![1; rows],
+        };
+        let expr = ColumnExpr::Cast { column: 0, to };
+        let found = computed(expr, (rows, &[column]), &[Int64], &[], None)?;
+        let int = |value| match value {
+            Some(Num::Int(value)) => Some(value),
+            _ => None,
+        };
+        Ok::<_, String>(found.into_iter().map(int).collect::<Vec<_>>())
+    };
+    let near = [999, -999, 1000, -1000];
+    let kept = vec![Some(999), Some(-999), None, None];
+    assert_eq!(cast(&near, CastTo::TryDigits(3)), Ok(kept));
+    assert_eq!(
+        cast(&near[..2], CastTo::Digits(3)),
+        Ok(vec![Some(999), Some(-999)])
+    );
+    for past in [&near[2..3], &near[3..]] {
+        assert!(cast(past, CastTo::Digits(3)).unwrap_err().contains("row 0"));
+    }
+    let edges = [MOST - 1, 1 - MOST, MOST, i64::MIN];
+    let kept = vec![Some(MOST - 1), Some(1 - MOST), None, None];
+    assert_eq!(cast(&edges, CastTo::TryDigits(18)), Ok(kept));
+    assert_eq!(cast(&[0, 1], CastTo::TryDigits(0)), Ok(vec![Some(0), None]));
+
+    let ties = [125, -125, 124, -124, 0];
+    let rounded = [13, -13, 12, -12, 0].map(Some).to_vec();
+    assert_eq!(cast(&ties, CastTo::Shortened(1)), Ok(rounded));
+    let ends = [i64::MAX, i64::MIN, MOST / 2, MOST / 2 - 1];
+    let rounded = [9, -9, 1, 0].map(Some).to_vec();
+    assert_eq!(cast(&ends, CastTo::Shortened(18)), Ok(rounded));
+    assert_eq!(
+        cast(&ends, CastTo::Shortened(0)),
+        Ok(ends.map(Some).to_vec())
+    );
 }

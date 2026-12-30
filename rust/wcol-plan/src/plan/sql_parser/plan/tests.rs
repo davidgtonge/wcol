@@ -1,6 +1,6 @@
 use super::*;
 use crate::plan::logical::{Aggregate, Having};
-use crate::plan::sql_parser::parse_query;
+use crate::plan::sql_parser::{parse_query, CastKind};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError};
@@ -20,6 +20,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: Some(Numbers::Int64),
             print: Print::Plain,
             side: None,
+            read: true,
         },
         Column {
             name: "Income",
@@ -27,6 +28,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: Some(Numbers::Int64),
             print: Print::Plain,
             side: None,
+            read: true,
         },
         Column {
             name: "URL",
@@ -34,6 +36,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: None,
             print: Print::Plain,
             side: None,
+            read: true,
         },
     ]
 }
@@ -62,14 +65,14 @@ fn a_subquery_answer_holds_sql_null_rules() {
         let not = if negated { "NOT " } else { "" };
         format!("SELECT COUNT(*) FROM hits WHERE Income {not}IN (SELECT Income FROM hits)")
     };
-    let one_null = || vec![Value::Int(1), Value::Null];
+    let one_null = || vec![Value::Int(1), Value::Null(CastKind::Int64)];
     assert_eq!(filter(&listed(false), vec![]), none);
     assert_eq!(filter(&listed(true), vec![]), every);
     assert_eq!(filter(&listed(true), one_null()), none);
     let one = plan("SELECT COUNT(*) FROM hits WHERE Income IN (1)").unwrap();
     assert_eq!(filter(&listed(false), one_null()), one.filter);
     let compared = "SELECT COUNT(*) FROM hits WHERE (SELECT MAX(Income) FROM hits) < Income";
-    assert_eq!(filter(compared, vec![Value::Null]), none);
+    assert_eq!(filter(compared, vec![Value::Null(CastKind::Int64)]), none);
     assert!(matches!(
         plan(&listed(false)),
         Err(PlanError::Unsupported(_))
@@ -231,6 +234,7 @@ fn a_column_is_named_in_any_case() {
         numbers: Some(Numbers::Int64),
         print: Print::Plain,
         side: None,
+        read: true,
     });
     for (sql, name) in [
         ("SELECT a FROM t", "a"),
@@ -511,6 +515,7 @@ fn a_case_becomes_a_column_of_its_values() {
         "SELECT CASE WHEN CounterID = 1 THEN URL END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN CASE WHEN Income = 1 THEN URL END END AS s \
          FROM hits GROUP BY s",
+        "SELECT CASE WHEN CounterID = 1 THEN NULL END AS s FROM hits GROUP BY s",
     ] {
         assert!(plan(sql).is_ok(), "{sql}");
     }
@@ -519,7 +524,6 @@ fn a_case_becomes_a_column_of_its_values() {
         "SELECT CASE WHEN CounterID = 1 THEN Income ELSE '' END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN URL ELSE 0 END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN 1.5 ELSE URL END AS s FROM hits GROUP BY s",
-        "SELECT CASE WHEN CounterID = 1 THEN NULL END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN Nope = 1 THEN URL END AS s FROM hits GROUP BY s",
     ] {
         assert!(plan(sql).is_err(), "{sql}");
@@ -731,6 +735,7 @@ fn a_tables_floats_compute_and_round() {
         numbers: Some(Numbers::Float(NumberKind::Double)),
         print: Print::Plain,
         side: None,
+        read: true,
     });
     let plan = |sql| parse_query(sql).map(|query| plan_query(&query, &table));
     let (planned, _) = plan("SELECT ROUND(share * 10, 1), ROUND(Income), FLOOR(share) FROM hits")
@@ -821,7 +826,7 @@ fn a_text_function_becomes_a_text_column() {
     assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
     let chained = plan(
         "SELECT LOWER(TRIM(URL, ' ')) AS k, SUBSTRING(UPPER(URL), 2, 3), SUBSTR(URL, 2), \
-         REPLACE(URL, 'a', 'bc') FROM hits GROUP BY 1, 2, 3, 4",
+         REPLACE(URL, 'a', 'bc'), MD5(URL) FROM hits GROUP BY 1, 2, 3, 4, 5",
     )
     .unwrap();
     let map = |text, map| ColumnExpr::MapText { text, map };
@@ -854,11 +859,14 @@ fn a_text_function_becomes_a_text_column() {
                 }
             ),
             map(2, TextMap::Replace { from, to }),
+            map(2, TextMap::Md5),
         ]
     );
     for sql in [
         "SELECT REGEXP_REPLACE(Income, 'a', 'b') AS k FROM hits GROUP BY k",
         "SELECT LOWER(Income) AS k FROM hits GROUP BY k",
+        "SELECT MD5(Income) AS k FROM hits GROUP BY k",
+        "SELECT MD5(URL, URL) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, 0, 2) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, -2, 2) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, 1, 0 - 1) AS k FROM hits GROUP BY k",
@@ -893,9 +901,116 @@ fn other_text_against_a_number_is_refused() {
         "SELECT COUNT(*) FROM hits WHERE CounterID >= '2013-07-01 00:00:00'",
         "SELECT COUNT(*) FROM hits WHERE CounterID <> 'x'",
         "SELECT COUNT(*) FROM hits WHERE CounterID IN (1, 'x')",
+        "SELECT COUNT(*) FROM hits WHERE CounterID <> 'inf'",
+        "SELECT COUNT(*) FROM hits WHERE CounterID NOT IN (1, 'NaN')",
+        "SELECT COUNT(CASE WHEN CounterID + 1 < 'inf' THEN 1 END) FROM hits",
+        "SELECT COUNT(*) FROM hits WHERE length(URL) = 'nan'",
     ] {
         assert_eq!(plan(sql).err(), Some(PlanError::TextForNumber), "{sql}");
     }
+    // Only a float is one of these.
+    let floats = plan("SELECT COUNT(*) FROM hits WHERE CAST(CounterID AS DOUBLE) < 'inf'");
+    let infinity = Literal::Text("inf".into());
+    assert_eq!(floats.unwrap().filter, [compare(4, CmpOp::Lt, infinity)]);
+}
+
+/// A number written with a point is a DECIMAL, so whole numbers are compared with it as integers,
+/// which a row group's bounds may answer: a double holds not all past 2^53. One written with an
+/// exponent is a DOUBLE.
+#[test]
+fn whole_numbers_are_compared_with_a_decimal_by_its_digits() {
+    let filter = |filter: &str| {
+        let plan = plan(&format!("SELECT COUNT(*) FROM hits WHERE {filter}")).expect(filter);
+        assert_eq!(plan.computed, [], "{filter}");
+        plan.filter
+    };
+    let int = Literal::Int;
+    for (written, op, value) in [
+        (
+            "CounterID = 9007199254740993.0",
+            CmpOp::Eq,
+            9007199254740993,
+        ),
+        (
+            "9007199254740993.0 <= CounterID",
+            CmpOp::GtEq,
+            9007199254740993,
+        ),
+        (
+            "CounterID < 9007199254740992.5",
+            CmpOp::LtEq,
+            9007199254740992,
+        ),
+        (
+            "CounterID >= 9007199254740992.5",
+            CmpOp::Gt,
+            9007199254740992,
+        ),
+        ("CounterID > -1.5", CmpOp::Gt, -2),
+        ("CounterID <= 9223372036854775807.0", CmpOp::LtEq, i64::MAX),
+        // Of every number, and of none.
+        ("CounterID <> 1.5", CmpOp::LtEq, i64::MAX),
+        ("CounterID < 9223372036854775807.5", CmpOp::LtEq, i64::MAX),
+        ("CounterID = 99999999999999999999.0", CmpOp::Gt, i64::MAX),
+        (
+            "CounterID = 9007199254740992.0 + 1",
+            CmpOp::Eq,
+            9007199254740993,
+        ),
+    ] {
+        assert_eq!(filter(written), [compare(0, op, int(value))], "{written}");
+    }
+    let listed = Predicate::In {
+        column: 0,
+        values: vec![int(9007199254740993), int(2)],
+        negated: true,
+    };
+    let list = "CounterID NOT IN (9007199254740993.0, 1.5, 2)";
+    assert_eq!(filter(list), [listed]);
+    let double = Literal::float(1.5e10);
+    assert_eq!(
+        filter("CounterID > 1.5e10"),
+        [compare(0, CmpOp::Gt, double)]
+    );
+}
+
+/// Of a group too, whose sum may be past 64 bits: a fraction is equal to no whole number.
+#[test]
+fn a_groups_whole_numbers_are_compared_with_a_decimal_by_its_digits() {
+    let computed = |having: &str| {
+        let sql = format!("SELECT CounterID, SUM(Income) FROM hits GROUP BY 1 HAVING {having}");
+        let Body::Aggregate(aggregate) = plan(&sql).expect(having).body else {
+            panic!("{having}")
+        };
+        aggregate.computed
+    };
+    let sum = Operand::Aggregate(0);
+    let value = |op, right| {
+        let left = sum;
+        vec![GroupValue::Apply(Apply { op, left, right })]
+    };
+    let compared = |op, right| value(ValueOp::Compare(op), right);
+    let digits = Operand::Int(9007199254740993);
+    for (having, want) in [
+        (
+            "SUM(Income) = 9007199254740993.0",
+            compared(CmpOp::Eq, digits),
+        ),
+        (
+            "9007199254740993.5 > SUM(Income)",
+            compared(CmpOp::LtEq, digits),
+        ),
+        (
+            "SUM(Income) >= 9007199254740993.5",
+            compared(CmpOp::Gt, digits),
+        ),
+        ("SUM(Income) = 1.5", compared(CmpOp::NotEq, sum)),
+        ("SUM(Income) <> 1.5", compared(CmpOp::Eq, sum)),
+    ] {
+        assert_eq!(computed(having), want, "{having}");
+    }
+    let null_if = "NULLIF(SUM(Income), 9007199254740993.0) = 1";
+    assert_eq!(computed(null_if)[..1], value(ValueOp::NullIf, digits));
 }
 
 /// A comparison of two constants is settled as it is planned: one that holds leaves nothing
@@ -984,7 +1099,8 @@ fn other_text_functions_are_refused() {
         "octet_length(URL)",
         "ltrim(URL, Title)",
         "split_part(URL, Title, 1)",
-        "regexp_extract(URL, '.', 0)",
+        "regexp_extract(URL, Title)",
+        "regexp_extract_all(URL, '.')",
         "concat_ws(Title, URL, 'a')",
     ] {
         for sql in [
@@ -996,6 +1112,23 @@ fn other_text_functions_are_refused() {
                 matches!(plan(&sql), Err(PlanError::Unsupported(_))),
                 "{sql}"
             );
+        }
+    }
+}
+
+/// RE2 has no `(?x)`, by which spaces and comments are no part of a pattern: refused, not read as
+/// one that has them.
+#[test]
+fn a_pattern_with_comments_is_refused() {
+    for pattern in [
+        "(?x)(a) # the first (group)\n b",
+        "(?x) (a) b",
+        "(?ix:a (b))",
+    ] {
+        for group in [0, 1] {
+            let sql = format!("SELECT MAX(regexp_extract(URL, '{pattern}', {group})) FROM hits");
+            let refused = plan(&sql).unwrap_err();
+            assert!(matches!(refused, PlanError::UnsupportedFor(..)), "{sql}");
         }
     }
 }
@@ -1095,7 +1228,15 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
         assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
     }
     // A pattern the scan cannot run as RE2 does is refused with why.
-    for sql in [r"regexp_matches(URL, '\B1')", r"regexp_matches(URL, '\pL')"] {
+    for sql in [
+        r"regexp_matches(URL, '\B1')",
+        r"regexp_matches(URL, '\pL')",
+        r#"URL ~ '{"id"'"#,
+        "URL SIMILAR TO 'a{b}'",
+        "regexp_matches(URL, 'a{01}')",
+        "regexp_replace(URL, 'a{01}', '') = 'b'",
+        "regexp_extract(URL, 'a{01}') = 'b'",
+    ] {
         assert!(
             matches!(filter(sql), Err(PlanError::UnsupportedFor(..))),
             "{sql}"
@@ -1104,8 +1245,8 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
     for sql in [
         "URL GLOB 'a?b'",
         "regexp_matches(URL, 'a', URL)",
-        "strpos(URL, 'a')",
-        "NOT length(URL)",
+        "'a'",
+        "NOT 'a'",
     ] {
         assert!(
             matches!(filter(sql), Err(PlanError::Unsupported(_))),
@@ -1306,15 +1447,13 @@ fn count_distinct_star_is_rejected() {
     assert!(parse_query("SELECT COUNT(DISTINCT *) FROM hits").is_err());
 }
 
-fn kinds(plan: &WcolLogicalPlan) -> Vec<AggKind> {
-    let aggregates = &plan.aggregate().unwrap().aggregates;
-    aggregates.iter().map(|agg| agg.kind).collect()
-}
-
 #[test]
 fn count_distinct_is_not_planned_as_count() {
     let plan = plan("SELECT COUNT(DISTINCT Income), COUNT(Income) FROM hits").unwrap();
-    assert_eq!(kinds(&plan), vec![AggKind::CountDistinct, AggKind::Count]);
+    assert_eq!(
+        plan.aggregate().unwrap().aggregates,
+        [AggKind::CountDistinct, AggKind::Count].map(|kind| AggExpr::of(kind, 1))
+    );
 }
 
 #[test]
@@ -1341,11 +1480,7 @@ fn plans_a_sum_from_names_and_types() {
         plan.body,
         Body::Aggregate(Aggregate {
             group_by: Vec::new(),
-            aggregates: vec![AggExpr {
-                column: Some(1),
-                kind: AggKind::Sum,
-                offset: 0,
-            }],
+            aggregates: vec![AggExpr::of(AggKind::Sum, 1)],
             computed: Vec::new(),
             having: Having::Every,
         })
@@ -1353,9 +1488,9 @@ fn plans_a_sum_from_names_and_types() {
 }
 
 fn agg(kind: AggKind, column: u32, offset: i8) -> AggExpr {
-    AggExpr {
+    AggExpr::Of {
         kind,
-        column: Some(column),
+        column,
         offset,
     }
 }
@@ -1435,6 +1570,7 @@ fn other_aggregates_keep_their_offsets() {
             numbers: None,
             print: Print::Plain,
             side: None,
+            read: true,
         },
         columns()[1],
     ];
@@ -1485,18 +1621,13 @@ fn expressions_over_aggregates_are_values_of_each_group() {
     .unwrap();
     let (logical, output) = plan_query(&query, &columns()).unwrap();
     let agg = logical.aggregate().unwrap();
-    let of = |kind, column| AggExpr {
-        kind,
-        column,
-        offset: 0,
-    };
-    let income = Some(1);
+    let income = |kind| AggExpr::of(kind, 1);
     let aggregates = [
-        of(AggKind::Sum, income),
-        of(AggKind::CountStar, None),
-        of(AggKind::Avg, income),
-        of(AggKind::Max, income),
-        of(AggKind::Min, income),
+        income(AggKind::Sum),
+        AggExpr::CountStar,
+        income(AggKind::Avg),
+        income(AggKind::Max),
+        income(AggKind::Min),
     ];
     assert_eq!(agg.aggregates, aggregates);
     let apply = |op, left, right| GroupValue::Apply(Apply { op, left, right });
@@ -1565,10 +1696,4 @@ fn the_largest_having_plans_on_half_the_wasm_stack() {
     let small = std::thread::Builder::new().stack_size(512 << 10);
     let planned = small.spawn(move || plan(&sql).map(|_| ()));
     assert_eq!(planned.unwrap().join().unwrap(), Ok(()));
-}
-
-#[test]
-fn keeps_text_aggregates_for_the_executor_to_judge() {
-    let plan = plan("SELECT SUM(URL), COUNT(*) FROM hits").unwrap();
-    assert_eq!(kinds(&plan), vec![AggKind::Sum, AggKind::CountStar]);
 }

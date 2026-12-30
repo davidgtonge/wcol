@@ -30,14 +30,17 @@ use crate::program::cursor::Cursor;
 use crate::program::stream_program::{plan_header, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
+    REDUCER_WIRE_VERSION,
 };
 use crate::transport::runs::{Next, Spill};
-use crate::transport::spill::{reducer_spill_session, HostAnswer, RunParts, SPILL_OP_RUN_READ};
+#[cfg(feature = "native")]
+use crate::transport::spill::RunBlock;
+use crate::transport::spill::{HostAnswer, HostOp, RunParts};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 /// The reducer's program: `OP_HASH_REDUCER` and its [`HashReducerProgram`].
 pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
-    let mut out = plan_header(OP_HASH_REDUCER);
+    let mut out = plan_header(OP_HASH_REDUCER, REDUCER_WIRE_VERSION);
     encode_hash_reducer_body(program, &mut out);
     out
 }
@@ -47,6 +50,8 @@ pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
 pub(crate) struct ReduceTask {
     pub(crate) reducer: Reducer,
     pub(crate) spill: Spill,
+    /// Which of a job's reducers it is, by the partition it takes.
+    pub(crate) partition: u32,
     at: At,
     /// `NeedInput` polls that found no full slot: the reducer was scheduled without work.
     pub(crate) wait_polls: u64,
@@ -96,7 +101,7 @@ impl ReduceTask {
     /// Where its host writes the `len` bytes of the run read its spill waits on: the
     /// reducer's merge block, which its pending read names again when polled.
     pub(crate) fn read_into(&mut self, len: usize) -> WcolResult<&mut [u8]> {
-        if self.spill.op_code() != SPILL_OP_RUN_READ {
+        if !matches!(self.spill.op(), Some(HostOp::Read(_))) {
             return Err(WcolError::from("run read slot with no pending run read"));
         }
         match wcol_aggregate::step(&mut self.reducer, Event::Poll) {
@@ -105,6 +110,23 @@ impl ReduceTask {
                 "run read slot does not match the pending read",
             )),
         }
+    }
+
+    /// Move out the reducer's block that its spill's waiting put or read is of, if one waits and the
+    /// block is not out already.
+    #[cfg(feature = "native")]
+    pub(crate) fn lend_block(&mut self) -> Option<RunBlock> {
+        if !self.spill.in_block() {
+            return None;
+        }
+        let (block, at) = self.reducer.lend_block()?;
+        RunBlock::new(block.into_vec(), at)
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn give_back_block(&mut self, lent: RunBlock) -> WcolResult<()> {
+        let block = lent.into_block().into_boxed_slice();
+        self.reducer.give_back_block(block).map_err(failure)
     }
 
     /// The host has run the spill's operation: answer the reducer operation waiting on it.
@@ -150,13 +172,14 @@ impl ReduceTask {
         Self::new(config, partition, parts)
     }
 
-    /// A reducer of `config` whose spill runs are `partition`'s session's, in `parts`.
+    /// `partition`'s reducer, of `config`, whose spill runs go to its host in `parts`.
     pub(crate) fn new(config: Config, partition: u32, parts: RunParts) -> WcolResult<Self> {
         let failed =
             |e| WcolError::from(Unsupported::Config(e)).context("the reducer did not open");
         Ok(Self {
             reducer: Reducer::new(config).map_err(failed)?,
-            spill: Spill::new(reducer_spill_session(partition), parts),
+            spill: Spill::new(parts),
+            partition,
             at: At::Tell(Event::Poll),
             wait_polls: 0,
             wait_ns: 0,

@@ -8,8 +8,8 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::tasks::scan::program::scanner::{describe, RowGroupAt};
 use wcol_iceberg::Room;
-use wcol_parquet::footer::{metadata_range, Footer, FooterError};
-use wcol_parquet::footer_plan::{self, Plan};
+use wcol_parquet::footer::{metadata_range, Footer};
+use wcol_parquet::footer_plan::Plan;
 use wcol_parquet::{
     bytes_for, footer_budgets, plan_footer, Action, Batch, Config, Event, Fusion, Scanner,
 };
@@ -35,7 +35,7 @@ pub fn position_rows(
     let tail = bytes
         .last_chunk()
         .ok_or_else(|| malformed("is cut short"))?;
-    let at = metadata_range(bytes.len() as u64, tail).map_err(bad_footer)?;
+    let at = metadata_range(bytes.len() as u64, tail)?;
     let metadata = &bytes[at.start as usize..at.end as usize];
     let plan = plan_footer(metadata, bytes.len() as u64)?;
     if plan.rows != records {
@@ -46,7 +46,7 @@ pub fn position_rows(
     let (path, position) = (usize::from(path > position), usize::from(position > path));
     let row_groups: Vec<usize> = (0..plan.row_groups.len()).collect();
     let pages = plan.chunks.iter().map(|chunk| chunk.pages).collect();
-    let footer = Footer::new(plan.leaves, plan.row_groups, pages).map_err(bad_footer)?;
+    let footer = Footer::new(plan.leaves, plan.row_groups, pages)?;
     let names: Vec<String> = (footer.leaves().iter())
         .map(|leaf| leaf.name.clone())
         .collect();
@@ -137,7 +137,7 @@ fn add_rows(
     // Rows are sorted by path, so most are of the file before's.
     let mut last: (&[u8], &[(&[u8], usize)]) = (&[], &[]);
     for row in 0..batch.rows {
-        if positions.nulls()[row] == 0 || files.nulls()[row] == 0 {
+        if positions.present()[row] == 0 || files.present()[row] == 0 {
             return Err(malformed("has a row without its path or position"));
         }
         let position = match positions {
@@ -160,10 +160,6 @@ fn add_rows(
         }
     }
     Ok(())
-}
-
-fn bad_footer(error: FooterError) -> WcolError {
-    footer_plan::FooterPlanError::from(error).into()
 }
 
 fn malformed(what: &str) -> WcolError {

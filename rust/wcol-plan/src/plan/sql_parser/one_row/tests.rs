@@ -36,6 +36,12 @@ fn reads_a_nested_query_of_one_row_as_a_with_query() {
         "WITH \"#r0\" AS (SELECT MAX(x) AS top FROM v) SELECT t.a AS a, u.b AS b, (SELECT top FROM \
          \"#r0\") AS top FROM t JOIN u ON t.k = u.k",
     );
+    // An OFFSET of none skips none.
+    rewrites(
+        "SELECT t.a, m.top FROM t CROSS JOIN (SELECT MAX(x) AS top FROM u OFFSET 0) m",
+        "WITH \"#r0\" AS (SELECT MAX(x) AS top FROM u OFFSET 0) SELECT t.a AS a, (SELECT top FROM \
+         \"#r0\") AS top FROM t",
+    );
 }
 
 /// A query that may give no row or several stays a side of the JOIN, as does one a LEFT JOIN pads.
@@ -51,6 +57,8 @@ fn leaves_a_join_to_a_query_of_other_than_one_row() {
         ("CROSS JOIN", "SELECT MAX(x) AS m FROM u OFFSET 1"),
         ("CROSS JOIN", "SELECT x AS m FROM u LIMIT 1"),
         ("CROSS JOIN", "SELECT MAX(x) OVER () AS m FROM u"),
+        ("CROSS JOIN", "SELECT 1 AS m WHERE 1 = 2"),
+        ("CROSS JOIN", "SELECT 1 AS m LIMIT 0"),
     ] {
         let sql = format!("SELECT t.a, b.m FROM t {join} ({side}) b");
         let query = unnested(&sql).expect("rewrites");

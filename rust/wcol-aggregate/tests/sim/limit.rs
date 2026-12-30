@@ -7,11 +7,9 @@ use crate::inputs::{
 use crate::oracle::{assert_top, oracle, read_output, Summary};
 use crate::partials::{PartialAggSpec, PartialKeyPart, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::MAX_PAYLOAD;
-use wcol_aggregate::{
-    frame, schema, Config, ConfigError, CountBound, Cut, Invalid, Limit, Reducer,
-};
+use wcol_aggregate::{frame, Config, ConfigError, CountBound, Cut, Invalid, Limit, Reducer};
 
 #[test]
 fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
@@ -155,11 +153,9 @@ fn a_cut_to_any_outputs_as_many_whole_groups_and_reads_no_partition_past_them() 
 #[test]
 fn a_cut_to_any_or_the_least_is_of_a_grouped_query_s_groups_not_pairs() {
     let ungrouped = Schema::new(
-        0,
-        0,
-        0,
+        &[],
         vec![AggSpec {
-            kind: 0,
+            kind: AggKind::CountStar,
             column: u32::MAX,
             agg: Agg::Count,
         }],
@@ -246,11 +242,12 @@ fn a_rank_of_long_tied_keys_keeps_the_top_resident_or_spilled() {
 #[test]
 fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
     // The COUNT follows a SUM whose counts differ: ranking by the SUM's would keep other groups.
-    let specs = [(2, 1, Agg::SumInt), (0, u32::MAX, Agg::Count)];
+    let specs = [
+        (AggKind::Sum, 1, Agg::SumInt),
+        (AggKind::CountStar, u32::MAX, Agg::Count),
+    ];
     let schema = Schema::new(
-        2,
-        0b10,
-        0,
+        &[KeyKind::Int, KeyKind::Float],
         specs
             .iter()
             .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
@@ -294,11 +291,9 @@ fn the_rank_reads_its_own_counts_wherever_they_are_in_the_row() {
 #[test]
 fn a_rank_must_name_a_count_of_a_grouped_query() {
     let ungrouped = Schema::new(
-        0,
-        0,
-        0,
+        &[],
         vec![AggSpec {
-            kind: 0,
+            kind: AggKind::CountStar,
             column: u32::MAX,
             agg: Agg::Count,
         }],
@@ -383,9 +378,13 @@ fn having_must_bound_a_count_of_whole_groups() {
         column,
         agg: Agg::Count,
     };
-    let distinct = schema::COUNT_DISTINCT;
-    let pairs = Schema::new(2, 0b10, 0, vec![count(0, u32::MAX), count(distinct, 4)]).unwrap();
-    let ungrouped = Schema::new(0, 0, 0, vec![count(0, u32::MAX)]).unwrap();
+    let distinct = AggKind::CountDistinct;
+    let pairs = Schema::new(
+        &[KeyKind::Int, KeyKind::Float],
+        vec![count(AggKind::CountStar, u32::MAX), count(distinct, 4)],
+    )
+    .unwrap();
+    let ungrouped = Schema::new(&[], vec![count(AggKind::CountStar, u32::MAX)]).unwrap();
     for (schema, aggregate) in [
         (grouped_schema(), 1),
         (grouped_schema(), 99),

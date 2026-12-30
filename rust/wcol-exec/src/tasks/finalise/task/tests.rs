@@ -12,13 +12,14 @@ use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{
     encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput, RowsInput,
+    SortRoom,
 };
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
-    agg, assert_golden, catalog, drive_pool_growing, drive_pool_watched, open_pool, run_pool, scan,
+    assert_golden, catalog, drive_pool_growing, drive_pool_watched, open_pool, run_pool, scan,
     scans, stream_of, Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE,
     REGION, SLOT_BYTES, URL, USER,
 };
@@ -29,14 +30,14 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::types::{
-    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, Rank, SortKey, SortTarget, ValueOp,
-    Window, WindowAggregate, WindowFunction,
+    AggExpr, AggKind, Apply, Frame, GroupValue, KeyOrder, Operand, Pick, Rank, SortKey, SortTarget,
+    ValueOp, Window, WindowAggregate, WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{
     CoordinatorStep, ExportColumn, ExportFormat, FinaliseSink, TailProgram,
 };
 use crate::transport::spill::{
-    Grant, GrowPlan, HostAnswer, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ,
+    Grant, GrowPlan, HostAnswer, HostOp, Room, RunParts, RUN_PART_BYTES,
 };
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, IntValues, OwnedColumn, OwnedWcolBatch, WcolColumn};
@@ -81,6 +82,7 @@ fn program(query: Query) -> FinaliseProgram {
             spill_target: SpillTarget::Bytes(TARGET),
             partition: INPUTS as u32,
             having: None,
+            sort_room: SortRoom::Whole,
         }),
         tail: TailProgram::default(),
     }
@@ -165,7 +167,7 @@ fn rows_without_group_by_equal_their_golden() {
 
 #[test]
 fn a_float_key_orders_as_its_golden() {
-    let q = query(&[PRICE], || vec![agg(AggKind::CountStar, None)]);
+    let q = query(&[PRICE], || vec![AggExpr::CountStar]);
     assert_rows("finalise_float_key", q, &scans(q, 2, 5000));
 }
 
@@ -173,11 +175,11 @@ fn a_float_key_orders_as_its_golden() {
 fn count_distinct_pairs_fold_as_their_goldens() {
     let grouped = query(&[REGION], || {
         vec![
-            agg(AggKind::CountDistinct, Some(USER)),
-            agg(AggKind::CountStar, None),
+            AggExpr::of(AggKind::CountDistinct, USER),
+            AggExpr::CountStar,
         ]
     });
-    let ungrouped = query(&[], || vec![agg(AggKind::CountDistinct, Some(USER))]);
+    let ungrouped = query(&[], || vec![AggExpr::of(AggKind::CountDistinct, USER)]);
     for (name, q) in [("grouped", grouped), ("ungrouped", ungrouped)] {
         assert_rows(&format!("finalise_distinct_{name}"), q, &scans(q, 2, 5000));
     }
@@ -187,8 +189,8 @@ fn count_distinct_pairs_fold_as_their_goldens() {
 fn approx_distinct_estimates_as_its_golden() {
     let q = query(&[REGION], || {
         vec![
-            agg(AggKind::ApproxDistinct, Some(USER)),
-            agg(AggKind::Count, Some(PRICE)),
+            AggExpr::of(AggKind::ApproxDistinct, USER),
+            AggExpr::of(AggKind::Count, PRICE),
         ]
     });
     assert_rows("finalise_approx_distinct", q, &scans(q, 3, 5000));
@@ -215,12 +217,12 @@ fn no_rows_are_one_row_without_group_by_and_none_with_it() {
 /// A batch of `rows`: REGION 0..3 and USER `users(row)`, the rest NULL.
 fn batch(rows: usize, users: impl Fn(usize) -> Option<i64> + Clone) -> OwnedWcolBatch {
     let mut columns = Vec::new();
-    let nulls = vec![0; rows];
+    let present = vec![0; rows];
     columns.push(OwnedColumn::utf8(
         URL,
         vec![0; rows + 1],
         Vec::new(),
-        nulls.clone(),
+        present.clone(),
     ));
     columns.push(OwnedColumn::i64(
         REGION,
@@ -233,7 +235,7 @@ fn batch(rows: usize, users: impl Fn(usize) -> Option<i64> + Clone) -> OwnedWcol
         user.clone().map(|u| u.unwrap_or(0)).collect(),
         user.map(|u| u8::from(u.is_some())).collect(),
     ));
-    columns.push(OwnedColumn::f64(PRICE, vec![0.0; rows], nulls));
+    columns.push(OwnedColumn::f64(PRICE, vec![0.0; rows], present));
     OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
@@ -247,11 +249,11 @@ fn batches_of(q: Query, users: fn(usize) -> Option<i64>) -> Vec<Vec<u8>> {
 fn edge_query(group_by: &'static [u32]) -> Query {
     query(group_by, || {
         vec![
-            agg(AggKind::Sum, Some(USER)),
-            agg(AggKind::Min, Some(PRICE)),
-            agg(AggKind::Sum, Some(PRICE)),
-            agg(AggKind::Avg, Some(PRICE)),
-            agg(AggKind::Max, Some(USER)),
+            AggExpr::of(AggKind::Sum, USER),
+            AggExpr::of(AggKind::Min, PRICE),
+            AggExpr::of(AggKind::Sum, PRICE),
+            AggExpr::of(AggKind::Avg, PRICE),
+            AggExpr::of(AggKind::Max, USER),
         ]
     })
 }
@@ -358,7 +360,7 @@ fn a_projection_sort_and_limit_equal_their_golden() {
     }
 }
 
-/// Each selected row of `bytes`, row frames without dictionaries, as its cells: each one's
+/// Each row of `bytes`, row frames without dictionaries, as its cells: each one's
 /// column, type and value or NULL.
 fn cells(bytes: &[u8]) -> Vec<Vec<String>> {
     let mut ingress = RowBatchWcsIngress::new();
@@ -366,10 +368,9 @@ fn cells(bytes: &[u8]) -> Vec<Vec<String>> {
     ingress.finish_feed().unwrap();
     let mut rows = Vec::new();
     for batch in ingress.take_batches() {
-        let mask = batch.effective_selection_mask();
         let mut view = Vec::new();
         let view = batch.view_with(&mut view);
-        for r in (0..view.row_count).filter(|&r| mask.is_selected(r)) {
+        for r in 0..view.row_count {
             rows.push(view.columns.iter().map(|column| cell(column, r)).collect());
         }
     }
@@ -395,30 +396,30 @@ fn cell(column: &WcolColumn<'_>, r: usize) -> String {
         WcolColumn::I64 {
             column,
             values,
-            nulls,
+            present,
         } => (
             column,
             "i64",
-            (nulls[r] != 0).then(|| values.get(r).to_string()),
+            (present[r] != 0).then(|| values.get(r).to_string()),
         ),
         WcolColumn::F64 {
             column,
             values,
-            nulls,
+            present,
         } => (
             column,
             "f64",
-            (nulls[r] != 0).then(|| values.get(r).to_string()),
+            (present[r] != 0).then(|| values.get(r).to_string()),
         ),
         WcolColumn::Utf8 {
             column,
             offsets,
             lengths,
             bytes,
-            nulls,
+            present,
         } => {
             let text = utf8_span(offsets, lengths, bytes, r);
-            let value = (nulls[r] != 0).then(|| String::from_utf8_lossy(text).into_owned());
+            let value = (present[r] != 0).then(|| String::from_utf8_lossy(text).into_owned());
             (column, "text", value)
         }
         WcolColumn::DictId { .. } => panic!("final values have no dictionaries"),
@@ -779,10 +780,7 @@ fn assert_tail_rows(tail: TailProgram, inputs: &[Vec<u8>]) -> Vec<u8> {
 /// GROUP BY REGION, COUNT(*) and SUM(PRICE), and the Parquet file of all three.
 fn parquet_query() -> (Query, FinaliseSink) {
     let q = query(&[REGION], || {
-        vec![
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Sum, Some(PRICE)),
-        ]
+        vec![AggExpr::CountStar, AggExpr::of(AggKind::Sum, PRICE)]
     });
     let column = |name: &str, physical| ExportColumn {
         name: name.into(),
@@ -828,10 +826,7 @@ fn parquet_bytes_equal_their_goldens_with_rows_and_without() {
 fn a_streamed_shard_export_equals_its_golden() {
     // One reducer's final groups: each USER once, a batch of 300 per frame.
     let q = query(&[USER], || {
-        vec![
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Sum, Some(REGION)),
-        ]
+        vec![AggExpr::CountStar, AggExpr::of(AggKind::Sum, REGION)]
     });
     let column = |name: &str| ExportColumn {
         name: name.into(),
@@ -881,13 +876,14 @@ fn a_streamed_finaliser_that_sorts_or_limits_is_refused() {
 /// GROUP BY (USER, REGION) over scans far apart, near-unique groups, and a merging finaliser
 /// whose target is a small part of them.
 fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
-    let q = query(&[USER, REGION], || vec![agg(AggKind::CountStar, None)]);
+    let q = query(&[USER, REGION], || vec![AggExpr::CountStar]);
     let p = FinaliseProgram {
         input: FinaliseInput::Merge(MergeInput {
             groups: groups(q),
             spill_target: SpillTarget::Bytes(1 << 20),
             partition: INPUTS as u32,
             having: None,
+            sort_room: SortRoom::Whole,
         }),
         ..program(q)
     };
@@ -914,10 +910,10 @@ fn a_merging_finaliser_tells_its_host_of_a_spill_op_in_the_step_that_asks() {
     // The steps that did work and asked: each ended on its limit.
     let (mut limits, mut ahead) = (0, 0);
     let watch = |status: u32, s: &StreamPoolSession| {
-        let (told, op) = (status & STEP_SPILL_EXEC != 0, s.spill_op());
-        assert_eq!(told, op != 0, "a step tells its host of the operation {op}");
+        let (told, op) = (status & STEP_SPILL_EXEC != 0, s.host_op());
+        assert_eq!(told, op.is_some(), "a step tells its host of {op:?}");
         limits += usize::from(told && status & STEP_PROGRESS != 0);
-        ahead += usize::from(op == SPILL_OP_RUN_READ && s.rows_wait());
+        ahead += usize::from(matches!(op, Some(HostOp::Read(_))) && s.rows_wait());
     };
     // One unit of work a step, so every operation is asked for on a step's limit.
     let (rows, _) =
@@ -935,9 +931,9 @@ fn a_merge_past_its_table_spills_natively_and_matches_its_golden() {
     let mut host = SpillHost::default();
     let streamed = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
     assert!(!host.puts.is_empty() && host.reads > 0, "it spilled");
-    let session = format!("wcol-spill/{:016x}/", INPUTS + 1);
+    let session = INPUTS as u64 + 1;
     assert!(
-        host.runs.keys().all(|k| k.starts_with(&session)),
+        host.runs.keys().all(|run| run.0 == session),
         "its partition's runs"
     );
     // The recorded rows, as one table merges them, in group-key order.
@@ -985,15 +981,15 @@ fn rows_in_order(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
                 WcolColumn::I64 {
                     column,
                     values,
-                    nulls,
-                } => (column, values, nulls),
+                    present,
+                } => (column, values, present),
                 _ => panic!("an integer column"),
             })
             .collect();
         columns.sort_by_key(|&(id, _, _)| id);
         for r in 0..batch.row_count() {
-            let cell = |&(_, values, nulls): &(u32, IntValues, &[u8])| {
-                (nulls.get(r) != Some(&0)).then(|| values.get(r))
+            let cell = |&(_, values, present): &(u32, IntValues, &[u8])| {
+                (present.get(r) != Some(&0)).then(|| values.get(r))
             };
             rows.push(columns.iter().map(cell).collect());
         }
@@ -1012,9 +1008,9 @@ fn sorted_rows(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
 fn a_stream_far_larger_than_any_table_keeps_every_group() {
     let q = query(&[USER], || {
         vec![
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Min, Some(USER)),
-            agg(AggKind::Sum, Some(REGION)),
+            AggExpr::CountStar,
+            AggExpr::of(AggKind::Min, USER),
+            AggExpr::of(AggKind::Sum, REGION),
         ]
     });
     // Every group once, as a reducer's output holds it.
@@ -1045,7 +1041,7 @@ fn a_stream_far_larger_than_any_table_keeps_every_group() {
 /// them, some with the NULL key among them, or none.
 #[test]
 fn a_stream_keeps_the_groups_a_merge_does() {
-    let q = query(&[USER], || vec![agg(AggKind::Sum, Some(REGION))]);
+    let q = query(&[USER], || vec![AggExpr::of(AggKind::Sum, REGION)]);
     // Each USER once, and its REGION: 0, 1, 2, 0, ... by row.
     let user = |r: usize| (r != 2).then_some(r as i64);
     let input = vec![stream_of(q, std::iter::once(batch(BATCH_ROWS, user)))];
@@ -1093,7 +1089,9 @@ fn a_stream_of_no_groups_is_the_end_alone() {
 
 #[test]
 fn a_stream_of_count_distinct_pairs_is_refused() {
-    let q = query(&[REGION], || vec![agg(AggKind::CountDistinct, Some(USER))]);
+    let q = query(&[REGION], || {
+        vec![AggExpr::of(AggKind::CountDistinct, USER)]
+    });
     let error = v2_rows_of(&stream_program(q), &[Vec::new()], no_spill).unwrap_err();
     assert!(error.as_str().contains("StreamOfPairs"), "{error}");
 }
@@ -1102,7 +1100,9 @@ fn a_stream_of_count_distinct_pairs_is_refused() {
 fn a_finalisers_floor_is_its_input_and_its_slots() {
     for q in [
         GROUPS,
-        query(&[REGION], || vec![agg(AggKind::ApproxDistinct, Some(USER))]),
+        query(&[REGION], || {
+            vec![AggExpr::of(AggKind::ApproxDistinct, USER)]
+        }),
     ] {
         let slots = Slots::for_ports(INPUTS, 1);
         let p = program(q);
@@ -1327,7 +1327,7 @@ fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
 
 #[test]
 fn a_streamed_finaliser_whose_producer_is_cut_off_may_be_retried() {
-    let q = query(&[USER], || vec![agg(AggKind::CountStar, None)]);
+    let q = query(&[USER], || vec![AggExpr::CountStar]);
     let whole = stream_of(q, std::iter::once(batch(300, |r| Some(r as i64))));
     for cut in [whole.len() - 1, whole.len() - HEADER_BYTES] {
         let error = v2_rows_of(&stream_program(q), &[whole[..cut].to_vec()], no_spill).unwrap_err();
@@ -1339,7 +1339,7 @@ fn a_streamed_finaliser_whose_producer_is_cut_off_may_be_retried() {
 /// task: skipped, their rows would be missing from an answer that looks whole.
 #[test]
 fn a_finaliser_refuses_frames_it_does_not_read() {
-    let q = query(&[USER], || vec![agg(AggKind::CountStar, None)]);
+    let q = query(&[USER], || vec![AggExpr::CountStar]);
     let partials = stream_of(q, std::iter::once(batch(300, |r| Some(r as i64))));
     let rows = row_batches(|b, r| (b * 300 + r) as i64);
     for (reads, sent) in [
@@ -1381,7 +1381,6 @@ fn a_row_finalisers_floor_is_its_slots_and_one_slot_s_rows_decoded() {
 #[test]
 fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() {
     use super::{FinaliseError, RowPort, Rows};
-    use crate::transport::spill::decode_grow;
     let bytes = row_batches(|b, r| (b * 300 + r) as i64);
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
     for granted in [true, false] {
@@ -1396,7 +1395,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         let (first, rest) = bytes.split_at(bytes.len() / 2);
         rows.feed(0, first, &mut tail).unwrap();
         let held = tail.held();
-        let plan = decode_grow(rows.growth().expect("held rows ask for room")).unwrap();
+        let plan = rows.growth().expect("held rows ask for room");
         assert!(plan.extra_bytes >= held as u64, "{plan:?} for {held}");
         let mut ingress = RowBatchWcsIngress::new();
         ingress.feed(first).unwrap();
@@ -1572,7 +1571,17 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
     let rank = |rank, at_most| WindowFunction::Rank { rank, at_most };
     let sum = WindowFunction::Aggregate {
         of: WindowAggregate::Sum(USER),
-        frame: crate::program::types::Frame::Peers,
+        frame: Frame::Peers,
+    };
+    let before = WindowFunction::Shift {
+        column: URL,
+        by: -1,
+        default: Some(URL),
+    };
+    let greatest = WindowFunction::Pick {
+        column: URL,
+        row: Pick::Greatest,
+        frame: Frame::Peers,
     };
     let cases = [
         vec![window_over(20, rank(Rank::RowNumber, None), &[USER])],
@@ -1583,6 +1592,11 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
             window_over(21, rank(Rank::Rank, None), &[USER]),
         ],
         vec![window_over(20, rank(Rank::DenseRank, None), &[URL])],
+        // Each holds which row's text a row has: one of its part, once it is read back.
+        vec![
+            window_over(20, before, &[USER]),
+            window_over(21, greatest, &[USER]),
+        ],
     ];
     let input = (60_000, 7000);
     for windows in cases {
@@ -1624,6 +1638,30 @@ fn a_window_whose_partition_does_not_fit_is_refused() {
     assert_eq!(refused(&ranked(&[]), 7000, 2 << 20), 0);
     let [by_user, by_url] = [&[USER], &[URL]].map(|key| ranked(key)[0].clone());
     assert_eq!(refused(&[by_user, by_url], 7000, 2 << 20), 0);
+}
+
+/// Gathering a window's rows may hold them all twice, so those that part spill where there is no
+/// room for their copy. Rows that do not part, of one partition or in one order, would fail
+/// instead, so they ask for no more than the task allocates.
+#[test]
+fn a_window_with_no_room_for_its_rows_copy_spills_them_if_they_part() {
+    let rank = WindowFunction::Rank {
+        rank: Rank::RowNumber,
+        at_most: None,
+    };
+    let ran = |partition: &[u32], users, room| {
+        let windows = [window_over(20, rank, partition)];
+        let (ran, host) = windowed(&windows, (60_000, users), RunParts::Any, room);
+        ran.map(|_| host.commits)
+    };
+    // The least room for the rows of a window that no spill parts.
+    let room = (1..)
+        .map(|step| step * (512 << 10))
+        .find(|&room| ran(&[], 7000, room).is_ok())
+        .unwrap();
+    assert_eq!(ran(&[], 7000, room).unwrap(), 0);
+    assert!(ran(&[USER], 7000, room).unwrap() > 0);
+    assert!(ran(&[USER], 1, room).is_ok());
 }
 
 /// Sorted rows go to the sink a slot's worth at a time, each written before the next, and only

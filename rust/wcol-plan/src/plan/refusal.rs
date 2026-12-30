@@ -78,8 +78,21 @@ impl core::fmt::Display for Refusal {
 }
 
 impl From<Refusal> for WcolError {
+    /// An aggregate of a column that is not there, or of a text where it takes numbers, is a bug
+    /// here: the planner refuses such a query before, by the function's name.
     fn from(refusal: Refusal) -> Self {
-        refused(refusal.to_string())
+        use Unsupported::{NoSuchColumn, NotANumber};
+        let class = match &refusal {
+            Refusal::ScanTask(ScanTaskError::Combine(why))
+            | Refusal::Reducer(why)
+            | Refusal::Finaliser(why)
+                if matches!(why, NoSuchColumn(_) | NotANumber(_)) =>
+            {
+                ErrorClass::Bug
+            }
+            _ => ErrorClass::Refused,
+        };
+        Self::new(class, refusal.to_string())
     }
 }
 
@@ -115,9 +128,9 @@ impl From<sql_parser::ParseError> for WcolError {
 impl From<sql_parser::PlanError> for WcolError {
     fn from(error: sql_parser::PlanError) -> Self {
         let class = match error {
-            sql_parser::PlanError::Unsupported(_) | sql_parser::PlanError::UnsupportedFor(..) => {
-                ErrorClass::Refused
-            }
+            sql_parser::PlanError::Unsupported(_)
+            | sql_parser::PlanError::UnsupportedFor(..)
+            | sql_parser::PlanError::NotNumbers(_) => ErrorClass::Refused,
             sql_parser::PlanError::UnknownColumn(_)
             | sql_parser::PlanError::TextForNumber
             | sql_parser::PlanError::NumberForText
@@ -140,17 +153,16 @@ impl From<physical_plan::PlaceError> for WcolError {
         use physical_plan::PlaceError as E;
         let class = match error {
             // Chunks that overlap past the fetch limit: WCOL cannot fetch them, however often.
-            E::Unsupported(_) | E::OverlappingChunks | E::RangeSort(_) => ErrorClass::Refused,
+            E::Unsupported(_)
+            | E::ReducersPastHost { .. }
+            | E::OverlappingChunks
+            | E::RangeSort(_) => ErrorClass::Refused,
             E::DuplicateObject(_)
             | E::MissingColumn { .. }
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
             | E::Overflow => ErrorClass::BadInput,
-            E::EmptyNodes
-            | E::BadConfig(_)
-            | E::Invariant(_)
-            | E::Aggregates(_)
-            | E::RangeSortInvariant(_) => ErrorClass::Bug,
+            E::BadConfig(_) | E::Invariant(_) | E::RangeSortInvariant(_) => ErrorClass::Bug,
         };
         WcolError::new(class, error.to_string())
     }
@@ -260,10 +272,7 @@ mod tests {
             ("SELECT FROM t", "expected expression at 7"),
             ("SELECT a FROM", "expected identifier at 13"),
             ("SELECT a FROM t WHERE", "expected expression at 21"),
-            (
-                "SELECT * AS x FROM t",
-                "a name, EXCLUDE or REPLACE after a * at 14",
-            ),
+            ("SELECT * AS x FROM t", "a name or REPLACE after a * at 14"),
             ("SELECT * FROM t JOIN u", "a JOIN without ON or USING at 22"),
             (
                 "SELECT CASE a COLLATE nocase WHEN 'x' THEN 1 END FROM t",

@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use plans::{
-    export_plan, fixture, full_hits_footer, is_reducer, job, picks, request, scan_programs_in,
-    scan_tasks, ten_picks, BATCH_ROWS,
+    export_plan, fixture, fixture_path, full_hits_footer, is_reducer, job, json_body, picks, plan,
+    request, scan_programs_in, scan_tasks, ten_picks, BATCH_ROWS,
 };
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::result_columns::ResultColumn;
@@ -91,26 +91,20 @@ fn create_model_plans_its_select_as_a_row_graph() {
     };
     assert_eq!(name, "m");
     assert_eq!(options.clusters, 2);
-    let ExecutionPlan::Graph(ExecutionGraph {
-        tasks, root_output, ..
-    }) = exec
-    else {
+    let ExecutionPlan::Graph(graph) = exec else {
         panic!("model input should be a physical row graph");
     };
-    assert!(!tasks.is_empty());
-    assert_eq!(root_output, RootOutputKind::Rows);
+    assert_eq!(graph.root_output(), Ok(RootOutputKind::Rows));
 }
 
 /// Exchange keys of the one hash exchange in `sql`'s plan on the 500k hits subset.
 fn hits_exchange_keys(sql: &str) -> wcol_plan::plan::HashKeys {
-    use wcol_plan::plan::{
-        FixedReducers, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
-    };
+    use wcol_plan::plan::{PhysicalPlannerConfig, Reducers, ScanPlan, Shape, WcolPhysicalPlan};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
     let (_, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
     match plan {
         WcolPhysicalPlan::Scans(ScanPlan {
@@ -290,11 +284,11 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_distinct_exchange_keys() {
     use wcol_plan::plan::{
-        FixedReducers, HashKeys, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
+        HashKeys, PhysicalPlannerConfig, Reducers, ScanPlan, Shape, WcolPhysicalPlan,
     };
     let footer = full_hits_footer();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(FixedReducers::new(64).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(64).unwrap();
     let keys = |sql: &str| {
         let (_, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         match plan {
@@ -441,13 +435,58 @@ fn json_job_reports_the_aggregate_memory_estimate() {
     assert_eq!(group_bytes, GroupBytes::NONE, "{none}");
 }
 
+/// Every aggregate that takes numbers is refused a text by its name and its argument's, where it
+/// is planned: not by the scan that would run it, for the memory it lacks.
+#[test]
+fn an_aggregate_of_numbers_names_itself_and_the_text_it_is_given() {
+    let file = std::fs::read(fixture_path("ties/duckdb_ties.parquet")).unwrap();
+    let body = |select: &str| json_body(&format!("SELECT {select} FROM t"), "");
+    for (select, aggregate, value) in [
+        ("SUM(s)", "sum(s)", "s"),
+        ("SUM(s) AS total", "sum(s)", "s"),
+        ("AVG(s)", "avg(s)", "s"),
+        ("APPROX_COUNT_DISTINCT(s)", "approx_count_distinct(s)", "s"),
+        ("STDDEV(s)", "stddev(s)", "s"),
+        ("STDDEV_SAMP(s)", "stddev_samp(s)", "s"),
+        ("STDDEV_POP(s)", "stddev_pop(s)", "s"),
+        ("VARIANCE(s)", "variance(s)", "s"),
+        ("VAR_SAMP(s)", "var_samp(s)", "s"),
+        ("VAR_POP(s)", "var_pop(s)", "s"),
+        ("COVAR_SAMP(s, n)", "covar_samp(s, n)", "s"),
+        ("COVAR_POP(n, s)", "covar_pop(n, s)", "s"),
+        ("CORR(n, s)", "corr(n, s)", "s"),
+        ("SUM(s || 'a')", "sum((s || 'a'))", "(s || 'a')"),
+        ("n, SUM(s) OVER (PARTITION BY n)", "sum(s)", "s"),
+        ("n, AVG(s) OVER (PARTITION BY n)", "avg(s)", "s"),
+        ("MAX(n) + SUM(s)", "sum(s)", "s"),
+        ("SUM(s) FILTER (WHERE n > 1)", "sum(s)", "s"),
+        ("CORR(n, s) FILTER (WHERE n > 1)", "corr(n, s)", "s"),
+    ] {
+        let Err(refused) = plan(&body(select), &[&file], 4, BATCH_ROWS) else {
+            panic!("{select} is planned");
+        };
+        assert_eq!(refused.class(), ErrorClass::Refused, "{select}");
+        let want = format!("unsupported sql: {aggregate} needs numbers, and {value} is text");
+        assert!(refused.to_string().ends_with(&want), "{select}: {refused}");
+    }
+    for takes in [
+        "COUNT(s)",
+        "MIN(s)",
+        "COVAR_POP(n, n + 1) FILTER (WHERE n > 1)",
+        "MAX(s)",
+        "COUNT(DISTINCT s)",
+        "SUM(LENGTH(s))",
+    ] {
+        job(&body(takes), &[&file], 4);
+    }
+}
+
 /// The tasks that write a single-file export's shards are its Parquet sinks: a gather's
 /// root, a range sort's range workers or a hash export's shard exports, never a hash reducer,
 /// which sends on.
 #[test]
 fn shard_writers_are_the_parquet_sinks() {
     use wcol_plan::plan::execution_graph::parquet_export_shard_task_ids;
-    use wcol_plan::plan::output_plan::OutputFinalizer;
     let file = fixture();
     let group = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
     for (sql, hints, nodes, writers) in [
@@ -462,13 +501,8 @@ fn shard_writers_are_the_parquet_sinks() {
             panic!("{sql}: a graph");
         };
         let shards = parquet_export_shard_task_ids(graph);
-        match &graph.finalizer {
-            OutputFinalizer::ConcatParquet { partition_order } if writers > 1 => {
-                assert_eq!(partition_order, &shards, "{sql}{hints}: concat order")
-            }
-            OutputFinalizer::None if writers <= 1 => {}
-            other => panic!("{sql}{hints} on {nodes}: {other:?}"),
-        }
+        let joined = if writers > 1 { &shards[..] } else { &[] };
+        assert_eq!(graph.joined_shards(), joined, "{sql}{hints} on {nodes}");
         assert_eq!(shards.len(), writers, "{sql}{hints} on {nodes}: {shards:?}");
         for id in &shards {
             assert!(

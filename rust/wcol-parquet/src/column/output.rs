@@ -138,11 +138,6 @@ impl Output {
         self.rows
     }
 
-    /// Whether each row is present (1) or NULL (0).
-    pub fn present(&self) -> &[u8] {
-        &self.present[..self.rows]
-    }
-
     /// Its first `rows` rows, as catalog column `column`: their values, given `strings`, the
     /// column's string region, or their dictionary ids, given `dictionary`, the column's.
     ///
@@ -157,23 +152,23 @@ impl Output {
         dictionary: Option<DictRef<'a>>,
     ) -> WcolColumn<'a> {
         assert!(rows <= self.rows, "{rows} rows of {}", self.rows);
-        let nulls = &self.present[..rows];
+        let present = &self.present[..rows];
         match (self.mode, &self.values) {
             (Mode::Ids, _) => WcolColumn::DictId {
                 column,
                 ids: &self.ids[..rows],
-                nulls,
+                present,
                 dictionary: dictionary.expect("ids index a dictionary"),
             },
             (Mode::Values, Values::Ints(v)) => WcolColumn::I64 {
                 column,
                 values: v.view().slice(0..rows),
-                nulls,
+                present,
             },
             (Mode::Values, Values::Floats(v)) => WcolColumn::F64 {
                 column,
                 values: v.view().slice(0..rows),
-                nulls,
+                present,
             },
             (
                 Mode::Values,
@@ -188,14 +183,14 @@ impl Output {
                     offsets: &offsets[..rows],
                     lengths: Some(&lengths[..rows]),
                     bytes: page.unwrap_or(&[]),
-                    nulls,
+                    present,
                 },
                 Layout::Packed { .. } => WcolColumn::Utf8 {
                     column,
                     offsets: &offsets[..=rows],
                     lengths: None,
                     bytes: &strings[..offsets[rows] as usize],
-                    nulls,
+                    present,
                 },
             },
         }

@@ -210,6 +210,49 @@ fn random_quantiles_are_their_sorted_reference_resident_and_spilled() {
     assert!(spills > 20, "{spills} runs spilled");
 }
 
+/// A quantile between two values takes numbers, and is refused any other value in a sentence that
+/// has both and what the value is. One that is one of the values takes any.
+#[test]
+fn a_quantile_between_values_that_are_no_numbers_says_what_they_are() {
+    let ask = |file: &str, quantile: &str| {
+        let file = File::open(fixture_path(file)).unwrap();
+        let sql = format!("SELECT {quantile} FROM t");
+        let hints = PlannerHints::native(None);
+        run(&file, &sql, hints, None, Order::Tiers.into())
+    };
+    let (ties, types) = ("ties/duckdb_ties.parquet", "features/types.parquet");
+    for (file, quantile, says) in [
+        (ties, "MEDIAN(s)", "median(s) needs numbers, and s is text"),
+        (
+            ties,
+            "QUANTILE_CONT(s, 0.25)",
+            "quantile_cont(s, 0.25) needs numbers, and s is text",
+        ),
+        (
+            ties,
+            "MAX(n) + MEDIAN(s) FILTER (WHERE n > 1)",
+            "median(s) needs numbers, and s is text",
+        ),
+        (
+            types,
+            "MEDIAN(dt)",
+            "median(dt) needs numbers, and dt is a DATE",
+        ),
+    ] {
+        let Err(refused) = ask(file, quantile) else {
+            panic!("{quantile} is answered");
+        };
+        assert_eq!(refused.class(), ErrorClass::Refused, "{quantile}");
+        assert!(
+            refused
+                .to_string()
+                .ends_with(&format!("unsupported sql: {says}")),
+            "{quantile}: {refused}"
+        );
+    }
+    assert_eq!(ask(ties, "QUANTILE_DISC(s, 0.5)").unwrap().rows.len(), 1);
+}
+
 /// Quantiles whose groups and windows do not fit spill them, and answer as with no limit. One
 /// group's values are one partition of a window, whose distinct ones must fit: few do however
 /// many rows hold them, and too many are refused.
@@ -238,7 +281,10 @@ fn quantiles_spill_what_they_have_no_room_for() {
             let ran = on(&sql, Some(floors + ROOM), executor)
                 .unwrap_or_else(|why| panic!("by {key} on {executor:?}: {why:?}"));
             assert_eq!(ran.rows, whole.rows, "by {key} on {executor:?}");
-            assert!(ran.spilled > 0, "by {key} on {executor:?} spilled nothing");
+            // On threads the scans may end, and give back their memory, before the groups need it.
+            if executor == one {
+                assert!(ran.spilled > 0, "by {key} spilled nothing");
+            }
         }
     }
     let of = |value: &str| format!("SELECT MEDIAN({value}), COUNT(*) FROM t");

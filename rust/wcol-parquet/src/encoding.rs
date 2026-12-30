@@ -1,5 +1,5 @@
 //! Value encodings: which ones each physical type supports, and the decoders for PLAIN values,
-//! dictionary ids and RLE booleans. The delta encodings are in [`crate::delta`].
+//! dictionary ids and RLE booleans. The delta encodings are in `delta`.
 //!
 //! Decoders write values densely, one per present (non-NULL) row: placing them among a page's
 //! NULLs is a separate step. Positions in the page are plain data the caller keeps, so decoding
@@ -148,6 +148,22 @@ pub fn plain_bools<T: From<u8>>(
     }
     *bit = last;
     Ok(())
+}
+
+/// Give `emit` the next `n` PLAIN BYTE_ARRAY values from `input[*at..end]`, each a slice of
+/// `input`, not a copy.
+pub fn plain_byte_arrays(
+    input: &[u8],
+    at: &mut usize,
+    end: usize,
+    n: usize,
+    mut emit: impl FnMut(&[u8]),
+) -> Result<usize, Malformed> {
+    for _ in 0..n {
+        let len = le(take(input, at, end, 4)?) as usize;
+        emit(take(input, at, end, len)?);
+    }
+    Ok(n)
 }
 
 /// Append PLAIN byte-array values from `input[*at..end]`: each value to `bytes` after its first

@@ -15,21 +15,18 @@ use wcol_aggregate::arena::Slot;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::{Packing, MAX_FIXED};
-use wcol_aggregate::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, COUNT_DISTINCT};
+use wcol_aggregate::schema::{put_key, read_key, AggKind, KeyKind, Part, Schema};
 use wcol_aggregate::sketch;
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
 use wcol_data::float_key::{canonical_f64, float_key, key_to_f64};
-
-const KIND_COUNT_STAR: u8 = 0;
-const KIND_COUNT: u8 = 1;
 
 /// How an integer (or count) stat is flagged.
 pub const INT_FLAGS: u8 = 1 | 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PartialAggSpec {
-    pub kind: u8,
+    pub kind: AggKind,
     pub column: u32,
 }
 
@@ -103,9 +100,7 @@ pub struct PartialSnapshot {
     pub passed_rows: u64,
     pub aggs: Vec<PartialAggSpec>,
     pub groups: Vec<PartialGroup>,
-    pub key_len: u8,
-    pub key_float_mask: u32,
-    pub key_string_mask: u32,
+    pub key_kinds: Vec<KeyKind>,
 }
 
 /// `snap` with its float key parts as a node sends them: one NaN, and `0.0` for `-0.0`.
@@ -214,8 +209,14 @@ fn empty_stat() -> PartialStat {
 /// its canonical form and an approx distinct its estimate; and an ungrouped aggregate of no
 /// rows is one row of empty stats.
 pub fn finalize_groups(snap: &PartialSnapshot) -> Result<Vec<PartialGroup>, String> {
-    let distinct = snap.aggs.iter().any(|agg| agg.kind == COUNT_DISTINCT);
-    let only_distinct = snap.aggs.iter().all(|agg| agg.kind == COUNT_DISTINCT);
+    let distinct = snap
+        .aggs
+        .iter()
+        .any(|agg| agg.kind == AggKind::CountDistinct);
+    let only_distinct = snap
+        .aggs
+        .iter()
+        .all(|agg| agg.kind == AggKind::CountDistinct);
     let mut groups = if distinct && !snap.grouped && only_distinct {
         // One cardinality already, or a set of values to count.
         let count = match snap.groups.as_slice() {
@@ -242,7 +243,7 @@ pub fn finalize_groups(snap: &PartialSnapshot) -> Result<Vec<PartialGroup>, Stri
                 )
             });
             for (i, (agg, stat)) in snap.aggs.iter().zip(&group.stats).enumerate() {
-                if agg.kind != COUNT_DISTINCT {
+                if agg.kind != AggKind::CountDistinct {
                     merge_stat(&mut stats[i], stat)?;
                 } else if *last != PartialKeyPart::Null {
                     counts[i] += 1;
@@ -251,7 +252,7 @@ pub fn finalize_groups(snap: &PartialSnapshot) -> Result<Vec<PartialGroup>, Stri
         }
         let fold = |(key, (mut stats, counts)): (_, (Vec<PartialStat>, Vec<u64>))| {
             for (i, agg) in snap.aggs.iter().enumerate() {
-                if agg.kind == COUNT_DISTINCT {
+                if agg.kind == AggKind::CountDistinct {
                     stats[i] = count_stat(counts[i]);
                 }
             }
@@ -263,16 +264,21 @@ pub fn finalize_groups(snap: &PartialSnapshot) -> Result<Vec<PartialGroup>, Stri
     };
     for group in &mut groups {
         for (agg, stat) in snap.aggs.iter().zip(&mut group.stats) {
-            if agg.kind == APPROX_DISTINCT {
+            if agg.kind == AggKind::ApproxDistinct {
                 let estimate = stat.sketch.as_ref().map_or(0.0, Hll::estimate);
                 *stat = count_stat(estimate.round() as u64);
-            } else if matches!(agg.kind, KIND_COUNT_STAR | KIND_COUNT) && stat.count > 0 {
+            } else if matches!(agg.kind, AggKind::CountStar | AggKind::Count) && stat.count > 0 {
                 *stat = count_stat(stat.count);
             }
         }
     }
     if !snap.grouped && groups.is_empty() {
-        let counted = [KIND_COUNT_STAR, KIND_COUNT, COUNT_DISTINCT, APPROX_DISTINCT];
+        let counted = [
+            AggKind::CountStar,
+            AggKind::Count,
+            AggKind::CountDistinct,
+            AggKind::ApproxDistinct,
+        ];
         let stat = |agg: &PartialAggSpec| match counted.contains(&agg.kind) {
             true => count_stat(0),
             false => empty_stat(),
@@ -289,20 +295,20 @@ pub fn finalize_groups(snap: &PartialSnapshot) -> Result<Vec<PartialGroup>, Stri
 /// A reducer's snapshot with each COUNT(DISTINCT) replaced by its count: the reducer holds
 /// every (group, value) pair of its groups, so the count is final there.
 pub fn distinct_counts_snapshot(snap: &PartialSnapshot) -> Result<PartialSnapshot, String> {
-    if !snap.aggs.iter().any(|agg| agg.kind == COUNT_DISTINCT) {
+    if !snap
+        .aggs
+        .iter()
+        .any(|agg| agg.kind == AggKind::CountDistinct)
+    {
         return Ok(snap.clone());
     }
-    let key_len = if snap.grouped {
-        snap.key_len.saturating_sub(1)
-    } else {
-        0
+    let group = match snap.key_kinds.split_last() {
+        Some((_, group)) if snap.grouped => group,
+        _ => &[],
     };
-    let keep = 1u32
-        .checked_shl(key_len.into())
-        .map_or(u32::MAX, |bit| bit - 1);
     let count = |agg: &PartialAggSpec| PartialAggSpec {
-        kind: if agg.kind == COUNT_DISTINCT {
-            KIND_COUNT
+        kind: if agg.kind == AggKind::CountDistinct {
+            AggKind::Count
         } else {
             agg.kind
         },
@@ -311,9 +317,7 @@ pub fn distinct_counts_snapshot(snap: &PartialSnapshot) -> Result<PartialSnapsho
     Ok(PartialSnapshot {
         aggs: snap.aggs.iter().map(count).collect(),
         groups: finalize_groups(snap)?,
-        key_len,
-        key_float_mask: snap.key_float_mask & keep,
-        key_string_mask: snap.key_string_mask & keep,
+        key_kinds: group.to_vec(),
         limit: u32::MAX,
         offset: 0,
         ..snap.clone()
@@ -478,10 +482,15 @@ pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, S
         passed_rows: header.passed_rows,
         aggs: schema.specs().iter().map(spec).collect(),
         groups,
-        key_len: schema.key_parts() as u8,
-        key_float_mask: schema.float_keys(),
-        key_string_mask: schema.string_keys(),
+        key_kinds: key_kinds(schema),
     })
+}
+
+/// Each of `schema`'s key parts' kind.
+pub fn key_kinds(schema: &Schema) -> Vec<KeyKind> {
+    (0..schema.key_parts())
+        .map(|p| schema.key_kind(p))
+        .collect()
 }
 
 pub fn key_part(part: &PartialKeyPart) -> Result<Part<'_>, String> {

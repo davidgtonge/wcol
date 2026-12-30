@@ -3,27 +3,27 @@ use super::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
+use wcol_data::float_key::float_key;
+use wcol_data::utf8_span;
 use wcol_data::OwnedColumn;
-use wcol_data::{utf8_span, SelectionMask};
-use wcol_predicate::float_key::float_key;
 
 fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
     let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];
     let mut values = Vec::new();
-    let mut nulls = Vec::new();
+    let mut present = Vec::new();
     for key in keys {
         match key {
             Some(v) => {
                 values.push(*v);
-                nulls.push(1);
+                present.push(1);
             }
             None => {
                 values.push(0);
-                nulls.push(0);
+                present.push(0);
             }
         }
     }
-    columns.push(OwnedColumn::i64(1, values, nulls));
+    columns.push(OwnedColumn::i64(1, values, present));
     OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
@@ -31,18 +31,18 @@ fn utf8_batch(ids: &[i64], keys: &[Option<&[u8]>]) -> OwnedWcolBatch {
     let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];
     let mut offsets = vec![0u32];
     let mut bytes = Vec::new();
-    let mut nulls = Vec::new();
+    let mut present = Vec::new();
     for key in keys {
         match key {
             Some(value) => {
                 bytes.extend_from_slice(value);
-                nulls.push(1);
+                present.push(1);
             }
-            None => nulls.push(0),
+            None => present.push(0),
         }
         offsets.push(bytes.len() as u32);
     }
-    columns.push(OwnedColumn::utf8(1, offsets, bytes, nulls));
+    columns.push(OwnedColumn::utf8(1, offsets, bytes, present));
     OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
@@ -153,6 +153,51 @@ fn integer_and_string_order_matches_a_reference_sort() {
                 expect,
                 "text desc={desc} nulls_first={nulls_first}"
             );
+        }
+    }
+}
+
+/// Rows tied on some keys and not on others, on all of them too: they go by each key in turn, as
+/// where whole rows are compared, and those tied on all stay as they came.
+#[test]
+fn rows_sort_by_each_key_in_turn() {
+    let rows = 500;
+    let values = |of: i64| (0..rows).map(move |row: i64| (row * row * 7 + row * 13) % 1009 % of);
+    let whole = vec![1; rows as usize];
+    let gaps: Vec<u8> = values(3).map(|value| u8::from(value != 0)).collect();
+    let text = |value: i64| ["", "a", "ab", "b"][value as usize].as_bytes();
+    let (mut offsets, mut bytes) = (vec![0], Vec::new());
+    for value in values(4) {
+        bytes.extend_from_slice(text(value));
+        offsets.push(bytes.len() as u32);
+    }
+    let floats = values(5).map(|value| [0.0, -0.0, f64::NAN, -1.5, 2.0][value as usize]);
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, values(6).map(|value| value - 3).collect(), whole.clone()),
+        OwnedColumn::i64(1, values(7).collect(), gaps),
+        OwnedColumn::f64(2, floats.collect(), whole.clone()),
+        OwnedColumn::utf8(3, offsets, bytes, whole),
+    ])
+    .unwrap();
+    let columns = GatheredRows::gather(vec![batch], &[]).unwrap().columns;
+    for places in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2]] {
+        for bits in 0..16_usize {
+            let keys: Vec<(usize, RowSortKey)> = (places.iter().enumerate())
+                .map(|(at, &column)| {
+                    let order = KeyOrder {
+                        descending: bits >> at & 1 != 0,
+                        nulls_first: bits >> (3 - at) & 1 != 0,
+                    };
+                    (column as usize, RowSortKey { column, order })
+                })
+                .collect();
+            for keys in [&keys[..2], &keys[..]] {
+                let mut order: Vec<usize> = (0..rows as usize).rev().collect();
+                let mut expect = order.clone();
+                order_rows(&mut order, &columns, keys);
+                expect.sort_by(|&a, &b| cmp_rows(&columns, keys, a, b));
+                assert_eq!(order, expect, "{keys:?}");
+            }
         }
     }
 }
@@ -311,14 +356,14 @@ fn texts_of(batch: &OwnedWcolBatch, slot: usize) -> Vec<Option<Vec<u8>>> {
         offsets,
         lengths,
         bytes,
-        nulls,
+        present,
         ..
     } = &view.columns[slot]
     else {
         panic!("text");
     };
     (0..view.row_count)
-        .map(|row| (nulls[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row).to_vec()))
+        .map(|row| (present[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row).to_vec()))
         .collect()
 }
 
@@ -331,15 +376,15 @@ fn rows_by_id(batches: &[OwnedWcolBatch], ids: &[i64]) -> WcolResult<OwnedWcolBa
 #[test]
 fn rows_by_id_joins_column_groups_in_the_given_order() {
     // Group (id, 1) over two batches, its text plain; group (id, 2) in one, its text a
-    // dictionary's, and its last row, a repeat of id 1, not selected.
+    // dictionary's.
     let first = utf8_batch(&[2, 1], &[Some(b"two"), Some(b"one")]);
     let second = utf8_batch(&[3], &[None]);
-    let mut other = OwnedWcolBatch::of_columns(vec![
-        OwnedColumn::i64(0, vec![3, 1, 2, 1], vec![1; 4]),
+    let other = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![3, 1, 2], vec![1; 3]),
         OwnedColumn::dict_id(
             2,
-            vec![0, 1, 0, 1],
-            vec![1; 4],
+            vec![0, 1, 0],
+            vec![1; 3],
             wcol_data::DictEntries::Bytes {
                 ends: Arc::from(vec![1, 2]),
                 bytes: Arc::from(b"xy".to_vec()),
@@ -347,9 +392,6 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
         ),
     ])
     .unwrap();
-    let mut mask = SelectionMask::with_rows(4);
-    (0..3).for_each(|row| mask.set_selected(row, true));
-    other.set_selection_mask(mask);
     let joined = rows_by_id(&[first.clone(), other, second], &[3, 1, 2]).unwrap();
     assert_eq!(ids_of(&joined), vec![3, 1, 2]);
     let text = |value: &[u8]| Some(value.to_vec());
@@ -472,7 +514,7 @@ fn text_past_4_gib_is_refused() {
     let mut column = plain_col(0, Resolved::Bytes);
     push_bytes(&mut column, &vec![b'a'; 1 << 20], 1).unwrap();
     let order = vec![0; 4097];
-    let refused = ordered(&column, &order).err().unwrap();
+    let refused = ordered(&[], &column, &order).err().unwrap();
     assert_eq!(refused.class(), ErrorClass::Refused);
     // A column of another type than its rows' is still a broken invariant.
     let mut numbers = plain_col(0, Resolved::I64);

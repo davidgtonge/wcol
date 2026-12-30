@@ -1,4 +1,4 @@
-//! What the tasks and the planner check of a program's aggregates, their kinds' numbers, and how
+//! What the tasks and the planner check of a program's aggregates, their kinds in partials, and how
 //! a text value becomes a `COUNT(DISTINCT)` key.
 
 use crate::program::types::{AggExpr, AggKind};
@@ -8,18 +8,12 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind};
 /// The column of the plan's `COUNT(DISTINCT ..)` aggregates. All of them must share one
 /// column: it becomes a hidden last group key.
 pub fn distinct_column(aggregates: &[AggExpr]) -> Result<Option<u32>, String> {
-    let mut column = None;
-    for aggregate in aggregates {
-        if aggregate.kind != AggKind::CountDistinct {
-            continue;
-        }
-        let this = aggregate.column.ok_or("COUNT(DISTINCT) needs a column")?;
-        if column.is_some_and(|c| c != this) {
-            return Err("COUNT(DISTINCT) on more than one column is not supported".to_string());
-        }
-        column = Some(this);
+    let mut columns = aggregates.iter().filter_map(|agg| agg.distinct());
+    let first = columns.next();
+    if columns.any(|column| Some(column) != first) {
+        return Err("COUNT(DISTINCT) on more than one column is not supported".to_string());
     }
-    Ok(column)
+    Ok(first)
 }
 
 /// Whether a scan keys `distinct`, the column its `COUNT(DISTINCT)`s count, by 64-bit hashes of
@@ -33,27 +27,29 @@ pub fn hashes_text_distinct(
     catalog: &[CatalogColumn],
 ) -> bool {
     group_by.is_empty()
-        && aggregates
-            .iter()
-            .all(|agg| agg.kind == AggKind::CountDistinct)
+        && aggregates.iter().all(|agg| agg.distinct().is_some())
         && distinct
             .and_then(|column| catalog.get(column as usize))
-            .is_some_and(|column| column.kind == ColumnKind::Text)
+            .is_some_and(|column| column.kind() == ColumnKind::Text)
 }
 
-/// The number of `kind` in a job's partials.
-pub fn kind_tag(kind: AggKind) -> u8 {
+/// What a job's partials name `agg`: `COUNT(*)` too, which is no [`AggKind`], as it is of no
+/// column.
+pub fn partial_kind(agg: AggExpr) -> schema::AggKind {
+    use schema::AggKind as Partial;
+    let AggExpr::Of { kind, .. } = agg else {
+        return Partial::CountStar;
+    };
     match kind {
-        AggKind::CountStar => schema::COUNT_STAR,
-        AggKind::Count => schema::COUNT,
-        AggKind::Sum => schema::SUM,
-        AggKind::Avg => schema::AVG,
-        AggKind::Min => schema::MIN,
-        AggKind::Max => schema::MAX,
-        AggKind::ApproxDistinct => schema::APPROX_DISTINCT,
-        AggKind::CountDistinct => schema::COUNT_DISTINCT,
-        AggKind::VarPop => schema::VAR_POP,
-        AggKind::VarSamp => schema::VAR_SAMP,
+        AggKind::Count => Partial::Count,
+        AggKind::Sum => Partial::Sum,
+        AggKind::Avg => Partial::Avg,
+        AggKind::Min => Partial::Min,
+        AggKind::Max => Partial::Max,
+        AggKind::ApproxDistinct => Partial::ApproxDistinct,
+        AggKind::CountDistinct => Partial::CountDistinct,
+        AggKind::VarPop => Partial::VarPop,
+        AggKind::VarSamp => Partial::VarSamp,
     }
 }
 

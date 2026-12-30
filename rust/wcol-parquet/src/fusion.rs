@@ -1,4 +1,5 @@
-//! Resumable page kernel: selected once when a data page opens, matched on each resume.
+//! What a scan does of its host's filter: the predicates fused into its columns and the rows it
+//! keeps, each column's plan by them, and the kernel a data page chooses by it, once, as it opens.
 
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use crate::encoding::{Encoding, Physical};
 /// Whether a planned column's values are kept for the caller, whatever predicates are on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnRole {
+    /// Its values are kept.
     Materialize,
     /// Its values are read for its predicates alone.
     FilterOnly,
@@ -19,7 +21,7 @@ pub enum ColumnRole {
 /// The rows a scan keeps, and the columns it keeps of them: by default, all.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fusion {
-    /// One role per planned column. Empty: every column materializes.
+    /// One role per planned column, or none at all: every column materializes.
     pub roles: Vec<ColumnRole>,
     /// The predicates the scanner evaluates, on planned column indexes. One it cannot
     /// ([`plan_fusion`]) is an error.
@@ -89,21 +91,26 @@ impl ColumnPreds {
     }
 }
 
-/// What a scan does with one planned column, decided once when its filters are compiled: whether
-/// its values are kept for the caller, and its predicates.
+/// What a scan does with one planned column: its role, and its predicates, as its filters
+/// compiled.
 #[derive(Clone, Debug)]
 pub struct ColumnPlan {
-    pub materialize: bool,
+    pub role: ColumnRole,
     pub preds: ColumnPreds,
 }
 
 impl ColumnPlan {
-    /// A column kept and not filtered: the plan of every column of a scan without filters.
-    pub fn keep() -> Self {
+    /// A column of `role`, not filtered.
+    pub fn unfiltered(role: ColumnRole) -> Self {
         Self {
-            materialize: true,
+            role,
             preds: ColumnPreds::None,
         }
+    }
+
+    /// Whether its values are kept for the caller.
+    pub fn materializes(&self) -> bool {
+        self.role == ColumnRole::Materialize
     }
 }
 
@@ -199,11 +206,13 @@ impl PageKernel {
             | (Encoding::Dictionary, Physical::ByteArray, ColumnPreds::Texts(_)) => {
                 Self::DictFilter
             }
-            (Encoding::Plain, Physical::ByteArray, ColumnPreds::Texts(_)) if !plan.materialize => {
+            (Encoding::Plain, Physical::ByteArray, ColumnPreds::Texts(_))
+                if !plan.materializes() =>
+            {
                 Self::PlainBytes
             }
             (Encoding::Plain, Physical::Int32 | Physical::Int64, ColumnPreds::Ints(preds))
-                if !plan.materialize =>
+                if !plan.materializes() =>
             {
                 plain_range(preds, physical).unwrap_or(Self::Materialize)
             }

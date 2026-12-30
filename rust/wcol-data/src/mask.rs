@@ -1,6 +1,6 @@
 //! The selection mask's layout: one bit per row (`1` selected), packed little-endian into `u32`
 //! words, row `i` being bit `i & 31` of word `i >> 5`, and bits past the last row zero. The
-//! layout's primitives work on a caller's words; [`SelectionMask`] owns them for a batch.
+//! layout's primitives work on a caller's words; [`SelectionMask`] owns those of so many rows.
 //! Evaluating predicates into a mask is `wcol_predicate::mask`'s.
 
 /// Words needed for `rows` rows.
@@ -109,10 +109,6 @@ impl SelectionMask {
         self.rows
     }
 
-    pub fn all_selected(&self) -> bool {
-        self.words.is_none()
-    }
-
     /// Packed words, or `None` when every row is selected.
     pub fn words(&self) -> Option<&[u32]> {
         self.words.as_deref()
@@ -135,6 +131,7 @@ impl SelectionMask {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_selected(&self, row: usize) -> bool {
         row < self.rows && self.words().is_none_or(|words| is_set(words, row))
     }
@@ -193,7 +190,7 @@ mod tests {
     fn clearing_a_row_of_a_full_mask_keeps_the_others() {
         let mut mask = SelectionMask::all(100);
         mask.set_selected(5, true);
-        assert!(mask.all_selected());
+        assert_eq!(mask.words(), None);
         mask.set_selected(5, false);
         assert_eq!(mask.selected_count(), 99);
         assert!(!mask.is_selected(5));

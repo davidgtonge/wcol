@@ -10,12 +10,13 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
+use wcol_exec::tasks::join::joins_on;
 use wcol_parquet::footer_plan::{Leaf, Plan};
 
-use crate::plan::physical_plan::int_range;
 use crate::plan::refusal::{Refusal, Unread};
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::Alike;
+use crate::plan::sql_parser::KeyKind;
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::ResultType;
 use crate::plan::table_files::TableFiles;
@@ -28,10 +29,7 @@ pub(crate) fn check_read(columns: &[u32], files: &TableFiles<'_>) -> WcolResult<
         let Some(leaf) = leaves.get(column as usize) else {
             continue;
         };
-        let why = files
-            .unread(column)
-            .or_else(|| unread(leaf, || below_sign_bit(files.objects(), column)));
-        if let Some(why) = why {
+        if let Some(why) = unread_of(files, column, leaf) {
             let name = leaf.name.clone();
             return Err(Refusal::Column { name, why }.into());
         }
@@ -39,22 +37,37 @@ pub(crate) fn check_read(columns: &[u32], files: &TableFiles<'_>) -> WcolResult<
     Ok(())
 }
 
+/// Why WCOL does not read `column` of `files`, one table's, whose leaf is `leaf`, if it does not.
+fn unread_of(files: &TableFiles<'_>, column: u32, leaf: &Leaf) -> Option<Unread> {
+    files
+        .unread(column)
+        .or_else(|| unread(leaf, || below_sign_bit(files.objects(), column)))
+}
+
 /// The column of `files`, one table's, whose chunks take the fewest bytes, of those WCOL reads:
 /// what a scan that only counts rows reads. A scan of a CSV file counts them without a column.
-pub(crate) fn narrowest(files: &TableFiles<'_>) -> Option<u32> {
+pub(crate) fn narrowest(files: &TableFiles<'_>) -> WcolResult<Option<u32>> {
     let objects = files.objects();
-    let leaves = objects.first().map_or(0, |(_, footer)| footer.leaves.len());
-    let mut bytes = vec![0u64; leaves];
+    if objects.is_empty() {
+        return Ok(None);
+    }
+    let leaves = files.leaves()?;
+    let mut bytes = vec![0u64; leaves.len()];
     for chunk in objects.iter().flat_map(|(_, footer)| &footer.chunks) {
         if let Some(bytes) = bytes.get_mut(chunk.leaf as usize) {
             *bytes = bytes.saturating_add(chunk.pages.len);
         }
     }
-    (0u32..)
-        .zip(bytes)
-        .filter(|(column, _)| check_read(&[*column], files).is_ok())
-        .min_by_key(|(_, bytes)| *bytes)
-        .map(|(column, _)| column)
+    let mut columns: Vec<_> = (0u32..).zip(leaves).zip(bytes).collect();
+    columns.sort_by_key(|(_, bytes)| *bytes);
+    let mut columns = columns.into_iter().map(|(column, _)| column);
+    let read = columns.find(|(column, leaf)| unread_of(files, *column, leaf).is_none());
+    Ok(read.map(|(column, _)| column))
+}
+
+/// Whether WCOL reads `leaf`'s type, whatever its values are.
+pub(crate) fn is_read(leaf: &Leaf) -> bool {
+    unread(leaf, || true).is_none()
 }
 
 /// Why WCOL does not read `leaf` as its file means it, if it does not. `fits` says whether its
@@ -115,33 +128,32 @@ fn unread(leaf: &Leaf, fits: impl FnOnce() -> bool) -> Option<Unread> {
 /// Whether every value of `column` lies below its physical type's sign bit, by its chunks'
 /// statistics: each chunk holds no value, or its least is not negative. Sound in either order a
 /// writer keeps them: ordered unsigned, a chunk reaching the sign bit has a greatest value that
-/// reads negative, so below its least, and [`int_range`] drops the pair; ordered signed, its
-/// least reads negative.
+/// reads negative, so below its least, and [`int_range`] drops the pair; ordered signed, its least
+/// reads negative.
+///
+/// [`int_range`]: wcol_parquet::footer_plan::int_range
 fn below_sign_bit(objects: &[(&str, &Plan)], column: u32) -> bool {
     objects.iter().all(|(_, footer)| {
-        let empty = |row_group: u32, nulls: Option<u64>| {
-            nulls.is_some() && footer.row_groups.get(row_group as usize).copied() == nulls
-        };
         footer
             .chunks
             .iter()
             .filter(|chunk| chunk.leaf == column)
             .all(|chunk| {
-                empty(chunk.row_group, chunk.null_count)
-                    || int_range(chunk.min_i64, chunk.max_i64).is_some_and(|(min, _)| min >= 0)
+                footer.holds_no_value(chunk) || chunk.int_range.is_some_and(|(min, _)| min >= 0)
             })
     })
 }
 
-/// How a column of `logical` prints, and so reads a literal compared with it, once
-/// [`check_read`] honours it.
-pub(crate) fn print(logical: Logical) -> Print {
+/// How a column of `logical`, stored as `physical`, prints, and so reads a literal compared with
+/// it, once [`check_read`] honours it.
+pub(crate) fn print(logical: Logical, physical: PhysicalType) -> Print {
     match logical {
         Logical::Decimal { scale, .. } => Print::Decimal { scale },
         Logical::Date => Print::Date,
         Logical::Time { unit, utc } => Print::Time { unit, utc },
         Logical::Timestamp { unit, utc } => Print::Timestamp { unit, utc },
         Logical::Uuid => Print::Uuid,
+        _ if physical == PhysicalType::Boolean => Print::Boolean,
         _ => Print::Plain,
     }
 }
@@ -170,6 +182,19 @@ pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
         (Logical::String | Logical::Enum | Logical::Json, _) => ResultType::Text,
         _ => ResultType::Bytes,
     }
+}
+
+/// What `leaf`'s column is as a join's key: `None` where a join takes it as none.
+pub(crate) fn key_kind(leaf: &Leaf) -> Option<KeyKind> {
+    joins_on(leaf.physical).then_some(match (leaf.logical, leaf.physical) {
+        (
+            Logical::None | Logical::Integer { signed: true, .. },
+            PhysicalType::Int32 | PhysicalType::Int64,
+        ) => KeyKind::Integer,
+        (Logical::String, _) => KeyKind::Text,
+        (Logical::Date, _) => KeyKind::Date,
+        _ => KeyKind::Other,
+    })
 }
 
 /// How Trino differs in the type of `leaf`'s values.
@@ -205,7 +230,7 @@ pub(crate) fn alike(leaf: &Leaf) -> Alike {
 /// a DECIMAL of as many digits as its integer always holds.
 pub(crate) fn logical(print: Print, physical: PhysicalType) -> Logical {
     match print {
-        Print::Plain => Logical::None,
+        Print::Plain | Print::Boolean => Logical::None,
         Print::Decimal { scale } => Logical::Decimal {
             precision: if physical == PhysicalType::Int32 {
                 9

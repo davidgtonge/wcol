@@ -28,7 +28,7 @@ use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema;
-use wcol_aggregate::schema::{AggSpec, Part, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::Reducer;
@@ -50,7 +50,7 @@ struct Shape {
     distinct: usize,
     /// GROUP BY (int) or (int, float).
     float_key: bool,
-    aggs: Vec<(u8, u32, Agg)>,
+    aggs: Vec<(AggKind, u32, Agg)>,
     /// Resident group capacity as a fraction of `distinct`; below 1 forces spills.
     resident: f64,
 }
@@ -63,8 +63,11 @@ fn schema(shape: &Shape) -> Schema {
         .iter()
         .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
         .collect();
-    let key_parts = 1 + usize::from(shape.float_key);
-    Schema::new(key_parts, u32::from(shape.float_key) << 1, 0, specs).expect("a valid schema")
+    let key_kinds: &[KeyKind] = match shape.float_key {
+        true => &[KeyKind::Int, KeyKind::Float],
+        false => &[KeyKind::Int],
+    };
+    Schema::new(key_kinds, specs).expect("a valid schema")
 }
 
 /// A node's state for `count` rows all holding `v`.
@@ -149,17 +152,17 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> Vec<u8> {
 
 fn shapes(scale: usize) -> Vec<Shape> {
     let narrow = vec![
-        (0, u32::MAX, Agg::Count),
-        (2, 1, Agg::SumInt),
-        (3, 2, Agg::SumFloat),
-        (4, 2, Agg::MinFloat),
-        (5, 1, Agg::MaxInt),
+        (AggKind::CountStar, u32::MAX, Agg::Count),
+        (AggKind::Sum, 1, Agg::SumInt),
+        (AggKind::Avg, 2, Agg::SumFloat),
+        (AggKind::Min, 2, Agg::MinFloat),
+        (AggKind::Max, 1, Agg::MaxInt),
     ];
     let wide = (0..24)
         .map(|i| match i % 3 {
-            0 => (2, i, Agg::SumInt),
-            1 => (4, i, Agg::MinInt),
-            _ => (3, i, Agg::SumFloat),
+            0 => (AggKind::Sum, i, Agg::SumInt),
+            1 => (AggKind::Min, i, Agg::MinInt),
+            _ => (AggKind::Avg, i, Agg::SumFloat),
         })
         .collect::<Vec<_>>();
     let base = |name, distinct: usize, resident| Shape {
@@ -249,48 +252,50 @@ fn measure_shapes(scale: usize, only: &str) {
 /// `bytes_for`.
 fn clickbench_schemas() {
     let distinct = AggSpec {
-        kind: schema::COUNT_DISTINCT,
+        kind: AggKind::CountDistinct,
         column: 0,
         agg: Agg::Count,
     };
     let q9 = vec![
         distinct,
         AggSpec {
-            kind: 2,
+            kind: AggKind::Sum,
             column: 1,
             agg: Agg::SumInt,
         },
         AggSpec {
-            kind: 0,
+            kind: AggKind::CountStar,
             column: u32::MAX,
             agg: Agg::Count,
         },
         AggSpec {
-            kind: 3,
+            kind: AggKind::Avg,
             column: 2,
             agg: Agg::SumInt,
         },
     ];
     let approx = |column| AggSpec {
-        kind: schema::APPROX_DISTINCT,
+        kind: AggKind::ApproxDistinct,
         column,
         agg: Agg::Sketch,
     };
     let a3 = vec![q9[1], q9[2], q9[3], approx(4)];
-    // (name, key parts, with a COUNT(DISTINCT)'s value last, string mask, aggregates, groups).
+    // (name, key parts, with a COUNT(DISTINCT)'s value last, aggregates, groups).
     // A group's sketches take 256 bytes each of arena (`host::config`), so fewer groups.
-    let shapes = [
-        ("Q4: global", 1, 0, vec![distinct], 100_000),
-        ("Q8: one int group", 2, 0, vec![distinct], 100_000),
-        ("Q9: Q8 and 3 aggregates", 2, 0, q9, 100_000),
-        ("Q13: string group", 2, 0b01, vec![distinct], 100_000),
-        ("A2: one sketch", 1, 0, vec![approx(4)], 20_000),
-        ("A3: A2 and 3 aggregates", 1, 0, a3, 20_000),
-        ("A4: two sketches", 1, 0, vec![approx(4), approx(5)], 20_000),
+    let (one, two) = ([KeyKind::Int], [KeyKind::Int; 2]);
+    let string = [KeyKind::String, KeyKind::Int];
+    let shapes: [(_, &[KeyKind], _, _); 7] = [
+        ("Q4: global", &one, vec![distinct], 100_000),
+        ("Q8: one int group", &two, vec![distinct], 100_000),
+        ("Q9: Q8 and 3 aggregates", &two, q9, 100_000),
+        ("Q13: string group", &string, vec![distinct], 100_000),
+        ("A2: one sketch", &one, vec![approx(4)], 20_000),
+        ("A3: A2 and 3 aggregates", &one, a3, 20_000),
+        ("A4: two sketches", &one, vec![approx(4), approx(5)], 20_000),
     ];
     println!("{:<24} {:>9} {:>9}", "shape", "bytes_for", "new heap");
-    for (name, parts, strings, specs, groups) in shapes {
-        let schema = Schema::new(parts, 0, strings, specs).expect("a valid schema");
+    for (name, key, specs, groups) in shapes {
+        let schema = Schema::new(key, specs).expect("a valid schema");
         let config = host::config(schema, INPUTS, groups);
         let expect = Reducer::bytes_for(&config).expect("a config that fits");
         let blocks = spill_blocks(&config);

@@ -30,8 +30,8 @@ pub enum ProgramKind {
 /// once, where the program's reading begins ([`ProgramKind::malformed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
-    /// It was written in this version of its wire, which is not the one read here.
-    Version(u8),
+    /// It was written in another version of its wire than the one read here.
+    Version { written: u8, expected: u8 },
     /// Its bytes end before it does.
     CutShort,
     /// It ends before its bytes do.
@@ -68,7 +68,9 @@ impl fmt::Display for WireError {
             ProgramKind::ResultColumns => "result columns: ",
         })?;
         match self.why {
-            Malformed::Version(version) => write!(f, "version {version} is not the one read here"),
+            Malformed::Version { written, expected } => {
+                write!(f, "version {written}, expected {expected}")
+            }
             Malformed::CutShort => f.write_str("cut short"),
             Malformed::TrailingBytes => f.write_str("trailing bytes"),
             Malformed::UnknownTag { what, tag } => write!(f, "{tag} is no {what}"),

@@ -9,14 +9,14 @@
 //! A pair must be complete before it contributes: the same pair in two spill runs is one value,
 //! but its two records would contribute twice. So only a final pass folds.
 
-use crate::schema::{Schema, COUNT_DISTINCT};
+use crate::schema::{AggKind, Schema};
 
 /// Turn `row`, the state of a pair whose value is `present` (not NULL), into its contribution
 /// to its group, in place.
 pub(crate) fn contribute(schema: &Schema, present: bool, row: &mut [u64]) {
     let spans = crate::agg::spans(schema.aggs());
     for (spec, (_, span)) in schema.specs().iter().zip(spans) {
-        if spec.kind == COUNT_DISTINCT {
+        if spec.kind == AggKind::CountDistinct {
             // A count's state is its one word.
             row[span.start] = u64::from(present);
         }
@@ -28,17 +28,17 @@ mod tests {
     use super::*;
     use crate::agg::{merge_row, Agg};
     use crate::pack::CANONICAL;
-    use crate::schema::AggSpec;
+    use crate::schema::{AggSpec, KeyKind};
 
     /// GROUP BY an int: COUNT(DISTINCT) of an int, COUNT(*) and SUM.
     fn schema() -> Schema {
         let spec = |kind, column, agg| AggSpec { kind, column, agg };
         let specs = vec![
-            spec(COUNT_DISTINCT, 3, Agg::Count),
-            spec(0, u32::MAX, Agg::Count),
-            spec(2, 4, Agg::SumInt),
+            spec(AggKind::CountDistinct, 3, Agg::Count),
+            spec(AggKind::CountStar, u32::MAX, Agg::Count),
+            spec(AggKind::Sum, 4, Agg::SumInt),
         ];
-        Schema::new(2, 0, 0, specs).unwrap()
+        Schema::new(&[KeyKind::Int; 2], specs).unwrap()
     }
 
     /// The key of the pair (`group`, `value`), with `None` for NULL, as `schema()`'s tables
@@ -106,11 +106,11 @@ mod tests {
     #[test]
     fn an_ungrouped_pair_is_its_value_alone() {
         let specs = vec![AggSpec {
-            kind: COUNT_DISTINCT,
+            kind: AggKind::CountDistinct,
             column: 0,
             agg: Agg::Count,
         }];
-        let s = Schema::new(1, 0, 0b1, specs).unwrap();
+        let s = Schema::new(&[KeyKind::String], specs).unwrap();
         let mut key = 0u32.to_be_bytes().to_vec();
         key.extend(2u32.to_be_bytes());
         key.extend(b"ab");

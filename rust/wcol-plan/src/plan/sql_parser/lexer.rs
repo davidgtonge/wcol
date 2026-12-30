@@ -1,6 +1,7 @@
 //! Tokens and the lexer.
 
 use super::*;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TokKind {
@@ -219,27 +220,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'"' => return self.quoted_ident(start),
-            b'\'' => {
-                // String literal; `''` is a quote inside it.
-                let mut closed = false;
-                while let Some(n) = self.peek_byte() {
-                    self.i += 1;
-                    if n == b'\'' {
-                        if self.peek_byte() == Some(b'\'') {
-                            self.i += 1;
-                            continue;
-                        }
-                        closed = true;
-                        break;
-                    }
-                }
-                if !closed {
-                    // To the text's end: a backslash in the literal may be DuckDB's escape of
-                    // the quote this lexer pairs with the next, and so end it there.
-                    return Err(self.not_sql("unterminated string literal", start, self.len));
-                }
-                TokKind::Str
-            }
+            b'\'' => self.text(start)?,
             _ if is_ident_start(c) => {
                 while let Some(n) = self.peek_byte() {
                     if is_ident_continue(n) {
@@ -250,51 +231,7 @@ impl<'a> Lexer<'a> {
                 }
                 TokKind::Ident
             }
-            _ if is_digit(c) => {
-                while let Some(n) = self.peek_byte() {
-                    if is_digit(n) {
-                        self.i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let mut is_float = false;
-                if self.peek_byte() == Some(b'.')
-                    && self.b.get(self.i + 1).is_some_and(|d| is_digit(*d))
-                {
-                    is_float = true;
-                    self.i += 1;
-                    while let Some(n) = self.peek_byte() {
-                        if is_digit(n) {
-                            self.i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                if matches!(self.peek_byte(), Some(b'e' | b'E')) {
-                    let mut exp = self.i + 1;
-                    if matches!(self.b.get(exp).copied(), Some(b'+' | b'-')) {
-                        exp += 1;
-                    }
-                    if self.b.get(exp).is_some_and(|d| is_digit(*d)) {
-                        is_float = true;
-                        self.i = exp + 1;
-                        while let Some(n) = self.peek_byte() {
-                            if is_digit(n) {
-                                self.i += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if is_float {
-                    TokKind::Num
-                } else {
-                    TokKind::Int
-                }
-            }
+            _ if is_digit(c) => self.number(),
             // No SQL has a backslash outside a literal. Any other character may be DuckDB's.
             b'\\' => return Err(self.not_sql("unexpected character", start, start)),
             _ => return Err(ParseError::unsupported("unexpected character", start)),
@@ -312,6 +249,55 @@ impl<'a> Lexer<'a> {
         };
 
         Ok(Tok { kind, start, lex })
+    }
+
+    /// A text, from just past the quote that opens it at `start`; `''` is a quote inside it.
+    fn text(&mut self, start: usize) -> PResult<TokKind> {
+        while let Some(byte) = self.bump() {
+            if byte != b'\'' {
+                continue;
+            }
+            if self.peek_byte() != Some(b'\'') {
+                return Ok(TokKind::Str);
+            }
+            self.i += 1;
+        }
+        // To the text's end: a backslash in the literal may be DuckDB's escape of the quote this
+        // lexer pairs with the next, and so end it there.
+        Err(self.not_sql("unterminated string literal", start, self.len))
+    }
+
+    /// A number, from just past its first digit. A letter or a `_` that follows it starts the next
+    /// token: DuckDB reads `1a` as `1 AS a`.
+    fn number(&mut self) -> TokKind {
+        let mut kind = TokKind::Int;
+        self.digits();
+        if self.peek_byte() == Some(b'.') && self.digit_at(self.i + 1) {
+            self.i += 1;
+            self.digits();
+            kind = TokKind::Num;
+        }
+        if matches!(self.peek_byte(), Some(b'e' | b'E')) {
+            let signed = matches!(self.b.get(self.i + 1), Some(b'+' | b'-'));
+            let exponent = self.i + 1 + usize::from(signed);
+            if self.digit_at(exponent) {
+                self.i = exponent;
+                self.digits();
+                kind = TokKind::Num;
+            }
+        }
+        kind
+    }
+
+    /// Skips digits, and each `_` between two of them.
+    fn digits(&mut self) {
+        while self.digit_at(self.i) || self.peek_byte() == Some(b'_') && self.digit_at(self.i + 1) {
+            self.i += 1;
+        }
+    }
+
+    fn digit_at(&self, at: usize) -> bool {
+        self.b.get(at).is_some_and(|&c| is_digit(c))
     }
 
     /// `"name"`, from just past its opening quote. Names borrow the SQL text, so one with a `""`
@@ -334,6 +320,14 @@ impl<'a> Lexer<'a> {
             start,
             lex: name,
         })
+    }
+}
+
+/// The number `lex` writes, without the `_`s between its digits.
+pub(super) fn number<T: FromStr>(lex: &str) -> Result<T, T::Err> {
+    match lex.contains('_') {
+        true => lex.replace('_', "").parse(),
+        false => lex.parse(),
     }
 }
 

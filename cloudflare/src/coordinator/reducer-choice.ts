@@ -55,15 +55,16 @@ export function chooseReducers(request: ReducerRequest, groupBytes: number): Red
 }
 
 /**
- * What the planner is told for container reducers: the instance's group budget and
- * `CONTAINER_REDUCERS`, unless the request set its own.
+ * What the planner is told for container reducers: the instance's group budget, unless the
+ * request set its own, and `CONTAINER_REDUCERS`, which gives way to the request's count and to
+ * the output streams a scan has.
  */
 export function containerPlanKnobs(
-  request: { readonly targetGroupBytes?: number; readonly hashReducers?: number },
+  request: { readonly targetGroupBytes?: number },
   instance: ContainerInstance,
-): { targetGroupBytes: number; hashReducers: number } {
+): { targetGroupBytes: number; preferredReducers: number } {
   return {
     targetGroupBytes: request.targetGroupBytes ?? containerGroupBytes(instance),
-    hashReducers: request.hashReducers ?? CONTAINER_REDUCERS,
+    preferredReducers: CONTAINER_REDUCERS,
   };
 }

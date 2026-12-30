@@ -1,12 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use wcol_data::catalog::Logical;
 use wcol_data::error::ErrorClass;
 
 use super::*;
 use crate::plan::execution_graph::{
     EdgeStream, EdgeTransport, ExecutionGraph, ExecutionTask, SlotId, TaskProgram,
 };
-use crate::plan::physical_plan::{CrossSlot, HashAggregateConfig, ROWS_PER_REDUCER};
+use crate::plan::physical_plan::{
+    CrossSlot, HashAggregateConfig, ROWS_FOR_SPEED, ROWS_PER_REDUCER,
+};
 use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
 use crate::plan::subquery::{answer_subqueries, Answered};
@@ -17,9 +20,12 @@ use wcol_predicate::Predicate;
 
 /// The feature matrix's `tiny.parquet`: eight rows, `n` repeated and NULL.
 fn tiny() -> Plan {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/features/tiny.parquet");
-    open_plan(&path).unwrap().1
+    fixture("tiny.parquet")
+}
+
+fn fixture(name: &str) -> Plan {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/features");
+    open_plan(&folder.join(name)).unwrap().1
 }
 
 /// The graph of `sql`, a JOIN of table `hits`, `footer`, by a host of 4 nodes whose slots
@@ -42,7 +48,7 @@ fn plan_on(
     cross_slot: CrossSlot,
 ) -> WcolResult<ExecutionPlan> {
     let names = Names::default();
-    let written = parse_sql(sql.into(), &[], &names).unwrap();
+    let written = parse_sql(sql.into(), &[], &names, None).unwrap();
     let (query, written) = inline(&written, &[]).unwrap();
     let sources = hits(footer);
     let config = PhysicalPlannerConfig {
@@ -71,7 +77,15 @@ const SELF_JOIN: &str =
 
 #[test]
 fn each_side_scan_sends_each_join_task_its_partition() {
-    let exec = plan(SELF_JOIN, tiny(), CrossSlot::Thread).unwrap();
+    // The second builds the side it keeps: a row of it in two tasks could be sent twice.
+    let kept_built = "SELECT a.id, b.s FROM hits a LEFT JOIN hits b ON a.n = b.n";
+    for sql in [SELF_JOIN, kept_built] {
+        each_scan_sends_by_hash(sql);
+    }
+}
+
+fn each_scan_sends_by_hash(sql: &str) {
+    let exec = plan(sql, tiny(), CrossSlot::Thread).unwrap();
     let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = &exec else {
         panic!("a join plans a graph");
     };
@@ -114,7 +128,7 @@ fn each_side_scan_sends_each_join_task_its_partition() {
 #[test]
 fn each_sides_scans_read_their_tables_objects_and_claim_apart() {
     let names = Names::default();
-    let written = parse_sql(SELF_JOIN.into(), &[], &names).unwrap();
+    let written = parse_sql(SELF_JOIN.into(), &[], &names, None).unwrap();
     let (query, written) = inline(&written, &[]).unwrap();
     let file = |footer| TableFile::Parquet(Arc::new(footer));
     let mut sources = Sources::default();
@@ -155,7 +169,8 @@ fn large() -> Plan {
             .chunks
             .extend(chunks.iter().cloned().map(|mut chunk| {
                 chunk.row_group = row_group;
-                chunk.max_i64 = chunk.min_i64.map(|min| min + footer.rows as i64);
+                let range = chunk.int_range;
+                chunk.int_range = range.map(|(min, _)| (min, min + footer.rows as i64));
                 (chunk.distinct_count, chunk.pages.dictionary) = (None, None);
                 chunk
             }));
@@ -182,7 +197,7 @@ fn a_step_writes_no_more_files_than_a_side_has_scans() {
         max_nodes: 128,
         ..PhysicalPlannerConfig::default()
     };
-    let written = parse_sql(sql.into(), &[], &names).unwrap();
+    let written = parse_sql(sql.into(), &[], &names, None).unwrap();
     let step = answer_subqueries(written, &mut sources, &[], 8192, &config).unwrap();
     let Answered::Next(ExecutionPlan::Graph(ExecutionGraph { tasks, .. }), ..) = step else {
         panic!("the derived table is a step");
@@ -198,7 +213,7 @@ fn a_set_that_may_be_past_a_lists_cap_is_written_as_a_table() {
     let writes_table = |set: &str, footer: Plan| {
         let names = Names::default();
         let sql = format!("SELECT COUNT(*) FROM hits WHERE n IN ({set})");
-        let written = parse_sql(sql.as_str().into(), &[], &names).unwrap();
+        let written = parse_sql(sql.as_str().into(), &[], &names, None).unwrap();
         let config = PhysicalPlannerConfig::default();
         let step = answer_subqueries(written, &mut hits(footer), &[], 8192, &config).unwrap();
         let Answered::Next(mut exec, ..) = step else {
@@ -262,6 +277,38 @@ fn the_join_task_count_is_a_power_of_two_within_the_reducer_cap() {
     assert_eq!(join_task_count(3 * target, 0, &hash), 4.min(most));
 }
 
+/// A join of rows enough for more tasks has one for each thread, and no more until a task would
+/// join more than the most: past the threads, tasks only take turns.
+#[test]
+fn a_joins_tasks_fill_the_threads_and_do_not_pass_them() {
+    let on = |threads, max_reducers| HashAggregateConfig {
+        join_tasks_for_speed: threads,
+        max_reducers,
+        ..HashAggregateConfig::default()
+    };
+    let most = HashAggregateConfig::default().max_reducers;
+    let tasks = |rows, threads| join_task_count(0, rows, &on(Some(threads), most));
+    assert_eq!(tasks(ROWS_FOR_SPEED, 4), 1);
+    assert_eq!(tasks(ROWS_FOR_SPEED + 1, 4), 2);
+    assert_eq!(tasks(2 * ROWS_FOR_SPEED + 1, 4), 4);
+    assert_eq!(tasks(4 * ROWS_FOR_SPEED + 1, 4), 4);
+    assert_eq!(tasks(4 * ROWS_FOR_SPEED + 1, 8), 8);
+    // Six threads have four tasks: a count is a power of two.
+    assert_eq!(tasks(4 * ROWS_FOR_SPEED, 6), 4);
+    // Whatever the threads, a task joins no more than its most.
+    assert_eq!(tasks(4 * ROWS_PER_REDUCER + 1, 4), 8);
+    // On one thread, or where the host does not say, a join has as many as its rows need.
+    for threads in [None, Some(1)] {
+        let tasks = |rows| join_task_count(0, rows, &on(threads, most));
+        assert_eq!(
+            (tasks(ROWS_PER_REDUCER), tasks(ROWS_PER_REDUCER + 1)),
+            (1, 2)
+        );
+    }
+    // A graph planned with fewer tasks has no more for its threads.
+    assert_eq!(join_task_count(0, ROWS_PER_REDUCER, &on(Some(8), 2)), 2);
+}
+
 /// On Workers a small join runs whole on the coordinator; a larger one's joins and scans each on a
 /// node of their own, and what takes the joins' whole streams on the coordinator.
 #[test]
@@ -306,15 +353,16 @@ fn a_join_but_on_an_equality_of_integers_or_text_is_refused() {
     }
 }
 
-/// A LEFT, SEMI or ANTI JOIN builds its right side, however few bytes its left sends, and
-/// probes with its left. Its ON's predicate of both sides is its residual, a right-side ON
-/// predicate filters the right side's scan, and a left-side one is the residual too, but in a
-/// SEMI JOIN, where it filters the left side's scan. A LEFT JOIN's right columns may be NULL.
+/// A LEFT JOIN whose left side sends more bytes builds its right side, as a SEMI or ANTI JOIN does
+/// whatever its sides send, and probes with its left. Its ON's predicate of both sides is its
+/// residual, a right-side ON predicate filters the right side's scan, and a left-side one is the
+/// residual too, but in a SEMI JOIN, where it filters the left side's scan. A LEFT JOIN's right
+/// columns may be NULL.
 #[test]
 fn a_join_that_keeps_left_rows_builds_its_right_side() {
     let width = tiny().leaves.len() as u32;
     for (word, kind) in [
-        ("LEFT", JoinKind::Left),
+        ("LEFT", JoinKind::Outer(Side::Probe)),
         ("SEMI", JoinKind::Semi),
         ("ANTI", JoinKind::Anti),
     ] {
@@ -351,7 +399,38 @@ fn a_join_that_keeps_left_rows_builds_its_right_side() {
         // `id` holds no NULL, but on the right of a LEFT JOIN.
         let nullable = |id: u32| program.catalog[id as usize].may_be_null();
         assert!(!nullable(0), "{sql}");
-        assert_eq!(nullable(width), kind == JoinKind::Left, "{sql}");
+        assert_eq!(nullable(width), word == "LEFT", "{sql}");
+    }
+}
+
+/// A LEFT JOIN whose left side sends fewer bytes builds that side, and keeps its rows still: its
+/// right side's columns may be NULL, and its left's not.
+#[test]
+fn a_left_join_builds_a_smaller_left_side() {
+    let width = tiny().leaves.len() as u32;
+    let sql = "SELECT a.id, b.s FROM hits a LEFT JOIN hits b ON a.n = b.n";
+    let exec = plan(sql, tiny(), CrossSlot::Thread).unwrap();
+    let (_, program) = joins(&exec)[0];
+    assert_eq!(program.kind, JoinKind::Outer(Side::Build));
+    assert_eq!(
+        (program.keys[0].build, program.keys[0].probe),
+        (1, width + 1)
+    );
+    let nullable = |id: u32| program.catalog[id as usize].may_be_null();
+    assert_eq!((nullable(0), nullable(width)), (false, true));
+}
+
+/// The side built is the one whose rows its filter leaves fewer bytes of, though its columns hold
+/// more: here the right, which sends a text the left does not.
+#[test]
+fn a_join_builds_the_side_its_filter_leaves_smaller() {
+    let sql = |filter: &str| {
+        format!("SELECT a.id, b.s FROM hits a JOIN hits b ON a.n = b.n WHERE a.id > 0 {filter}")
+    };
+    let width = tiny().leaves.len() as u32;
+    for (filter, build) in [("", 1), ("AND b.id = 3 AND b.f = 2", width + 1)] {
+        let exec = plan(&sql(filter), tiny(), CrossSlot::Thread).unwrap();
+        assert_eq!(joins(&exec)[0].1.keys[0].build, build, "{filter}");
     }
 }
 
@@ -384,15 +463,60 @@ fn a_full_join_drops_no_row_of_a_side() {
     }
 }
 
-/// After a SEMI or ANTI JOIN its right side's columns are gone, as DuckDB has them.
+/// After a SEMI or ANTI JOIN its right side's columns are gone, as DuckDB has them, for a window
+/// too.
 #[test]
 fn a_semi_join_s_right_columns_are_refused_after_it() {
     for sql in [
         "SELECT b.id FROM hits a SEMI JOIN hits b ON a.n = b.n",
         "SELECT a.id FROM hits a ANTI JOIN hits b ON a.n = b.n WHERE b.id > 1",
+        "SELECT a.id, RANK() OVER (ORDER BY b.id) AS r FROM hits a SEMI JOIN hits b ON a.n = b.n",
+        "SELECT b.id, RANK() OVER (ORDER BY a.id) AS r FROM hits a ANTI JOIN hits b ON a.n = b.n",
     ] {
         let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused, "{sql}: {refused}");
+        assert_eq!(
+            refused.to_string(),
+            "a column of a SEMI or ANTI JOIN's right side after the join",
+            "{sql}"
+        );
+    }
+}
+
+/// A window's own column is made of the joined rows, of no side.
+#[test]
+fn a_window_runs_over_a_semi_join_s_rows() {
+    for join in ["SEMI", "ANTI"] {
+        let sql = format!(
+            "SELECT a.id, RANK() OVER (PARTITION BY a.g ORDER BY a.n + 1) AS r \
+             FROM hits a {join} JOIN hits b ON a.n = b.n ORDER BY r"
+        );
+        let planned = plan(&sql, tiny(), CrossSlot::Thread);
+        assert!(planned.is_ok(), "{join}: {:?}", planned.err());
+    }
+}
+
+/// The key a side computes is sent as the type of the file's column beside it, in one unit with
+/// it. A day beside an instant is refused: its midnight is a time zone's.
+#[test]
+fn a_computed_key_has_the_type_of_the_column_beside_it() {
+    let times = |on: &str| {
+        let sql = format!("SELECT a.id FROM hits a JOIN hits b ON {on}");
+        plan(&sql, fixture("times.parquet"), CrossSlot::Thread)
+    };
+    for (on, logical) in [
+        ("CAST(a.ts AS DATE) = b.d", Logical::Date),
+        ("b.d = CAST(a.ts AS DATE)", Logical::Date),
+        ("a.d = b.ts", fixture("times.parquet").leaves[3].logical),
+    ] {
+        let exec = times(on).unwrap();
+        let (_, program) = joins(&exec)[0];
+        let of = |column: u32| program.catalog[column as usize].logical;
+        assert_eq!(of(program.keys[0].build), logical, "{on}");
+        assert_eq!(of(program.keys[0].probe), logical, "{on}");
+    }
+    for on in ["CAST(a.tz AS DATE) = b.d", "a.d = b.tz", "a.ts = b.tz"] {
+        assert_eq!(times(on).unwrap_err().class(), ErrorClass::Refused, "{on}");
     }
 }
 
@@ -435,17 +559,10 @@ fn each_equality_of_each_side_is_a_key_part() {
             assert_eq!(keys, &[4, 5, 1]);
         }
     }
-    // NULL-safe only as a key of a column of each side.
-    for sql in [
-        "SELECT a.id FROM hits a JOIN hits b ON a.n = b.n AND a.s IS NOT DISTINCT FROM a.g",
-        "SELECT a.id FROM hits a JOIN hits b ON a.n = b.n WHERE a.s IS NOT DISTINCT FROM b.s",
-    ] {
-        assert!(plan(sql, tiny(), CrossSlot::Thread).is_err(), "{sql}");
-    }
 }
 
-/// An INNER or a FULL JOIN builds the side that sends fewer bytes, the left of equals; the
-/// others build the right, whatever its size.
+/// An INNER or a FULL JOIN builds the side that sends fewer bytes, the left of equals; so does a
+/// LEFT JOIN, but the right of equals; a SEMI or ANTI JOIN builds the right, whatever its size.
 #[test]
 fn a_join_builds_its_smaller_side_where_its_kind_lets_it() {
     let roles = |build, probe| Roles { build, probe };
@@ -454,8 +571,39 @@ fn a_join_builds_its_smaller_side_where_its_kind_lets_it() {
         assert_eq!(Roles::of(kind, [5, 10]), roles(0, 1));
         assert_eq!(Roles::of(kind, [5, 5]), roles(0, 1));
     }
-    for kind in [Kind::Left, Kind::Semi, Kind::Anti] {
+    assert_eq!(Roles::of(Kind::Left, [10, 5]), roles(1, 0));
+    assert_eq!(Roles::of(Kind::Left, [5, 10]), roles(0, 1));
+    assert_eq!(Roles::of(Kind::Left, [5, 5]), roles(1, 0));
+    for kind in [Kind::Semi, Kind::Anti] {
         assert_eq!(Roles::of(kind, [5, 10]), roles(1, 0));
         assert_eq!(Roles::of(kind, [10, 5]), roles(1, 0));
     }
+}
+
+/// A WHERE's OR of one side's columns runs in its scan, but of the side a LEFT JOIN fills with
+/// NULLs over the joined rows: there a row it drops would leave its left row paired with none.
+#[test]
+fn an_or_of_one_side_runs_in_its_scan_but_where_the_join_fills_it() {
+    let filters = |kind: &str, side: &str| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM hits a {kind} JOIN hits b ON a.n = b.n \
+             WHERE (({side}.g = 'a' AND {side}.n > 2) OR {side}.n = 5)"
+        );
+        let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
+            panic!("a join plans a graph");
+        };
+        let scans: usize = (tasks.iter())
+            .filter_map(|task| match &task.program {
+                TaskProgram::Scan(scan) => Some(scan.filter.len()),
+                _ => None,
+            })
+            .sum();
+        (scans, joins(&exec)[0].1.filter.len())
+    };
+    assert_eq!(filters("INNER", "a"), (1, 0));
+    assert_eq!(filters("INNER", "b"), (1, 0));
+    assert_eq!(filters("LEFT", "a"), (1, 0));
+    assert_eq!(filters("LEFT", "b"), (0, 1));
+    assert_eq!(filters("FULL", "a"), (0, 1));
 }

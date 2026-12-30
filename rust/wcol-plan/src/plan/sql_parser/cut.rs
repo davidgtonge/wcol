@@ -10,7 +10,6 @@
 
 use super::fuse::conjuncts;
 use super::lower::same_name;
-use super::unnest::source_name;
 use super::walk::{nested_mut, visit_all};
 use super::{Expr, Function, Ident, Join, Query, Source, Window, Written};
 use wcol_predicate::CmpOp;
@@ -137,7 +136,7 @@ fn sources<'q, 'a>(query: &'q mut Written<'a>) -> Vec<(&'q mut Source<'a>, Vec<B
     let conjuncts = query.where_.clone().map_or_else(Vec::new, conjuncts);
     let bounds: Vec<_> = conjuncts.iter().filter_map(bound).collect();
     let of = |source: &'q mut Source<'a>, alias: Option<Ident<'a>>, one: bool| {
-        let name = alias.or(source_name(source));
+        let name = alias.or(source.name());
         let of_it = |bound: &&Bound<'a>| match bound.table {
             Some(table) => name.is_some_and(|name| same_name(table, name)),
             None => one,

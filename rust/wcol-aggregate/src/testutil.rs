@@ -11,7 +11,7 @@ use crate::arena::Slot;
 use crate::columns::{Layout, Widths};
 use crate::combine::KeyRows;
 use crate::pack::{Packing, CANONICAL};
-use crate::schema::{AggSpec, Schema};
+use crate::schema::{AggKind, AggSpec, Schema};
 use crate::table::{self, Batch, Consumed, GroupTable, TableSize};
 use crate::ConfigError;
 
@@ -181,7 +181,7 @@ impl Groups {
 }
 
 /// An aggregate of wire kind `kind` over column 1, kept as `agg`.
-pub fn spec(kind: u8, agg: Agg) -> AggSpec {
+pub fn spec(kind: AggKind, agg: Agg) -> AggSpec {
     AggSpec {
         kind,
         column: 1,

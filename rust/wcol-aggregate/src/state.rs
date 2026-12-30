@@ -52,7 +52,7 @@ pub(crate) struct Common {
     /// The groups a cut to any may still output ([`Cut::Any`]); `None` when nothing bounds them.
     ///
     /// [`Cut::Any`]: crate::Cut::Any
-    pub(crate) owed: Option<usize>,
+    pub(crate) owed: Option<u64>,
     pub(crate) folded: Folded,
     pub(crate) decoded: Decoded,
     pub(crate) scratch: Scratch,
@@ -106,8 +106,7 @@ pub(crate) struct Dims {
     pub(crate) most_held: usize,
     /// The longest key.
     pub(crate) max_key: usize,
-    /// Most rows per decoded slice: what a States frame of the schema holds
-    /// ([`Reducer::with_slices`]).
+    /// Most rows per decoded slice: what a States frame of the schema holds, or fewer in a test.
     pub(crate) frame_rows: usize,
     /// An output frame's payload bytes at most.
     pub(crate) payload: usize,
@@ -123,7 +122,7 @@ pub(crate) struct Dims {
     /// The cut to the top groups, when the query ranks them.
     pub(crate) rank: Option<Rank>,
     /// The groups a cut to any outputs at most.
-    pub(crate) any: Option<usize>,
+    pub(crate) any: Option<u64>,
 }
 
 /// Output only the `keep` first groups in rank order, the count being word `word` of a row.

@@ -158,10 +158,8 @@ fn a_row_limit_without_order_scans_only_until_it_has_its_rows() {
         ),
     ];
     // The last two land reads late, some for scans that have ended.
-    let late = Threads {
-        io_jitter: Some((7, Duration::from_millis(2))),
-        ..Threads::new(NODES as usize)
-    };
+    let mut late = Threads::new(NODES as usize);
+    late.io_jitter = Some((7, Duration::from_millis(2)));
     let orders = [Order::Tiers, Order::Seeded(3)].map(Executor::from);
     for executor in [threads(), orders[0], orders[1], late.into()] {
         for (sql, want, most) in cases {
@@ -236,9 +234,10 @@ fn a_scan_with_its_rows_ends_while_reads_it_made_ahead_are_out() {
         ("SELECT URL FROM hits WHERE AdvEngineID = 0 LIMIT 5", 5),
         ("SELECT URL FROM hits WHERE AdvEngineID = 52 LIMIT 20", 20),
     ];
-    let io = |io| Threads {
-        io,
-        ..Threads::new(NODES as usize)
+    let io = |io| {
+        let mut threads = Threads::new(NODES as usize);
+        threads.io = io;
+        threads
     };
     // With a thread for each place, every read submitted is out at once, and is counted.
     let on_threads = [io(2), io(16), io(IO_PLACES)].map(Executor::Threads);

@@ -10,7 +10,8 @@ use crate::column::{ChunkReader, Dictionaries, IdRoom, Output};
 use crate::encoding::{self, Encoding, Physical};
 use crate::footer::{self, Footer, Unsupported};
 use crate::schedule::{Buffer, Chunk};
-use crate::{codec, state, Config, Error, Setting};
+use crate::window::Data;
+use crate::{codec, fusion, Config, Error, Setting};
 
 /// What [`Scanner::new`] allocates for `config`, exactly: the scan's whole memory.
 pub fn bytes_for(footer: &Footer, config: &Config) -> Result<usize, Error> {
@@ -79,7 +80,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
         ]),
         reads: sum(&[
             bytes::<Buffer>(config.window),
-            bytes::<Box<[u8]>>(config.window),
+            bytes::<Data>(config.window),
             config.window.saturating_mul(config.read_bytes),
         ]),
         header: config.header_bytes,
@@ -87,7 +88,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
             bytes::<Output>(n),
             bytes::<Range<usize>>(n),
             bytes::<ChunkReader>(n),
-            bytes::<state::ColumnPlan>(n),
+            bytes::<fusion::ColumnPlan>(n),
             // The fill order and the load queue.
             bytes::<usize>(n).saturating_mul(2),
             bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),
@@ -109,7 +110,7 @@ pub(crate) fn id_room(footer: &Footer, column: usize) -> IdRoom {
 
 /// The row groups a scan reads: those of some rows.
 fn read_row_groups(footer: &Footer) -> impl Iterator<Item = usize> + Clone + '_ {
-    (0..footer.row_groups.len()).filter(|&g| footer.row_groups[g] > 0)
+    (0..footer.row_groups().len()).filter(|&g| footer.row_groups()[g] > 0)
 }
 
 fn bytes<T>(len: usize) -> usize {
@@ -127,8 +128,15 @@ pub(crate) fn physical(footer: &Footer, column: usize) -> Physical {
 pub struct Budgets {
     pub page_bytes: usize,
     pub dictionary_bytes: usize,
-    /// [`STRING_BYTES`] if some column may claim the string buffer ([`string_share`]), else 0.
+    /// `STRING_BYTES` if some column may claim the string buffer (`string_share`), else 0.
     pub string_bytes: usize,
+}
+
+impl Budgets {
+    /// What the dictionaries take: their bytes, and an end and an acceptance byte an entry.
+    pub fn dictionary_room(self) -> usize {
+        Dictionaries::bytes_for(self.dictionary_bytes)
+    }
 }
 
 /// A scan's string buffer, when it has one. Strings fill a batch before numbers, so a smaller
@@ -143,19 +151,25 @@ pub const STRING_BYTES: usize = 4 << 20;
 /// largest (70 bytes) and still small beside the rest of a scan.
 pub const HEADER_BYTES: usize = 64 << 10;
 
-/// The read window a scan of `columns` needs, within `window` buffers of `read_bytes`: as
-/// `(window, read_bytes)`. A read never runs past a run of a row group's chunks adjacent in the
-/// file (gaps of at most `gap_bytes`), so no buffer needs more than the longest run, and the
-/// window needs no more buffers than all row groups' runs take reads: reading ahead across row
-/// groups keeps its concurrency, and a scan with little to read does not hold all of `window`.
-/// With nothing to read, one byte of one buffer.
+/// The buffers a scan reads into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadWindow {
+    pub buffers: usize,
+    /// The bytes of each.
+    pub read_bytes: usize,
+}
+
+/// The read window a scan of `columns` needs, within `most`. A read never runs past a run of a
+/// row group's chunks adjacent in the file (gaps of at most `gap_bytes`), so no buffer needs more
+/// than the longest run, and the window needs no more buffers than all row groups' runs take
+/// reads: reading ahead across row groups keeps its concurrency, and a scan with little to read
+/// does not hold all of `window`. With nothing to read, one byte of one buffer.
 pub fn fit_reads(
     footer: &Footer,
     columns: &[usize],
-    window: usize,
-    read_bytes: usize,
+    most: ReadWindow,
     gap_bytes: u64,
-) -> Result<(usize, usize), Error> {
+) -> Result<ReadWindow, Error> {
     check_columns(footer, columns)?;
     let runs = |g: usize| {
         let mut spans: Vec<(u64, u64)> = columns
@@ -174,7 +188,7 @@ pub fn fit_reads(
         runs.into_iter().map(|(start, end)| end - start)
     };
     let longest = read_row_groups(footer).flat_map(runs).max().unwrap_or(1);
-    let read_bytes = read_bytes
+    let read_bytes = (most.read_bytes)
         .min(usize::try_from(longest).unwrap_or(usize::MAX))
         .max(1);
     let reads = |g: usize| {
@@ -185,7 +199,10 @@ pub fn fit_reads(
     let total = read_row_groups(footer)
         .map(reads)
         .fold(0, usize::saturating_add);
-    Ok((window.min(total).max(1), read_bytes))
+    Ok(ReadWindow {
+        buffers: most.buffers.min(total).max(1),
+        read_bytes,
+    })
 }
 
 /// The budgets a scan of `columns` needs in the row group that needs the most, from the footer
@@ -357,6 +374,9 @@ pub(crate) fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
             queued_row_groups: 0,
             ..
         } => return fail(Setting::QueuedRowGroups),
+        &Config { string_bytes, .. } if u32::try_from(string_bytes).is_err() => {
+            return fail(Setting::StringBytes)
+        }
         _ => {}
     }
     Ok(())
@@ -364,7 +384,7 @@ pub(crate) fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
 
 /// Check that this build decompresses every chunk of `columns`, which [`check_columns`] passed.
 pub(crate) fn check_decodes(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
-    for row_group in 0..footer.row_groups.len() {
+    for row_group in 0..footer.row_groups().len() {
         for &column in columns {
             let codec = chunk_codec(footer, row_group, column);
             if !codec.decodes() {
@@ -384,7 +404,7 @@ pub(crate) fn codecs<'a>(
     footer: &'a Footer,
     columns: &'a [usize],
 ) -> impl Iterator<Item = Codec> + 'a {
-    let row_groups = 0..footer.row_groups.len();
+    let row_groups = 0..footer.row_groups().len();
     row_groups.flat_map(move |g| columns.iter().map(move |&c| chunk_codec(footer, g, c)))
 }
 
@@ -408,7 +428,7 @@ fn check_columns(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
         footer
             .layout(column)
             .map_err(|why| unsupported(None, why))?;
-        for row_group in 0..footer.row_groups.len() {
+        for row_group in 0..footer.row_groups().len() {
             footer
                 .column_type(row_group, column)
                 .map_err(|why| unsupported(Some(row_group), why))?;

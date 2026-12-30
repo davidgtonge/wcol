@@ -14,7 +14,7 @@ use wcol_data::{Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 mod plain;
 pub(crate) use plain::{
     cmp_cell, cmp_rows, cmp_sort_presence, order_rows, ordered, ordered_decimals, plain_col,
-    push_bytes, push_resolved_null, ColData, PlainCol, Resolved,
+    push_bytes, push_resolved_null, ColData, PlainCol, Resolved, OWN_DEFAULT,
 };
 
 /// The bytes the planner gives one range-sort partition to sort in memory
@@ -73,7 +73,7 @@ impl GatheredRows {
     /// fits `i64` after all they are `i64`.
     pub(crate) fn gather(mut batches: Vec<OwnedWcolBatch>, sums: &[u32]) -> WcolResult<Self> {
         let kinds = column_kinds(&batches, sums)?;
-        let rows = batches.iter().map(|batch| selected(batch).count()).sum();
+        let rows = batches.iter().map(OwnedWcolBatch::row_count).sum();
         // From the last column, which a batch lets go without moving its others.
         let mut columns = Vec::with_capacity(kinds.len());
         for (id, kind) in kinds.into_iter().rev() {
@@ -85,7 +85,7 @@ impl GatheredRows {
             gathered.reserve(rows, text);
             for batch in &mut batches {
                 if let Some(col) = batch.last_column() {
-                    push_rows(&mut gathered, &col, selected(batch))?;
+                    push_rows(&mut gathered, &col, 0..batch.row_count())?;
                 }
                 batch.drop_last_column();
             }
@@ -107,7 +107,7 @@ impl GatheredRows {
 
     /// The rows `ids` names, in that order, put back together: a late read's rows. Each batch
     /// holds the row-id column `row_id` and one column group's columns, and a group's rows may
-    /// span several batches. Each id must be selected in every group exactly once; other rows
+    /// span several batches. Each id must be in every group exactly once; other rows
     /// are dropped.
     pub(crate) fn by_id(
         batches: Vec<OwnedWcolBatch>,
@@ -134,7 +134,8 @@ impl GatheredRows {
             // Every group holds the row id: it goes once, with the first.
             for col in read {
                 if index == 0 || col.id != row_id {
-                    columns.push(col.ordered(&order)?);
+                    // Rows gathered hold their own texts.
+                    columns.push(col.ordered(&[], &order)?);
                 }
             }
         }
@@ -155,6 +156,24 @@ impl GatheredRows {
         (self.order.clone()).unwrap_or_else(|| (0..self.rows).collect())
     }
 
+    /// Whether each column holds its own values, none another's texts ([`ColData::Picked`]).
+    pub(crate) fn owns_texts(&self) -> bool {
+        !(self.columns.iter()).any(|col| matches!(col.data, ColData::Picked { .. }))
+    }
+
+    /// Put the rows in `order`, which names each that goes on, their columns too: one is copied at
+    /// a time and let go before the next. None is copied if the rows lie in that order. A sorted
+    /// `order` says so only where no earlier step gave them one, which may have dropped some.
+    pub(crate) fn arrange(&mut self, order: &[usize]) -> WcolResult<()> {
+        if self.order.take().is_none() && order.is_sorted() {
+            return Ok(());
+        }
+        for at in 0..self.columns.len() {
+            self.columns[at] = self.columns[at].ordered(&self.columns, order)?;
+        }
+        Ok(())
+    }
+
     /// Let only the rows `order` names go on, in that order.
     pub(crate) fn keep(&mut self, order: Vec<usize>) {
         self.rows = order.len();
@@ -169,7 +188,7 @@ impl GatheredRows {
             let col = (self.columns.iter())
                 .find(|col| col.id == *id)
                 .ok_or_else(|| format!("hashed column {id} was not decoded"))?;
-            col.fold(&mut folds);
+            col.fold(&self.columns, &mut folds);
         }
         Ok(folds.into_iter().map(Fold::finish).collect())
     }
@@ -213,15 +232,10 @@ impl GatheredRows {
             return Ok(None);
         }
         let fixed: usize = self.columns.iter().map(PlainCol::row_bytes).sum();
-        let texts: Vec<&[u32]> = (self.columns.iter())
-            .filter_map(|col| match &col.data {
-                ColData::Bytes { offsets, .. } => Some(&offsets[..]),
-                _ => None,
-            })
-            .collect();
+        let texts: Vec<_> = self.columns.iter().filter(|col| col.is_text()).collect();
         let text = |row: usize| -> usize {
             (texts.iter())
-                .map(|offsets| (offsets[row + 1] - offsets[row]) as usize)
+                .map(|col| col.text(&self.columns, row).len())
                 .sum()
         };
         let mut next = Vec::new();
@@ -238,7 +252,7 @@ impl GatheredRows {
         let columns = self.columns.iter().map(|col| match &col.data {
             // Some value outgrew `i64`, so every batch of the column is text.
             ColData::Wide(values) => ordered_decimals(col, values, &next),
-            _ => ordered(col, &next),
+            _ => ordered(&self.columns, col, &next),
         });
         let out = OwnedWcolBatch::of_rows(next.len(), columns.collect::<Result<_, _>>()?)?;
         self.left += next.len();
@@ -247,23 +261,23 @@ impl GatheredRows {
 
     /// The rows, none of which has left, as one batch: a column is copied at a time, and let go
     /// once it is.
-    pub(crate) fn into_batch(self) -> WcolResult<OwnedWcolBatch> {
+    pub(crate) fn into_batch(mut self) -> WcolResult<OwnedWcolBatch> {
         let order = self.order.unwrap_or_else(|| (0..self.rows).collect());
-        let columns = self.columns.into_iter().map(|col| ordered(&col, &order));
-        OwnedWcolBatch::of_rows(order.len(), columns.collect::<Result<_, _>>()?)
+        // From the last, as one may have the texts of those before it.
+        let mut columns = Vec::with_capacity(self.columns.len());
+        while let Some(last) = self.columns.last() {
+            columns.push(ordered(&self.columns, last, &order)?);
+            self.columns.pop();
+        }
+        columns.reverse();
+        OwnedWcolBatch::of_rows(order.len(), columns)
     }
 }
 
-/// The rows of `batch` its selection keeps.
-fn selected(batch: &OwnedWcolBatch) -> impl Iterator<Item = usize> + '_ {
-    let mask = batch.selection_mask();
-    (0..batch.row_count()).filter(move |&row| mask.is_none_or(|mask| mask.is_selected(row)))
-}
-
-/// The text of `batch`'s last column in the rows its selection keeps.
+/// The text of `batch`'s last column.
 fn last_column_text(batch: &OwnedWcolBatch) -> usize {
     batch.last_column().map_or(0, |col| {
-        selected(batch).map(|row| col.text(row).len()).sum()
+        (0..batch.row_count()).map(|row| col.text(row).len()).sum()
     })
 }
 
@@ -355,51 +369,66 @@ fn push_rows(
 ) -> WcolResult<()> {
     const CHANGED: &str = "sort column changed type";
     match (&mut col.data, src) {
-        (ColData::I64(to), WcolColumn::I64 { values, nulls, .. }) => {
+        (
+            ColData::I64(to),
+            WcolColumn::I64 {
+                values, present, ..
+            },
+        ) => {
             for row in rows {
                 to.push(values.get(row));
-                col.nulls.push(nulls[row]);
+                col.present.push(present[row]);
             }
         }
-        (ColData::F64(to), WcolColumn::F64 { values, nulls, .. }) => {
+        (
+            ColData::F64(to),
+            WcolColumn::F64 {
+                values, present, ..
+            },
+        ) => {
             for row in rows {
                 to.push(values.get(row));
-                col.nulls.push(nulls[row]);
+                col.present.push(present[row]);
             }
         }
-        (ColData::Wide(to), WcolColumn::I64 { values, nulls, .. }) => {
+        (
+            ColData::Wide(to),
+            WcolColumn::I64 {
+                values, present, ..
+            },
+        ) => {
             for row in rows {
                 to.push(i128::from(values.get(row)));
-                col.nulls.push(nulls[row]);
+                col.present.push(present[row]);
             }
         }
-        (ColData::Wide(to), WcolColumn::Utf8 { nulls, .. }) => {
+        (ColData::Wide(to), WcolColumn::Utf8 { present, .. }) => {
             for row in rows {
-                let value = match nulls[row] {
+                let value = match present[row] {
                     0 => 0,
                     _ => canonical_integer(src.text(row)).ok_or(CHANGED)?,
                 };
                 to.push(value);
-                col.nulls.push(nulls[row]);
+                col.present.push(present[row]);
             }
         }
-        (ColData::Bytes { .. }, WcolColumn::Utf8 { nulls, .. }) => {
+        (ColData::Bytes { .. }, WcolColumn::Utf8 { present, .. }) => {
             for row in rows {
-                push_bytes(col, src.text(row), nulls[row])?;
+                push_bytes(col, src.text(row), present[row])?;
             }
         }
         (
             _,
             WcolColumn::DictId {
                 ids,
-                nulls,
+                present,
                 dictionary,
                 ..
             },
         ) => {
             let entries = dictionary.as_entries();
             for row in rows {
-                if nulls[row] == 0 {
+                if present[row] == 0 {
                     push_resolved_null(col);
                     continue;
                 }
@@ -407,11 +436,11 @@ fn push_rows(
                 match (&mut col.data, entry.ok_or("dictionary index out of range")?) {
                     (ColData::I64(to), Entry::Int(value)) => {
                         to.push(value);
-                        col.nulls.push(1);
+                        col.present.push(1);
                     }
                     (ColData::F64(to), Entry::Float(value)) => {
                         to.push(value);
-                        col.nulls.push(1);
+                        col.present.push(1);
                     }
                     (_, Entry::Bytes(bytes)) => push_bytes(col, bytes, 1)?,
                     _ => return Err(CHANGED.into()),

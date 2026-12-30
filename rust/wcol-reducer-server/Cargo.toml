@@ -19,5 +19,7 @@ wcol-http = { path = "../wcol-http" }
 dlmalloc = { version = "0.2", features = ["global"] }
 
 [dev-dependencies]
-# The tests build a reducer program.
-wcol-aggregate = { path = "../wcol-aggregate" }
+# The tests build a reducer program, and hash its keys (`test-support`).
+wcol-aggregate = { path = "../wcol-aggregate", features = ["test-support"] }
+# They make the frame that ends a stream (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }

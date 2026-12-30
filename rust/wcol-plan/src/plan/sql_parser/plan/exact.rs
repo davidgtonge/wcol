@@ -1,5 +1,6 @@
 //! Numbers and times a query writes, kept exact.
 
+use super::fold;
 use crate::plan::sql_parser::{BinOp, Expr, Number};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::date::days_from_text;
@@ -30,6 +31,21 @@ impl Exact {
     /// These seconds in microseconds, where they are whole ones that fit 64 bits.
     pub(in crate::plan::sql_parser) fn micros(self) -> Option<i64> {
         self.at(6).value()
+    }
+
+    /// In units of 10^-`scale`, half away from zero; `None` past `i128`.
+    pub(super) fn rounded(self, scale: u8) -> Option<i128> {
+        let power = |n: i32| u32::try_from(n).ok().and_then(|n| 10i128.checked_pow(n));
+        let fewer = self.frac - i32::from(scale);
+        if fewer <= 0 {
+            return self.digits.checked_mul(power(-fewer)?);
+        }
+        // Past 10^38, more than twice its digits: nearer zero than half a unit.
+        let Some(power) = power(fewer) else {
+            return Some(0);
+        };
+        let half = power / 2 * self.digits.signum();
+        Some(self.digits.checked_add(half)? / power)
     }
 
     /// In units of 10^-`scale`. Past `i128` it saturates, far past any column's values.
@@ -129,7 +145,7 @@ pub(in crate::plan::sql_parser) fn exact_number(value: &Expr<'_>) -> Option<Exac
                     digits: a.checked_add(b)?,
                     frac,
                 },
-                BinOp::Sub => Exact {
+                BinOp::Sub | BinOp::Neg => Exact {
                     digits: a.checked_sub(b)?,
                     frac,
                 },
@@ -142,6 +158,21 @@ pub(in crate::plan::sql_parser) fn exact_number(value: &Expr<'_>) -> Option<Exac
         }
         _ => None,
     }
+}
+
+/// `value` if DuckDB has it as a DECIMAL: a number written with a point, a subquery's DECIMAL, or a
+/// sum, difference or product of numbers, one of them such a one and none a DOUBLE.
+pub(super) fn decimal(value: &Expr<'_>) -> Option<Exact> {
+    fn holds_one(value: &Expr<'_>) -> bool {
+        match value {
+            Expr::Number(number) => !number.is_double(),
+            Expr::Binary { left, right, .. } => holds_one(left) || holds_one(right),
+            _ => false,
+        }
+    }
+    (holds_one(value) && !fold::is_double(value))
+        .then(|| exact_number(value))
+        .flatten()
 }
 
 /// `number` by its digits, a double's as few as tell it from the next.
@@ -162,9 +193,10 @@ fn exact(number: Number<'_>) -> Option<Exact> {
 
 /// A number token's value, its exponent applied: `None` past 36 significant digits.
 pub(super) fn number_text(text: &str) -> Option<Exact> {
+    let text = text.replace('_', "");
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
-        None => (text, 0),
+        None => (text.as_str(), 0),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let digits = format!("{whole}{fraction}");

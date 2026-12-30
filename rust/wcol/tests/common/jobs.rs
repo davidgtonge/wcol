@@ -21,10 +21,10 @@ use wcol_exec::stream_pool::{
 };
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::port_budget::Slots;
-use wcol_exec::transport::spill::{HostAnswer, RunParts, SPILL_OP_GROW};
+use wcol_exec::transport::spill::{HostAnswer, HostOp, RunParts};
 use wcol_host::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::job::{source_type, PlannerHints};
+use wcol_plan::plan::job::{source_type, Job, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
 use wcol_plan::plan::ExecutionPlan;
 
@@ -177,8 +177,14 @@ pub fn staged_tables_answer<'a>(
             .collect(),
     };
     let tables: Vec<_> = tables.iter().map(named).collect();
-    let hints = PlannerHints::native(run.budget);
-    let job = native_job::json_job(&tables, sql, 100_000, hints);
+    let hints = PlannerHints {
+        graph_rows: Some(native_job::LOCAL_GRAPH_ROWS),
+        ..PlannerHints::native(run.budget)
+    };
+    let job = Job {
+        now: native_job::clock(),
+        ..native_job::json_job(&tables, sql, 100_000, hints)
+    };
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,
@@ -208,17 +214,11 @@ pub fn native_orders() -> impl Iterator<Item = Order> {
 /// The threaded executor's runs every job agrees with: 1, 2, 4 and 8 workers; storage that
 /// answers late and out of order; and a submission queue of one place, so reads wait for room.
 pub fn thread_counts() -> impl Iterator<Item = Threads> {
-    [1, 2, 4, 8].into_iter().map(Threads::new).chain([
-        Threads {
-            io_jitter: Some((7, Duration::from_micros(300))),
-            ..Threads::new(4)
-        },
-        Threads {
-            io: 1,
-            io_places: 1,
-            ..Threads::new(3)
-        },
-    ])
+    let mut late = Threads::new(4);
+    late.io_jitter = Some((7, Duration::from_micros(300)));
+    let mut full = Threads::new(3);
+    (full.io, full.io_places) = (1, 1);
+    ([1, 2, 4, 8].into_iter().map(Threads::new)).chain([late, full])
 }
 
 /// Every executor: the single-thread executor in each of its orders, then the threaded runs.
@@ -272,12 +272,23 @@ pub fn same_answer(a: &str, b: &str, ordered: bool) -> bool {
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
         let mut rows = value["rows"].as_array().unwrap().clone();
         if !ordered {
-            rows.sort_by_key(|row| row.to_string());
+            rows.sort_by_cached_key(|row| sort_key(row.as_array().unwrap()));
         }
         rows
     };
     let (a, b) = (rows(a), rows(b));
     a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| close(a, b))
+}
+
+/// What rows in any order are sorted by before they are compared: their cells' texts, a number's the
+/// same however it was written, as one side has 1 where the other has 1.0.
+pub fn sort_key<'a>(cells: impl IntoIterator<Item = &'a serde_json::Value>) -> String {
+    let text = |cell: &serde_json::Value| match cell.as_f64() {
+        // -0.0 and 0 are one number too.
+        Some(number) => (number + 0.0).to_string(),
+        None => cell.to_string(),
+    };
+    cells.into_iter().map(|cell| text(cell) + "\0").collect()
 }
 
 /// Run finaliser `program` in a stream pool, as Workers and `run_native` do, over `streams`, one
@@ -326,7 +337,7 @@ pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, Str
         if status & STEP_FAILED != 0 {
             return Err(pool.error().map_or("failed", WcolError::as_str).to_string());
         }
-        if status & STEP_SPILL_EXEC != 0 && pool.spill_op() == SPILL_OP_GROW {
+        if status & STEP_SPILL_EXEC != 0 && matches!(pool.host_op(), Some(HostOp::Grow(_))) {
             pool.complete_spill(HostAnswer::growth(true))
                 .map_err(|err| err.to_string())?;
             continue;

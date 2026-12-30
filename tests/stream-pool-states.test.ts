@@ -36,7 +36,7 @@ function open(
   return { pool, script };
 }
 
-/** Rust `encode_grow`: `extra` bytes to keep, for rows the task spills if refused or for others. */
+/** A growth's plan as Rust writes it (`ffi/pool/op.rs`): `extra` bytes to keep, for rows the task spills if refused or for others. */
 function growPlan(extra: number, orSpillRows: boolean): Uint8Array {
   const plan = new Uint8Array(17);
   new DataView(plan.buffer).setBigUint64(0, BigInt(extra), true);

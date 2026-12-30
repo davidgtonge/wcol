@@ -125,12 +125,12 @@ fn an_export_has_duckdbs_rows() {
 
 /// A footer WCOL wrote bounds no DOUBLE, nor does one bound a computed one, so nothing says where
 /// to split a sort by it: one root sorts, NaN above every number and NULLs where the query says,
-/// as DuckDB does.
+/// as DuckDB does. After a key with bounds it is sorted in the ranges of that one.
 #[test]
 fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     let folder = Folder::new("unbounded");
     let source = folder.join("written.parquet");
-    let written = "SELECT n, CASE WHEN n % 7 = 0 THEN NULL \
+    let written = "SELECT n, n % 4 AS four, CASE WHEN n % 7 = 0 THEN NULL \
                    WHEN n % 11 = 0 THEN CAST('NaN' AS DOUBLE) \
                    ELSE n % 20 / 8 - 1 END AS x FROM t WHERE n % 97 = 0";
     let sorted = |from: &Path, sql: &str, target, executor| {
@@ -145,20 +145,101 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     let exported = sorted(&source, by_integer, Target::folder(many), threads());
     assert_eq!(exported.written.files, 3);
     let queries = [
-        "SELECT n FROM t ORDER BY x, n",
-        "SELECT n FROM t ORDER BY x DESC, n",
-        "SELECT n FROM t ORDER BY x NULLS FIRST, n DESC",
-        "SELECT n FROM t ORDER BY x * 2 DESC NULLS FIRST, n",
-        "SELECT n FROM t ORDER BY n % 20 / 8, n",
+        (1, "SELECT n FROM t ORDER BY x, n"),
+        (1, "SELECT n FROM t ORDER BY x DESC, n"),
+        (1, "SELECT n FROM t ORDER BY x NULLS FIRST, n DESC"),
+        (1, "SELECT n FROM t ORDER BY x * 2 DESC NULLS FIRST, n"),
+        (1, "SELECT n FROM t ORDER BY n % 20 / 8, n"),
+        (3, "SELECT n FROM t ORDER BY four, x, n"),
+        (
+            3,
+            "SELECT n FROM t ORDER BY four DESC, x * 2 DESC NULLS FIRST, n",
+        ),
     ];
-    let answers = duckdb_answers(&source, "native_export_unbounded", &queries);
-    for (sql, expected) in queries.iter().zip(answers) {
+    let answers = duckdb_answers(
+        &source,
+        "native_export_unbounded",
+        &queries.map(|(_, sql)| sql),
+    );
+    for ((files, sql), expected) in queries.into_iter().zip(answers) {
         for executor in executors() {
             let path = folder.join("sorted");
             let exported = sorted(&source, sql, Target::folder(path.clone()), executor);
-            assert_eq!((exported.written.rows, exported.written.files), (64, 1));
+            let written = (exported.written.rows, exported.written.files);
+            assert_eq!(written, (64, files), "{sql}, on {executor:?}");
             let rows = read_back(&path, "SELECT * FROM t");
             assert_eq!(rows, json_rows(&expected, false), "{sql}, on {executor:?}");
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+}
+
+/// Rows sorted by a key of fewer values than the host has threads: a worker has all the rows of a
+/// value, and they are DuckDB's, in its order but for ties.
+#[test]
+fn a_sort_by_few_values_has_duckdbs_order() {
+    let folder = Folder::new("few");
+    let source = folder.join("written.parquet");
+    let written = "SELECT n, 5 AS one, n % 2 AS two, n % 3 AS three, \
+                   CASE WHEN n % 7 = 0 THEN NULL ELSE 5 END AS gap FROM t WHERE n % 409 = 0";
+    let ranges = fixture_path(RANGES);
+    let target = Target::File(source.clone());
+    export(&ranges, written, target, None, threads(), BUDGET).unwrap();
+    // The number of keys, which come first, and of files.
+    let queries = [
+        (1, 1, "SELECT one, n FROM t ORDER BY one"),
+        (1, 2, "SELECT two, n FROM t ORDER BY two DESC"),
+        (1, 3, "SELECT three, n FROM t ORDER BY three"),
+        (1, 3, "SELECT three, n FROM t ORDER BY three DESC"),
+        (1, 1, "SELECT gap, n FROM t ORDER BY gap"),
+        (1, 1, "SELECT gap, n FROM t ORDER BY gap DESC NULLS FIRST"),
+        (2, 3, "SELECT two, three, n FROM t ORDER BY two DESC, three"),
+        (1, 2, "SELECT 'a' AS same, n FROM t ORDER BY same"),
+        (1, 1, "SELECT 7 AS same, n FROM t ORDER BY same DESC"),
+    ];
+    let answers = duckdb_answers(&source, "native_export_few", &queries.map(|(.., sql)| sql));
+    let parsed = |rows: Vec<String>| -> Vec<Vec<serde_json::Value>> {
+        let row = |row: String| serde_json::from_str(&row).unwrap();
+        rows.into_iter().map(row).collect()
+    };
+    let by_number = |mut rows: Vec<Vec<serde_json::Value>>| {
+        rows.sort_by_key(|row| row.last().unwrap().as_i64());
+        rows
+    };
+    let file = File::open(&source).unwrap();
+    for ((keys, files_in, sql), expected) in queries.into_iter().zip(answers) {
+        let expected = parsed(json_rows(&expected, false));
+        for executor in executors() {
+            let path = folder.join("sorted");
+            let target = Target::folder(path.clone());
+            let request = PlanRequest {
+                max_nodes: 8,
+                ..export_request(&source, &file, sql, &target, None, BUDGET).unwrap()
+            };
+            let job = plan(&request).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let to = Unfinished::begin(target, &Progress::default()).unwrap();
+            let sources = [Source::File(&file)];
+            let on = Runner {
+                memory: BUDGET,
+                ..Runner::new(&sources, executor)
+            };
+            let exported =
+                run_export(&on, &request, &job, to).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            assert_eq!(exported.written.files, files_in, "{sql}");
+            let rows = parsed(read_back(&path, "SELECT * FROM t"));
+            let sorted_by = |rows: &[Vec<serde_json::Value>]| -> Vec<Vec<serde_json::Value>> {
+                rows.iter().map(|row| row[..keys].to_vec()).collect()
+            };
+            assert_eq!(
+                sorted_by(&rows),
+                sorted_by(&expected),
+                "{sql}, on {executor:?}"
+            );
+            assert_eq!(
+                by_number(rows),
+                by_number(expected.clone()),
+                "{sql}, on {executor:?}"
+            );
             fs::remove_dir_all(&path).unwrap();
         }
     }
@@ -222,10 +303,45 @@ fn a_joined_file_keeps_its_parts_statistics() {
     assert_eq!(nulls(&plan), nulls(&before));
     // A scan may take another's row groups, so which rows lie together is not given.
     let ranges: Vec<_> = (chunks_of(&plan, "n").into_iter())
-        .map(|chunk| chunk.min_i64.unwrap()..=chunk.max_i64.unwrap())
+        .map(|chunk| chunk.int_range.unwrap())
+        .map(|(min, max)| min..=max)
         .collect();
     assert!((0..6144).all(|n| ranges.iter().any(|range| range.contains(&n))));
     assert!(ranges.iter().all(|range| *range.end() < 6144));
+}
+
+/// A join's batches each bring a dictionary of the texts they hold: a row group has the rows of
+/// many, and each row its own texts.
+#[test]
+fn a_join_of_texts_writes_row_groups_of_many_batches() {
+    let folder = Folder::new("joined-texts");
+    let (many, path) = (folder.join("many.parquet"), folder.join("joined.parquet"));
+    let source = fixture_path(RANGES);
+    let write = |from: &Path, sql: &str, to: &Path| {
+        let target = Target::File(to.to_path_buf());
+        export(from, sql, target, None, threads(), BUDGET)
+            .unwrap()
+            .written
+            .rows
+    };
+    let copies = "SELECT a.n * 50 + b.n AS k, a.s FROM t AS a JOIN t AS b ON a.n % 1 = b.n % 1 \
+                  WHERE b.n < 50";
+    assert_eq!(write(&source, copies, &many), 307_200);
+    let join = "SELECT a.k, a.s, b.s AS r FROM t AS a \
+                LEFT JOIN t AS b ON a.k = b.k AND b.k % 8 = 1 WHERE a.k % 5 = 0";
+    assert_eq!(write(&many, join, &path), 61_440);
+    // One for each 8,192 rows, and a shorter last one of each task that writes.
+    let groups = footer(&File::open(&path).unwrap())
+        .unwrap()
+        .row_groups
+        .len();
+    assert!(groups <= 16, "{groups} row groups");
+    let wrong = "SELECT COUNT(*) AS n, COUNT(r) AS found, SUM(k) AS total, \
+                 SUM(CASE WHEN r <> s THEN 1 ELSE 0 END) AS wrong FROM t";
+    let expected =
+        "SELECT COUNT(*) AS n, SUM(CASE WHEN k % 8 = 1 AND s IS NOT NULL THEN 1 ELSE 0 END) \
+                    AS found, SUM(k) AS total, 0 AS wrong FROM t WHERE k % 5 = 0";
+    assert_eq!(read_back(&path, wrong), read_back(&many, expected));
 }
 
 fn chunks_of<'a>(plan: &'a Plan, name: &str) -> Vec<&'a Chunk> {
@@ -418,4 +534,25 @@ fn files_and_row_groups_have_the_size_asked_for() {
     let plan = footer(&File::open(&groups).unwrap()).unwrap();
     assert!(plan.row_groups.iter().all(|rows| *rows <= 1000));
     assert_eq!(plan.row_groups.iter().sum::<u64>(), 6144);
+}
+
+/// Of a host that opened no table, as a query's rows are.
+#[test]
+fn a_query_that_reads_no_table_is_exported() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use wcol::query::{Limits, Query, Tables};
+
+    let folder = Folder::new("no-table");
+    let file = folder.join("made.parquet");
+    let tables = Arc::new(Tables::open(Vec::new()).unwrap());
+    let sql = "SELECT 1 AS a, 'x' AS b UNION ALL SELECT * FROM (VALUES (2, 'y')) ORDER BY a";
+    let query = Query::new(tables, sql, Limits::new(2, BUDGET));
+    let begin = |target| Unfinished::begin(target, &Progress::default());
+    let never = AtomicBool::new(false);
+    let to = Target::File(file.clone());
+    let exported = query.export(to, None, threads(), &never, begin).unwrap();
+    assert_eq!(exported.written.rows, 2);
+    let rows = read_back(&file, "SELECT * FROM t ORDER BY a");
+    assert_eq!(rows, [r#"[1,"x"]"#, r#"[2,"y"]"#]);
 }

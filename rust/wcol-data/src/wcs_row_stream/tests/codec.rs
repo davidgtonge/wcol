@@ -3,17 +3,17 @@ use std::collections::HashMap;
 use super::egress::{Sent, SentDictionaries};
 use super::*;
 use crate::dictionary_frame::ScopedColumn;
-use crate::wcs::FRAME_DICTIONARY;
+use crate::error::ErrorClass;
+use crate::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_DICTIONARY};
 
 #[test]
 fn a_partition_stream_sends_only_the_entries_its_rows_reference() {
     let scan_dict = dict_bytes(&[b"a", b"bb", b"ccc", b"dddd", b"eeeee", b"ffffff"]);
-    let batch = |scope: u32, ids: Vec<u32>, nulls: Vec<u8>| {
-        let _rows = ids.len();
+    let batch = |scope: u32, ids: Vec<u32>, present: Vec<u8>| {
         let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
             3,
             ids,
-            nulls,
+            present,
             scan_dict.clone(),
         )])
         .unwrap();
@@ -227,12 +227,12 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
 /// single stream and on a partition's, beside a scope whose dictionary has entries.
 #[test]
 fn an_empty_dictionary_goes_as_a_frame_of_no_entries() {
-    let batch = |scope: u32, entries: &[&[u8]], nulls: Vec<u8>| {
-        let rows = nulls.len();
+    let batch = |scope: u32, entries: &[&[u8]], present: Vec<u8>| {
+        let rows = present.len();
         let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
             0,
             vec![0; rows],
-            nulls,
+            present,
             dict_bytes(entries),
         )])
         .unwrap();
@@ -324,17 +324,17 @@ fn random_mixed_batches_round_trip() {
         let mut columns = Vec::new();
         let scope = (next() % 3) as u32 + 1;
         let mut i64s = Vec::with_capacity(rows);
-        let mut i_nulls = Vec::with_capacity(rows);
+        let mut i_present = Vec::with_capacity(rows);
         let mut f64s = Vec::with_capacity(rows);
-        let mut f_nulls = Vec::with_capacity(rows);
+        let mut f_present = Vec::with_capacity(rows);
         let mut offsets = vec![0u32];
         let mut bytes = Vec::new();
-        let mut u_nulls = Vec::with_capacity(rows);
+        let mut u_present = Vec::with_capacity(rows);
         let mut ids = Vec::with_capacity(rows);
-        let mut d_nulls = Vec::with_capacity(rows);
+        let mut d_present = Vec::with_capacity(rows);
         for _ in 0..rows {
             i64s.push(next() as i64);
-            i_nulls.push(if next() % 5 == 0 { 0 } else { 1 });
+            i_present.push(if next() % 5 == 0 { 0 } else { 1 });
             let bits = match next() % 5 {
                 0 => 0.0f64.to_bits(),
                 1 => (-0.0f64).to_bits(),
@@ -343,21 +343,21 @@ fn random_mixed_batches_round_trip() {
                 _ => next(),
             };
             f64s.push(f64::from_bits(bits));
-            f_nulls.push(if next() % 4 == 0 { 0 } else { 1 });
+            f_present.push(if next() % 4 == 0 { 0 } else { 1 });
             let sample = samples[(next() as usize) % samples.len()];
             bytes.extend_from_slice(sample);
             offsets.push(bytes.len() as u32);
-            u_nulls.push(if next() % 3 == 0 { 0 } else { 1 });
+            u_present.push(if next() % 3 == 0 { 0 } else { 1 });
             ids.push((next() % 3) as u32);
-            d_nulls.push(if next() % 6 == 0 { 0 } else { 1 });
+            d_present.push(if next() % 6 == 0 { 0 } else { 1 });
         }
-        columns.push(OwnedColumn::i64(0, i64s, i_nulls));
-        columns.push(OwnedColumn::f64(1, f64s, f_nulls));
-        columns.push(OwnedColumn::utf8(2, offsets, bytes, u_nulls));
+        columns.push(OwnedColumn::i64(0, i64s, i_present));
+        columns.push(OwnedColumn::f64(1, f64s, f_present));
+        columns.push(OwnedColumn::utf8(2, offsets, bytes, u_present));
         columns.push(OwnedColumn::dict_id(
             3,
             ids,
-            d_nulls,
+            d_present,
             dict_bytes(&[b"a", "é".as_bytes(), b""]),
         ));
         let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
@@ -429,7 +429,7 @@ fn interleaved_frames_passed_on_keep_each_source_s_dictionaries() {
         pass(source, &wire, &mut out);
         ingress.feed(&out.drain_to_vec().unwrap()).unwrap();
         assert_eq!(ingress.dicts.len(), left);
-        assert!(!ingress.stream_complete());
+        assert!(ingress.finish_feed().is_err(), "no END yet");
     }
     out.push_end().unwrap();
     ingress.feed(&out.drain_to_vec().unwrap()).unwrap();
@@ -485,5 +485,34 @@ fn dictionaries_of_one_column_number_stay_apart_on_a_stream() {
     assert_eq!(back.len(), sent.len());
     for (sent, back) in sent.iter().zip(&back) {
         assert_eq!(dict_values(back), dict_values(sent));
+    }
+}
+
+/// A data batch's payload is its prefix and its projection body, whole and no more: a frame of
+/// another length was not written by an egress.
+#[test]
+fn a_data_batch_is_all_of_its_frames_payload() {
+    let rows = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![1, 2], vec![1; 2])]);
+    let mut egress = partition_egress(0);
+    egress.push_batch(rows.unwrap()).unwrap();
+    let mut frame = vec![0; WCS_HEADER_BYTES + WCS_MAX_PAYLOAD];
+    let len = egress.poll_write(&mut frame).unwrap();
+    let payload = &frame[WCS_HEADER_BYTES..len];
+    let decode = |payload: &[u8]| {
+        let mut wire = vec![0; WCS_HEADER_BYTES + payload.len()];
+        encode_frame(FRAME_DATA_BATCH, 0, payload, &mut wire).unwrap();
+        let mut ingress = RowBatchWcsIngress::new();
+        ingress.feed(&wire).map(|()| ingress.take_batches().len())
+    };
+    assert_eq!(decode(payload), Ok(1));
+    for (payload, said) in [
+        (
+            &[payload, &[0]].concat()[..],
+            "a data batch past its projection body",
+        ),
+        (&payload[..payload.len() - 1], "truncated projection body"),
+    ] {
+        let err = decode(payload).unwrap_err();
+        assert_eq!((err.class(), err.as_str()), (ErrorClass::Bug, said));
     }
 }

@@ -5,7 +5,7 @@ use super::*;
 use crate::plan::sql_parser::parse_query;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, DateField, Ticks, Type, Value,
+    Branch, CastTo, ColumnExpr, DateField, PrintedTime, Ticks, Type, Value,
 };
 use wcol_predicate::Literal;
 
@@ -35,6 +35,7 @@ fn columns() -> Vec<Column<'static>> {
         numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
         print,
         side: None,
+        read: true,
     };
     let number = ColumnKind::Number;
     vec![
@@ -91,13 +92,27 @@ fn a_typed_literal_compares_as_its_time() {
         ("d <= TIMESTAMP '1970-01-02 00:00:00'", (D, LtEq, int(1))),
         ("d < TIMESTAMP '1970-01-02 00:00:00.5'", (D, LtEq, int(1))),
         ("d > TIMESTAMP '1969-12-31 12:00:00'", (D, Gt, int(-1))),
+        // A TIMESTAMPTZ the query writes is taken in UTC.
+        (
+            "ts > TIMESTAMPTZ '1970-01-01 01:00:00+02'",
+            (TS, Gt, int(-3_600 * SECOND)),
+        ),
+        ("d > TIMESTAMPTZ '1970-01-01 01:00:00+02'", (D, Gt, int(-1))),
+        (
+            "d = CAST(TIMESTAMPTZ '1970-01-01 01:00:00+02' AS DATE)",
+            (D, Eq, int(-1)),
+        ),
+        (
+            "ts = CAST(TIMESTAMPTZ '1970-01-01 01:00:00+01' AS TIMESTAMP)",
+            (TS, Eq, int(0)),
+        ),
     ] {
         assert_eq!(compare(filter), Ok(expected), "{filter}");
     }
     for filter in [
         "tz > TIMESTAMP '1970-01-01 00:00:00'",
-        "ts > TIMESTAMPTZ '1970-01-01 00:00:00'",
-        "d > TIMESTAMPTZ '1970-01-01 00:00:00'",
+        "tz > CAST(TIMESTAMPTZ '1970-01-01 00:00:00' AS TIMESTAMP)",
+        "tz > DATE '1970-01-01'",
         "n > TIMESTAMP '1970-01-01 00:00:00'",
         "ts > TIMESTAMP '1970-01-32 00:00:00'",
         "ts > TRUE",
@@ -211,9 +226,12 @@ fn what_a_typed_value_does_not_mean_is_refused() {
     for sql in [
         "SELECT SUM(d) FROM t",
         "SELECT AVG(ts) FROM t",
-        "SELECT SUM(u) FROM t",
-        "SELECT MIN(d + 1) FROM t",
-        "SELECT d + 1, COUNT(*) FROM t GROUP BY d + 1",
+        "SELECT MIN(ts + 1) FROM t",
+        "SELECT d * 2, COUNT(*) FROM t GROUP BY d * 2",
+        "SELECT 1 - d FROM t",
+        "SELECT d + d FROM t",
+        "SELECT 1 - MAX(d) FROM t",
+        "SELECT (MAX(d) + 1) * 2 FROM t",
         "SELECT LENGTH(u), COUNT(*) FROM t GROUP BY LENGTH(u)",
         "SELECT DATE_TRUNC('minute', ts) + 1, COUNT(*) FROM t GROUP BY 1",
         "SELECT COUNT(*) FROM t WHERE u LIKE 'a%'",
@@ -222,7 +240,8 @@ fn what_a_typed_value_does_not_mean_is_refused() {
         "SELECT COUNT(*) FROM t WHERE u SIMILAR TO 'a.*'",
         "SELECT COUNT(*) FROM t WHERE NOT regexp_matches(u, 'a')",
         "SELECT COUNT(*) FROM t WHERE n = 1 OR u ~ 'a'",
-        "SELECT MAX(d) - MIN(d) FROM t",
+        "SELECT MAX(d) + MIN(d) FROM t",
+        "SELECT MAX(ts) - MIN(ts) FROM t",
         "SELECT d, COUNT(*) FROM t GROUP BY d HAVING d > 3",
         "SELECT n, MAX(d) FROM t GROUP BY n HAVING MAX(d) > 1",
         "SELECT SUM(dec * d) FROM t",
@@ -234,6 +253,12 @@ fn what_a_typed_value_does_not_mean_is_refused() {
             "{sql}"
         );
     }
+    let of_a_uuid = PlanError::NotNumbers(Box::new(NotNumbers {
+        aggregate: "sum(u)".into(),
+        value: "u".into(),
+        is: "a UUID",
+    }));
+    assert_eq!(plan("SELECT SUM(u) FROM t").err(), Some(of_a_uuid));
     // A plain column takes them still, and a typed column's count.
     plan("SELECT SUM(n + 1), MIN(n - 1), n + 1 AS k FROM t GROUP BY n + 1").unwrap();
     plan(
@@ -243,8 +268,60 @@ fn what_a_typed_value_does_not_mean_is_refused() {
     .unwrap();
 }
 
+/// What DuckDB has as an INTEGER moves a DATE, in a row or a group: a whole number of 32 bits, a cast
+/// to one, or arithmetic or a CASE of them. Column `n` is a BIGINT.
+#[test]
+fn an_integer_of_days_moves_a_date() {
+    let constant = |value| ColumnExpr::Constant(Value::Int(value));
+    let moved = |days| ColumnExpr::AddDays { column: D, days };
+    for (value, exprs) in [
+        ("d + 7", vec![constant(7), moved(8)]),
+        ("7 + d", vec![constant(7), moved(8)]),
+        ("d - 7", vec![constant(7), constant(-7), moved(9)]),
+    ] {
+        let (planned, output) = plan(&format!("SELECT {value} AS v FROM t")).expect(value);
+        let computed = planned.computed.into_iter().map(|column| column.expr);
+        assert_eq!(
+            (output[0].print, computed.collect::<Vec<_>>()),
+            (Print::Date, exprs),
+            "{value}"
+        );
+    }
+    for value in [
+        "d - CAST(n AS INTEGER)",
+        "d + CAST(n AS INTEGER) * 2",
+        "d + CASE WHEN n > 1 THEN 1 ELSE CAST(n AS INTEGER) END",
+        "d - 1 + 2",
+        "MAX(d) - 1",
+        "7 + MAX(d)",
+        "MAX(d) - MIN(CAST(n AS INTEGER))",
+        "MAX(d - 1) + 2 - 1",
+    ] {
+        let (_, output) = plan(&format!("SELECT {value} AS v FROM t")).expect(value);
+        assert_eq!(output[0].print, Print::Date, "{value}");
+    }
+    let (_, output) = plan("SELECT MAX(d) - 1 - MIN(d) AS v FROM t").unwrap();
+    assert_eq!(output[0].print, Print::Plain);
+    for refused in [
+        "d + n",
+        "d - n * 2",
+        "d + 2147483648",
+        "d + 1.5",
+        "MAX(d) - MAX(n)",
+        "MAX(d) - COUNT(*)",
+        "MAX(d) - SUM(CAST(n AS INTEGER))",
+        "MAX(d) - 0.5",
+    ] {
+        assert_eq!(
+            plan(&format!("SELECT {refused} AS v FROM t")).err(),
+            Some(PlanError::Unsupported(day::DAYS)),
+            "{refused}"
+        );
+    }
+}
+
 /// EXTRACT gives a date's or time's field as an integer, and DATE_TRUNC its start as a
-/// TIMESTAMP of the same unit, or of seconds of a DATE; of a TIME or a plain integer they are
+/// TIMESTAMP of the same unit, or of microseconds of a DATE; of a TIME or a plain integer they are
 /// refused, but the minute of integer seconds, as ClickBench reads them.
 #[test]
 fn dates_and_times_give_their_fields_and_starts() {
@@ -268,6 +345,13 @@ fn dates_and_times_give_their_fields_and_starts() {
                 field: DateField::Day,
                 ticks: Ticks::Days,
             },
+            ColumnExpr::AddInterval {
+                column: 9,
+                ticks: Ticks::Of(TimeUnit::Seconds),
+                unit: TimeUnit::Micros,
+                months: 0,
+                add: 0,
+            },
             ColumnExpr::DateTrunc {
                 column: TS,
                 field: DateField::Month,
@@ -281,7 +365,7 @@ fn dates_and_times_give_their_fields_and_starts() {
         prints,
         [
             Print::Plain,
-            timestamp(TimeUnit::Seconds),
+            timestamp(TimeUnit::Micros),
             timestamp(TimeUnit::Micros),
             Print::Plain
         ]
@@ -352,31 +436,89 @@ fn two_columns_compare_as_one_type() {
     let compare = |op, left, right| ColumnExpr::Compare { op, left, right };
     assert_eq!(exprs("d < d"), [compare(CmpOp::Lt, D, D)]);
     assert_eq!(exprs("tz >= tz"), [compare(CmpOp::GtEq, TZ, TZ)]);
-    let midnight = [
-        ColumnExpr::DateTrunc {
-            column: D,
-            field: DateField::Day,
-            ticks: Ticks::Days,
-        },
-        ColumnExpr::Constant(Value::Int(1_000_000)),
-        ColumnExpr::Arith {
-            op: ArithOp::Mul,
-            left: 8,
-            right: 9,
-            of: Type::Int,
-        },
-    ];
-    let with = |last| [&midnight[..], &[last]].concat();
-    assert_eq!(exprs("ts = d"), with(compare(CmpOp::Eq, TS, 10)));
-    assert_eq!(exprs("d > ts"), with(compare(CmpOp::Gt, 10, TS)));
-    // The start of a DATE's day is a TIMESTAMP of seconds already.
-    let seconds = exprs("DATE_TRUNC('month', d) = d");
-    assert_eq!(seconds[2..], [compare(CmpOp::Eq, 8, 9)]);
+    let midnight = ColumnExpr::AddInterval {
+        column: D,
+        ticks: Ticks::Days,
+        unit: TimeUnit::Micros,
+        months: 0,
+        add: 0,
+    };
+    assert_eq!(
+        exprs("ts = d"),
+        [midnight.clone(), compare(CmpOp::Eq, TS, 8)]
+    );
+    assert_eq!(
+        exprs("d > ts"),
+        [midnight.clone(), compare(CmpOp::Gt, 8, TS)]
+    );
+    let start = exprs("DATE_TRUNC('month', d) = d");
+    assert_eq!(start[2..], [midnight, compare(CmpOp::Eq, 9, 10)]);
     for filter in [
         "tz > d", "ts = tz", "dec > d", "t < ts", "u = u", "n = d", "n > u",
     ] {
         let refused = plan(&format!("SELECT COUNT(*) FROM t WHERE {filter}")).err();
         assert_eq!(refused, Some(PlanError::Unsupported(TYPED)), "{filter}");
+    }
+}
+
+/// TIMESTAMPs of two units compare in the finer, and a DATE in the TIMESTAMP's own, which leaves
+/// that column as it is stored. So does a constant, which the statistics of a file then answer.
+#[test]
+fn a_timestamp_in_milliseconds_compares_as_it_is_stored_where_it_can() {
+    let millis = Print::Timestamp {
+        unit: TimeUnit::Millis,
+        utc: false,
+    };
+    let columns = [("ms", millis), ("ts", TIMESTAMP), ("d", Print::Date)].map(|(name, print)| {
+        let one = columns().swap_remove(TS as usize);
+        Column { name, print, ..one }
+    });
+    let planned = |filter: &str| {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {filter}");
+        plan_query(&parse_query(&sql).unwrap(), &columns).unwrap().0
+    };
+    let day = 86_400_000;
+    for (filter, op, value) in [
+        ("ms >= DATE '1970-01-02'", CmpOp::GtEq, day),
+        ("ms < TIMESTAMP '1970-01-02 00:00:00'", CmpOp::Lt, day),
+        (
+            "ms < TIMESTAMP '1970-01-02 00:00:00.0005'",
+            CmpOp::LtEq,
+            day,
+        ),
+        ("'1970-01-02' > ms", CmpOp::Lt, day),
+    ] {
+        let plan = planned(filter);
+        let value = Literal::Int(value);
+        let column = 0;
+        assert_eq!(plan.filter, [Predicate::Compare { column, op, value }]);
+        assert!(plan.computed.is_empty(), "{filter}");
+    }
+    let to = |column, ticks, unit| ColumnExpr::AddInterval {
+        column,
+        ticks,
+        unit,
+        months: 0,
+        add: 0,
+    };
+    let micros = to(0, Ticks::Of(TimeUnit::Millis), TimeUnit::Micros);
+    let midnight = to(2, Ticks::Days, TimeUnit::Millis);
+    for (filter, cast, left, right) in [
+        ("ms = ts", micros.clone(), 4, 1),
+        ("ts = ms", micros, 1, 4),
+        ("ms = d", midnight, 0, 4),
+    ] {
+        let exprs: Vec<_> = planned(filter)
+            .computed
+            .into_iter()
+            .map(|c| c.expr)
+            .collect();
+        let op = CmpOp::Eq;
+        assert_eq!(
+            exprs,
+            [cast, ColumnExpr::Compare { op, left, right }],
+            "{filter}"
+        );
     }
 }
 
@@ -426,12 +568,13 @@ fn a_case_is_of_its_values_type() {
         otherwise: None,
         of: Type::Int,
     };
-    assert_eq!(null, [none, case(&[8, N], None, Type::Int)]);
+    assert_eq!(null, [none.clone(), case(&[8, N], None, Type::Int)]);
+    assert_eq!(exprs("CASE WHEN n > 1 THEN NULL END"), [none]);
     for value in [
-        "CASE WHEN n > 1 THEN d ELSE ts END",
+        "CASE WHEN n > 1 THEN tz ELSE ts END",
+        "CASE WHEN n > 1 THEN tz ELSE d END",
         "CASE WHEN n > 1 THEN d ELSE 0 END",
         "CASE WHEN n > 1 THEN u END",
-        "CASE WHEN n > 1 THEN NULL END",
     ] {
         assert!(
             matches!(select(value), Err(PlanError::Unsupported(_))),
@@ -454,10 +597,10 @@ fn a_timestamp_casts_to_its_day() {
     assert_eq!(output[0].print, Print::Date);
     let (planned, output) = plan("SELECT CAST(DATE_TRUNC('month', d) AS DATE) FROM t").unwrap();
     assert_eq!(
-        planned.computed[1].expr,
+        planned.computed[2].expr,
         ColumnExpr::Day {
-            column: 8,
-            unit: TimeUnit::Seconds
+            column: 9,
+            unit: TimeUnit::Micros
         }
     );
     assert_eq!(output[0].print, Print::Date);
@@ -509,11 +652,18 @@ fn a_constant_an_interval_moves_compares_as_its_time() {
             "tz < TIMESTAMPTZ '1970-01-01' + '36 hours'::INTERVAL",
             (TZ, Lt, int(129_600_000)),
         ),
+        (
+            "tz < TIMESTAMPTZ '1970-01-31' + INTERVAL 1 MONTH",
+            (TZ, Lt, int(58 * DAY / 1000)),
+        ),
+        (
+            "ts > TIMESTAMPTZ '1970-01-02' - INTERVAL 1 DAY",
+            (TS, CmpOp::Gt, int(0)),
+        ),
     ] {
         assert_eq!(compare(filter), Ok(expected), "{filter}");
     }
     for filter in [
-        "tz < TIMESTAMPTZ '1970-01-01' + INTERVAL 1 DAY",
         "tz < DATE '1970-01-01' + INTERVAL 1 HOUR",
         "ts < '1970-01-01' + INTERVAL 1 DAY",
         "n < 1 + INTERVAL 1 DAY",
@@ -563,13 +713,102 @@ fn a_column_an_interval_moves_is_a_timestamp() {
     for value in [
         "tz + INTERVAL 1 DAY",
         "tz - INTERVAL 1 MONTH",
-        "TIMESTAMPTZ '2020-01-01' + INTERVAL 1 DAY",
-        "TIMESTAMP '2020-01-01' + INTERVAL 1 DAY",
         "t + INTERVAL 1 HOUR",
         "n + INTERVAL 1 DAY",
         "d + INTERVAL 1 DAY + INTERVAL 1 DAY * 2",
         "INTERVAL 1 DAY - d",
         "INTERVAL 1 DAY",
+    ] {
+        assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}
+
+/// A TIMESTAMP the query writes, moved by an INTERVAL or not, is a constant column of its
+/// microseconds, and so is a text beside a DATE or a TIMESTAMP. Of two units, the times are in
+/// microseconds, and a DATE is its midnight.
+#[test]
+fn a_time_the_query_writes_is_a_column() {
+    const DAY: i64 = 86_400_000_000;
+    let unit = TimeUnit::Micros;
+    let int = |value| ColumnExpr::Constant(Value::Int(value));
+    let as_timestamp = |column, ticks| ColumnExpr::AddInterval {
+        column,
+        ticks,
+        unit,
+        months: 0,
+        add: 0,
+    };
+    let instant = Print::Timestamp { unit, utc: true };
+    for (value, columns, print) in [
+        ("TIMESTAMP '1970-01-02'", vec![int(DAY)], TIMESTAMP),
+        (
+            "TIMESTAMP '1970-01-01' + INTERVAL 1 DAY",
+            vec![int(DAY)],
+            TIMESTAMP,
+        ),
+        (
+            "TIMESTAMPTZ '1970-01-01 02:00:00+02'",
+            vec![int(0)],
+            instant,
+        ),
+        (
+            "CAST(TIMESTAMPTZ '1970-01-01 02:00:00+01' AS TIMESTAMP)",
+            vec![int(3_600_000_000)],
+            TIMESTAMP,
+        ),
+        ("CAST(ts AS TIMESTAMP)", vec![], TIMESTAMP),
+        (
+            "CAST(d AS TIMESTAMP)",
+            vec![as_timestamp(D, Ticks::Days)],
+            TIMESTAMP,
+        ),
+    ] {
+        let (plan, items) = plan(&format!("SELECT {value} AS v FROM t")).unwrap();
+        let computed: Vec<_> = plan.computed.into_iter().map(|c| c.expr).collect();
+        assert_eq!((computed, items[0].print), (columns, print), "{value}");
+    }
+    for (value, columns, print) in [
+        ("COALESCE(ts, '1970-01-02')", vec![int(DAY)], TIMESTAMP),
+        (
+            "COALESCE(ts, TIMESTAMP '1970-01-02')",
+            vec![int(DAY)],
+            TIMESTAMP,
+        ),
+        (
+            "COALESCE(ts, d)",
+            vec![as_timestamp(D, Ticks::Days)],
+            TIMESTAMP,
+        ),
+        // Beside a constant instant a TIMESTAMP is one of UTC.
+        (
+            "COALESCE(ts, TIMESTAMPTZ '1970-01-02 01:00:00+01')",
+            vec![int(DAY), as_timestamp(TS, Ticks::Of(TimeUnit::Micros))],
+            instant,
+        ),
+        (
+            "COALESCE(tz, TIMESTAMPTZ '1970-01-02 00:00:00+00')",
+            vec![int(DAY), as_timestamp(TZ, Ticks::Of(TimeUnit::Millis))],
+            instant,
+        ),
+    ] {
+        let (plan, items) = plan(&format!("SELECT {value} AS v FROM t")).unwrap();
+        let mut computed: Vec<_> = plan.computed.into_iter().map(|c| c.expr).collect();
+        assert!(matches!(computed.pop(), Some(ColumnExpr::Case { .. })));
+        assert_eq!((computed, items[0].print), (columns, print), "{value}");
+    }
+    for value in [
+        "TIMESTAMP '1970-13-01'",
+        "TIMESTAMP 'infinity'",
+        "COALESCE(ts, 'x')",
+        "COALESCE(ts, 1)",
+        "COALESCE(tz, TIMESTAMP '1970-01-02')",
+        "CAST(tz AS TIMESTAMP)",
+        "CAST(ts AS TIMESTAMPTZ)",
+        // Such a constant is an integer to the scan, and no number.
+        "TIMESTAMP '1970-01-02' + 1",
+        "COALESCE(1, TIMESTAMP '1970-01-02')",
+        "SUM(TIMESTAMP '1970-01-02')",
+        "CAST(n AS TIMESTAMP)",
     ] {
         assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
     }
@@ -608,5 +847,63 @@ fn strftime_is_a_text_of_a_date_or_time() {
         "strftime('%Y', d)",
     ] {
         assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}
+
+/// A DATE or TIMESTAMP cast to VARCHAR is a text column of how it prints, joined to a text too; as
+/// it is, it is no part of a text, by which Trino's SQL refuses its cast.
+#[test]
+fn a_time_is_cast_to_the_text_it_prints_as() {
+    let time = |unit, utc| PrintedTime::Timestamp { unit, utc };
+    for (value, column, print) in [
+        ("CAST(d AS VARCHAR)", D, PrintedTime::Date),
+        ("TRY_CAST(ts AS TEXT)", TS, time(TimeUnit::Micros, false)),
+        (
+            "CAST(tz AS VARCHAR) || '-'",
+            TZ,
+            time(TimeUnit::Millis, true),
+        ),
+        ("COALESCE(CAST(d AS VARCHAR), '-')", D, PrintedTime::Date),
+        ("CONCAT(d, '-')", D, PrintedTime::Date),
+    ] {
+        let (plan, items) =
+            plan(&format!("SELECT {value} AS v, COUNT(*) FROM t GROUP BY v")).unwrap();
+        let expected = ColumnExpr::Printed { column, print };
+        assert!(plan.computed.iter().any(|c| c.expr == expected), "{value}");
+        assert_eq!(items[0].print, Print::Plain, "{value}");
+    }
+    for value in ["CAST(t AS VARCHAR)", "d || '-'", "CAST(d || '' AS VARCHAR)"] {
+        assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}
+
+/// Of an INTEGER, or of the type it is cast to; one cast to a type WCOL has no column of is
+/// refused.
+#[test]
+fn a_null_is_a_column_of_its_type() {
+    let unit = TimeUnit::Micros;
+    for (value, of, print) in [
+        ("NULL", Type::Int, Print::Plain),
+        ("CAST(NULL AS BIGINT)", Type::Int, Print::Plain),
+        ("CAST(NULL AS DOUBLE)", Type::Float, Print::Plain),
+        ("NULL::VARCHAR", Type::Text, Print::Plain),
+        ("CAST(NULL AS BOOLEAN)", Type::Int, Print::Boolean),
+        ("CAST(NULL AS REAL)", Type::Int, Print::Plain),
+        (
+            "CAST(CAST(NULL AS VARCHAR) AS DATE)",
+            Type::Int,
+            Print::Date,
+        ),
+        ("CAST(NULL AS TIMESTAMP)", Type::Int, TIMESTAMP),
+        (
+            "CAST(NULL AS TIMESTAMPTZ)",
+            Type::Int,
+            Print::Timestamp { unit, utc: true },
+        ),
+    ] {
+        let (plan, items) = plan(&format!("SELECT {value} AS v FROM t")).unwrap();
+        let computed: Vec<_> = plan.computed.into_iter().map(|c| c.expr).collect();
+        let expected = (vec![ColumnExpr::null(of)], print);
+        assert_eq!((computed, items[0].print), expected, "{value}");
     }
 }

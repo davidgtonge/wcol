@@ -1,18 +1,22 @@
 use super::*;
 use crate::agg::Agg;
 use crate::pack::CANONICAL;
-use crate::schema::{put_key, AggSpec, Part, Proofs};
+use crate::schema::{put_key, AggKind, AggSpec, KeyKind, Part, Proofs};
 use crate::testutil::{open, upsert, Groups, Rng};
 use core::cmp::Reverse;
 
 /// (int, string, float, int) keys, the string a string part: the parts a tie order reads.
 fn schema() -> Schema {
     let count = AggSpec {
-        kind: 0,
+        kind: AggKind::CountStar,
         column: u32::MAX,
         agg: Agg::Count,
     };
-    Schema::new(4, 0b0100, 0b0010, vec![count]).unwrap()
+    Schema::new(
+        &[KeyKind::Int, KeyKind::String, KeyKind::Float, KeyKind::Int],
+        vec![count],
+    )
+    .unwrap()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -147,7 +151,7 @@ fn assert_leads(ties: Ties, a: &[u8], b: &[u8], order: Ordering) {
 #[test]
 fn packed_keys_order_ties_as_their_parts_do() {
     let count = AggSpec {
-        kind: 0,
+        kind: AggKind::CountStar,
         column: u32::MAX,
         agg: Agg::Count,
     };
@@ -157,7 +161,7 @@ fn packed_keys_order_ties_as_their_parts_do() {
         nullable_keys: 0b111,
         counts_rows: vec![true],
     };
-    let schema = Schema::new(3, 0b010, 0, vec![count]).unwrap();
+    let schema = Schema::new(&[KeyKind::Int, KeyKind::Float, KeyKind::Int], vec![count]).unwrap();
     let schema = schema.with_proofs(proofs).unwrap();
     let Packing::Fixed(fixed) = schema.packing() else {
         panic!("a key of numeric parts packs");

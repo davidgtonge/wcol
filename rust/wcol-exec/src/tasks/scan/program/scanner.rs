@@ -4,10 +4,11 @@
 
 use std::fmt;
 
-use wcol_parquet::column::{ColumnError, Problem};
-use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
-use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Budgets, Config, Error, HEADER_BYTES};
+use wcol_parquet::{
+    bytes_for, fit_reads, footer_budgets, Budgets, ColumnError, Config, Encoding, Error, Physical,
+    Problem, ReadWindow, HEADER_BYTES,
+};
 
 use crate::program::codec::push_var;
 use crate::program::cursor::Cursor;
@@ -522,17 +523,15 @@ fn bounds(footer: &ScanFooter, reads: Reads) -> Result<ScannerSettings, Unscanna
     let columns: Vec<usize> = (0..footer.columns.len()).collect();
     let budgets =
         footer_budgets(&footer.footer, &columns).map_err(|error| footer.unscannable(error))?;
-    let (window, read_bytes) = fit_reads(
-        &footer.footer,
-        &columns,
-        reads.window as usize,
-        usize::try_from(reads.read_bytes).unwrap_or(usize::MAX),
-        reads.gap_bytes,
-    )
-    .map_err(|error| footer.unscannable(error))?;
+    let most = ReadWindow {
+        buffers: reads.window as usize,
+        read_bytes: usize::try_from(reads.read_bytes).unwrap_or(usize::MAX),
+    };
+    let fit = fit_reads(&footer.footer, &columns, most, reads.gap_bytes)
+        .map_err(|error| footer.unscannable(error))?;
     // The same bytes in more, smaller buffers, where the scan asks for them.
-    let buffers = (reads.buffers as usize).max(window);
-    let read_bytes = (window * read_bytes / buffers).max(1);
+    let buffers = (reads.buffers as usize).max(fit.buffers);
+    let read_bytes = (fit.buffers * fit.read_bytes / buffers).max(1);
     Ok(ScannerSettings {
         page_bytes: budgets.page_bytes as u64,
         dictionary_bytes: budgets.dictionary_bytes as u64,
@@ -541,7 +540,7 @@ fn bounds(footer: &ScanFooter, reads: Reads) -> Result<ScannerSettings, Unscanna
         window: buffers as u32,
         read_bytes: read_bytes as u64,
         gap_bytes: reads.gap_bytes,
-        reads: window as u32,
+        reads: fit.buffers as u32,
     })
 }
 
@@ -622,7 +621,7 @@ pub fn scan_bytes(
 /// two `Arc` blocks.
 pub fn dictionary_copy_bytes(footer: &Footer, dictionary_bytes: usize) -> usize {
     let dictionary_columns = (0..footer.leaves().len()).filter(|&c| {
-        (0..footer.row_groups.len()).any(|g| {
+        (0..footer.row_groups().len()).any(|g| {
             let chunk = footer.chunk(g, c);
             chunk.dictionary.is_some() || chunk.may_use(Encoding::Dictionary)
         })

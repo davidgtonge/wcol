@@ -1,4 +1,4 @@
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType};
 use wcol_data::{DictEntries, DictRef};
 use wcol_predicate::CmpOp;
 
@@ -13,7 +13,6 @@ use crate::program::compute::{ColumnExpr, Computed};
 fn texts_compare_by_their_bytes() {
     let text = CatalogColumn {
         name: String::new(),
-        kind: ColumnKind::Text,
         physical: PhysicalType::ByteArray,
         type_length: 0,
         logical: Logical::None,
@@ -29,15 +28,11 @@ fn texts_compare_by_their_bytes() {
         WcolColumn::DictId {
             column: 1,
             ids: &[0, 1, 0, 2, 0, 9],
-            nulls: &[1, 1, 1, 1, 1, 1],
+            present: &[1, 1, 1, 1, 1, 1],
             dictionary: DictRef::Shared(&words),
         },
     ];
-    let batch = WcolBatch {
-        row_count: 6,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(6, 0, &columns).unwrap();
     let run = |op, selected: &[u32]| -> Vec<Option<i64>> {
         let expr = ColumnExpr::Compare {
             op,
@@ -48,7 +43,9 @@ fn texts_compare_by_their_bytes() {
         let mut computing = Computing::open(&computed, &catalog, |id| id < 2, limits(6)).unwrap();
         computing.fill(&batch, Some(selected)).unwrap();
         let rows = computing.with(&batch, |lent| match lent.columns[2] {
-            WcolColumn::I64 { values, nulls, .. } => Ok((values.iter().zip(nulls))
+            WcolColumn::I64 {
+                values, present, ..
+            } => Ok((values.iter().zip(present))
                 .map(|(value, &present)| (present != 0).then_some(value))
                 .collect()),
             other => panic!("{other:?}"),

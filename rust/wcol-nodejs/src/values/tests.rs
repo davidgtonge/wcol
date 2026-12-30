@@ -7,17 +7,17 @@ use super::*;
 
 const MICROS: TimeUnit = TimeUnit::Micros;
 
-fn of(data: OwnedData, nulls: &[u8]) -> OwnedColumn {
-    let (column, nulls) = (0, nulls.to_vec());
+fn of(data: OwnedData, present: &[u8]) -> OwnedColumn {
+    let (column, present) = (0, present.to_vec());
     OwnedColumn {
         column,
-        nulls,
+        present,
         data,
     }
 }
 
-fn wide(values: &[i64], nulls: &[u8]) -> OwnedColumn {
-    of(OwnedData::I64(IntVec::I64(values.to_vec())), nulls)
+fn wide(values: &[i64], present: &[u8]) -> OwnedColumn {
+    of(OwnedData::I64(IntVec::I64(values.to_vec())), present)
 }
 
 /// A column of `values`, none of them NULL.
@@ -259,7 +259,7 @@ fn a_uuid_is_its_hex_digits_in_both_forms() {
     ];
     for form in [Form::Rows, Form::Columns] {
         let mut uuids = texts(&[&bytes, &[0; 16]]);
-        uuids.nulls[1] = 0;
+        uuids.present[1] = 0;
         let rows = parts(uuids, ResultType::Uuid, form);
         let printed = "c4ca4238-a0b9-2382-0dcc-509a6f75849b".to_string();
         assert_eq!(rows, [Some(printed), None]);
@@ -286,7 +286,7 @@ fn text_is_one_string_and_where_each_row_begins_in_utf16_units() {
     assert_eq!(ends.numbers::<u32>(), [0, 5, 15, 17, 18]);
 
     let mut null = texts(&[b"a", b"", b"b"]);
-    null.nulls[1] = 0;
+    null.present[1] = 0;
     let rows = parts(null, ResultType::Text, Form::Rows);
     assert_eq!(rows, [Some("a".to_string()), None, Some("b".to_string())]);
 }

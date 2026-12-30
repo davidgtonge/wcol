@@ -13,7 +13,7 @@ use crate::oracle::{assert_same, distinct_oracle, oracle, read_output};
 use crate::partials::{canonical_hash, PartialGroup, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::pack::CANONICAL;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{
@@ -106,11 +106,11 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
     // buffer. Held beside its new one it would pass what the growth was granted, which counts
     // rows, keys, hashes and the order as old buffers, and not the index.
     let count = AggSpec {
-        kind: 0,
+        kind: AggKind::CountStar,
         column: u32::MAX,
         agg: Agg::Count,
     };
-    let schema = Schema::new(1, 0, 0, vec![count]).unwrap();
+    let schema = Schema::new(&[KeyKind::Int], vec![count]).unwrap();
     let packing = schema.packing();
     let (mut stream, mut frame) = (Vec::new(), vec![0; 2 * MAX_FRAME]);
     let mut key = vec![0; schema.max_key_bytes()];
@@ -426,6 +426,63 @@ fn a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill() {
             "{case}"
         );
         assert!(4 * some.table.live > all.table.live, "{case}, all: {all:?}");
+    }
+}
+
+/// A receiving table that grew past the config's size opens again within it once its first spill
+/// is sealed: its old buffers go before its new ones are made, so that step never holds more than
+/// it began with.
+#[test]
+fn a_table_that_opens_again_holds_no_more_than_it_gave_up() {
+    let mut rng = Rng(41);
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let schema = keys.schema();
+        // Frames of fewer groups than the table opens again for, lent one at a time: the step that
+        // opens it ends before it spills again, which would keep blocks in memory.
+        let (bytes, _) = input(&mut rng, keys, 200, 10, 1_000_000);
+        let c = Config {
+            key_bytes: schema.max_key_bytes(),
+            block_memory: 1 << 17,
+            ..config(schema, 1, 64, 1 << 10)
+        };
+        let mut r = Reducer::new(c).unwrap();
+        let mut host = Host {
+            fed: vec![0],
+            ended: vec![false],
+            inputs: vec![bytes],
+            rng: Rng(1),
+            max_chunk: 1,
+            cut: false,
+            carries: 0,
+        };
+        let (mut event, mut written, mut granted) = (Event::Poll, 0, 0);
+        let sealed = loop {
+            event = match step(&mut r, event) {
+                Action::NeedInput => host.feed(&mut r).expect("input for the reducer"),
+                // Well past the config's size, whatever it asks for is refused: the table's growth,
+                // so it spills, and room to keep the blocks, so the host has them all.
+                Action::Grow { op, .. } if granted > 1 << 15 => Event::Refused(op),
+                Action::Grow {
+                    op, extra_bytes, ..
+                } => {
+                    granted += extra_bytes;
+                    Event::Done(op)
+                }
+                Action::Write { op, .. } => {
+                    written += 1;
+                    Event::Done(op)
+                }
+                Action::Seal { op, .. } => break Event::Done(op),
+                other => panic!("a first spill comes before anything else: {other:?}"),
+            }
+        };
+        assert!(written > 1, "{keys:?}: a spill of {written} blocks");
+        let before = live_bytes();
+        reset_peak();
+        step(&mut r, sealed);
+        let (after, peak) = (live_bytes() - before, peak_bytes() - before);
+        assert!(after < 0, "{keys:?}: gave up nothing, {after}");
+        assert_eq!(peak, 0, "{keys:?}: held more on the way to {after}");
     }
 }
 

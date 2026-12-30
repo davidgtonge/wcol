@@ -214,10 +214,7 @@ impl Accelerator {
             let open = files.open(paths).map_err(Left::Unplanned)?;
             let tables = Arc::clone(&open.tables);
             files::decoded(&tables)?;
-            let limits = Limits {
-                scans: tables.scans(workers, memory),
-                memory,
-            };
+            let limits = Limits::new(tables.scans(workers, memory), memory);
             files::same_columns(&part.scan, &open, limits)?;
             let schema = part.select.fields(&part.scan.source.schema());
             let names = schema.fields().iter().map(|field| field.name().as_str());
@@ -227,7 +224,10 @@ impl Accelerator {
                 threads: tables.threads(workers),
                 tables,
             };
-            let planned = asked.query().planned().map_err(Left::Unplanned)?;
+            let planned = asked
+                .query()
+                .planned(asked.threads)
+                .map_err(Left::Unplanned)?;
             Ok((asked, Arc::new(planned), Arc::new(schema)))
         }))
     }

@@ -1,3 +1,5 @@
+//! For WCOL's own crates, and hidden from the docs: programs ask a [`query`](crate::query).
+//!
 //! A job of rows on the native host (`docs/native-host.md` stage 3): its hints ask for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, each
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
@@ -8,23 +10,29 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use wcol_data::catalog::Logical;
-use wcol_data::error::{TooLarge, WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::RootOutputKind;
-use wcol_plan::plan::job::{Dialect, Job, JobRequest, NamedObject, PlannerHints, TableLocation};
-use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage};
+use wcol_plan::plan::job::{
+    Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
+};
+use wcol_plan::plan::job_plan::{
+    plan_next, plan_next_within, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage,
+};
 use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
 
 use crate::footer::footer_bytes;
 pub use crate::footer::{footer, table_file};
 use wcol_host::file_at::{storage_failed, temp_file, write_next};
 use wcol_host::run_native::{
-    run_until_stopped, Executor, NativeError, NativeRun, SinkOutput, Source,
+    check_budget, room_to_grow, run_until_stopped, Executor, NativeError, NativeRun, SinkOutput,
+    Source,
 };
 
 /// The stop of a run that nothing ends early.
@@ -35,8 +43,8 @@ pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
 pub struct Runner<'a> {
     pub sources: &'a [Source<'a>],
     pub executor: Executor,
-    /// The bytes each graph runs within, `u64::MAX` for no limit: one whose tasks' floors exceed
-    /// them is refused before it opens.
+    /// The bytes each graph runs within, `u64::MAX` for no limit: one whose tasks' floors leave
+    /// too little of them is planned again with fewer tasks ([`fewer`]), or refused before it opens.
     pub memory: u64,
     /// The most bytes of rows that a graph leaves in memory, outside those: more are refused
     /// ([`TooLarge`]).
@@ -55,6 +63,23 @@ impl<'a> Runner<'a> {
             answer: u64::MAX,
             stop: &NEVER,
         }
+    }
+
+    /// The floors of `job`'s graph beside its memory: none without a limit, nor of a graph with
+    /// another fault, which a run of it says.
+    pub(crate) fn check(&self, job: &JobPlan) -> Option<Checked> {
+        if self.memory == u64::MAX {
+            return None;
+        }
+        let floors = match check_budget(job.exec(), self.executor, self.memory) {
+            Ok(floors) | Err(NativeError::OverBudget { floors, .. }) => floors,
+            Err(_) => return None,
+        };
+        Some(Checked {
+            tasks: widest_stage(job.exec()),
+            floors,
+            memory: self.memory,
+        })
     }
 
     /// Run `exec`, a graph of a job whose steps wrote `tables`, each sink writing to `sink` of its
@@ -89,6 +114,7 @@ impl<'a> Runner<'a> {
             kinds: (graph.tasks.iter())
                 .map(|task| task_kind(&task.program))
                 .collect(),
+            most_tasks: None,
             run,
         }))
     }
@@ -99,6 +125,8 @@ impl<'a> Runner<'a> {
 /// their files.
 pub struct GraphRun {
     pub kinds: Vec<&'static str>,
+    /// The most tasks a stage of it but its scans was planned with, where more had no room to open.
+    pub most_tasks: Option<u32>,
     pub run: NativeRun<Out>,
 }
 
@@ -197,7 +225,9 @@ impl StepTables {
 /// `exec`, a step's, if it writes a table: a graph that writes Parquet.
 fn table_graph(exec: &ExecutionPlan) -> Option<&ExecutionGraph> {
     match exec {
-        ExecutionPlan::Graph(graph) if graph.root_output == RootOutputKind::Parquet => Some(graph),
+        ExecutionPlan::Graph(graph) if graph.root_output() == Ok(RootOutputKind::Parquet) => {
+            Some(graph)
+        }
         ExecutionPlan::Graph(_) | ExecutionPlan::Footer(_) => None,
     }
 }
@@ -243,7 +273,7 @@ impl<'a> NativeTable<'a> {
 /// The job of `sql`'s rows, at most `row_cap` of them, over `tables`, whose names
 /// [`check_table_names`](wcol_plan::plan::job::check_table_names) allows. A host that runs each
 /// graph within a budget hints it ([`PlannerHints::native`]), so that the graphs' floors are
-/// planned to fit.
+/// planned to fit. It is of no time yet ([`clock`]).
 pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: PlannerHints) -> Job {
     Job {
         request: JobRequest::Json {
@@ -253,8 +283,21 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
             row_cap,
         },
         dialect: Dialect::default(),
+        home: Vec::new(),
+        now: None,
         hints,
     }
+}
+
+/// The time now, for the job a host accepts now: none of a clock set to before the year 1 or
+/// after 9999.
+pub fn clock() -> Option<JobTime> {
+    let now = SystemTime::now();
+    let micros = match now.duration_since(UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_micros()).ok()?,
+        Err(before) => -i64::try_from(before.duration().as_micros()).ok()?,
+    };
+    JobTime::of_micros(micros)
 }
 
 /// Scans for a run on `threads` workers when none are asked for: one a worker, at most the
@@ -263,6 +306,12 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
 pub fn default_scans(threads: usize) -> u32 {
     threads.clamp(1, MAX_STREAM_INPUT_PORTS) as u32
 }
+
+/// What one more graph is worth where every file is on this machine, in rows sent to a join
+/// ([`PlannerHints::graph_rows`]): a few milliseconds. A host with a file elsewhere says nothing: a
+/// graph waits for several requests in turn, and with each 100 ms away, steps that spared a join
+/// 5 million rows took longer than those would have.
+pub const LOCAL_GRAPH_ROWS: u64 = 100_000;
 
 /// A scan of remote files mostly waits for their server, so each worker has several to run. On four
 /// cores, with the server 10 ms away, four took 16 to 32% off four of five queries of ten million
@@ -288,15 +337,16 @@ pub fn plan(request: &PlanRequest) -> WcolResult<JobPlan> {
 /// Run `job`, which `request` planned, and print its last graph's rows. A failure keeps its class
 /// ([`wcol_host::run_native::NativeError::class`]).
 pub fn run_job(on: &Runner, request: &PlanRequest, job: &JobPlan) -> WcolResult<JobRun> {
-    Ok(run_job_on(request, job, |exec, tables| {
+    Ok(run_job_on(on, request, job, |exec, tables| {
         on.run_graph(exec, tables)
     })??)
 }
 
-/// Run `job`, which `request` planned, each of its graphs through `run_graph`, given the tables
-/// its steps wrote so far, and print its last one's rows. Only those are its answer: a step's that
+/// Run `job`, which `request` planned, each of its graphs through `run_graph`, which runs it as `on`
+/// does, given the tables its steps wrote so far, and print its last one's rows. Only those are its answer: a step's that
 /// are too large are an error.
 pub fn run_job_on(
+    on: &Runner,
     request: &PlanRequest,
     job: &JobPlan,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
@@ -305,7 +355,13 @@ pub fn run_job_on(
         mut tables,
         mut graphs,
         last,
-    } = run_steps(job, |steps| plan_next(request, steps), &mut run_graph)?;
+        most_tasks,
+    } = run_steps(
+        job,
+        |steps, most_tasks| plan_next_within(request, steps, most_tasks),
+        |job| on.check(job),
+        &mut run_graph,
+    )?;
     let JsonGraph {
         exec,
         columns,
@@ -319,6 +375,7 @@ pub fn run_job_on(
                 Ok(graph) => graph,
                 Err(too_large) => return Ok(Err(too_large)),
             };
+            graph.most_tasks = most_tasks;
             let json = result_json(exec, columns, graph.take_root()?, *row_cap)?;
             graphs.push(graph);
             json
@@ -339,31 +396,53 @@ pub(crate) fn last_graph(job: &JobPlan) -> WcolResult<&JsonGraph> {
     }
 }
 
-/// What a job's steps left: the tables they wrote, their graphs, and the graph planned after
-/// them, `None` where the job has no step.
+/// What a job's steps left: the tables they wrote, their graphs, and the job's last graph, `None`
+/// where that is the one it was planned with.
 pub(crate) struct Steps {
     pub tables: StepTables,
     pub graphs: Vec<GraphRun>,
     pub last: Option<JobPlan>,
+    /// The last graph's [`GraphRun::most_tasks`].
+    pub most_tasks: Option<u32>,
 }
 
 /// Run `job`'s steps, each through `run_graph`, and `plan` after each the job's next graph from
-/// the rows they printed and the tables they wrote, until the job's last is planned.
+/// the rows they printed and the tables they wrote, until the job's last is planned. Each graph,
+/// the last too, is one that `check` finds room for, if one of fewer tasks has it ([`fewer`]).
 pub(crate) fn run_steps(
     job: &JobPlan,
-    plan: impl Fn(&[&[u8]]) -> WcolResult<JobPlan>,
+    plan: impl Fn(&[&[u8]], Option<u32>) -> WcolResult<JobPlan>,
+    check: impl Fn(&JobPlan) -> Option<Checked>,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Steps> {
     let mut tables = StepTables::default();
     let mut graphs = Vec::new();
     let mut steps: Vec<Vec<u8>> = Vec::new();
-    let mut last = None;
-    while let JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
-    | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. }) = last.as_ref().unwrap_or(job)
-    {
+    let mut next = None;
+    loop {
+        let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
+        let planned = next.as_ref().unwrap_or(job);
+        let most_tasks = match fewer(planned, &ran, |most| plan(&ran, Some(most)), &check)? {
+            Some((smaller, most)) => {
+                next = Some(smaller);
+                Some(most.max(1))
+            }
+            None => None,
+        };
+        let (JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
+        | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. })) = next.as_ref().unwrap_or(job)
+        else {
+            return Ok(Steps {
+                tables,
+                graphs,
+                last: next,
+                most_tasks,
+            });
+        };
         let kept = tables.files.len();
         let mut graph = run_graph(exec, &mut tables)?
             .map_err(|too_large| WcolError::from(too_large).context("a subquery"))?;
+        graph.most_tasks = most_tasks;
         steps.push(if table_graph(exec).is_some() {
             tables.footers(kept)?
         } else {
@@ -371,13 +450,101 @@ pub(crate) fn run_steps(
         });
         graphs.push(graph);
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
-        last = Some(plan(&ran)?);
+        next = Some(plan(&ran, None)?);
     }
-    Ok(Steps {
-        tables,
-        graphs,
-        last,
-    })
+}
+
+/// Where `check` finds that `planned`, the graph after `steps`, has too little room, the same graph
+/// as `plan` makes it with fewer tasks, and at last, where its floors do not fit, without the sets
+/// its joins imply, which steps gave: the first with room, or the last tried where none has it, and
+/// the most tasks it was given. That last still runs if only the room of a sort under a limit is
+/// over, and is refused as it was here if not. `None` where `planned` has room, or is all there is.
+fn fewer(
+    planned: &JobPlan,
+    steps: &[&[u8]],
+    plan: impl Fn(u32) -> WcolResult<JobPlan>,
+    check: impl Fn(&JobPlan) -> Option<Checked>,
+) -> WcolResult<Option<(JobPlan, u32)>> {
+    // A job's first graph of one task a stage beside its scans cannot shrink, so whether it fits
+    // changes nothing here. The check is worth leaving out: it is work of note beside a small
+    // query's own.
+    let may_test_sets = !steps.is_empty();
+    let can_shrink = may_test_sets || widest_stage(planned.exec()) > 1;
+    let mut last: Option<(JobPlan, u32)> = None;
+    let mut before = None;
+    let mut checked = can_shrink.then(|| check(planned)).flatten();
+    while let Some(now) = checked.filter(|graph| !graph.has_room()) {
+        let most = match fewer_tasks(now, before) {
+            Some(most) => most,
+            None if now.fits() => return Ok(last),
+            None if may_test_sets && last.as_ref().is_none_or(|&(_, most)| most != 0) => 0,
+            None => return Ok(last),
+        };
+        let smaller = match plan(most) {
+            Ok(smaller) => smaller,
+            // Some queries need more tasks than that.
+            Err(why) if why.class() == ErrorClass::Refused => return Ok(last),
+            Err(why) => return Err(why),
+        };
+        checked = check(&smaller);
+        // One that fits runs, unless fewer tasks need less.
+        if now.fits() && checked.is_some_and(|graph| graph.floors >= now.floors) {
+            return Ok(last);
+        }
+        last = Some((smaller, most));
+        before = Some(now);
+    }
+    Ok(last)
+}
+
+/// A graph's floors beside the memory it runs within, and the tasks of its widest stage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Checked {
+    tasks: u32,
+    floors: u64,
+    memory: u64,
+}
+
+impl Checked {
+    /// Whether it may run: its floors are what it finds memory for first.
+    pub(crate) fn fits(self) -> bool {
+        self.floors <= self.memory
+    }
+
+    /// Whether it fits, and has room for a task to grow past its floor, as one does for a page of
+    /// long texts, which has nowhere to spill ([`room_to_grow`]). One task a stage is all there is.
+    fn has_room(self) -> bool {
+        let needs = match self.tasks {
+            0 | 1 => 0,
+            _ => room_to_grow(self.memory),
+        };
+        self.floors.saturating_add(needs) <= self.memory
+    }
+}
+
+/// The most tasks to plan a stage with after `graph`, which has too little room: half as many.
+/// `None` where it has one, or where having fewer than `before` made the floors no lower, so that
+/// it ends.
+fn fewer_tasks(graph: Checked, before: Option<Checked>) -> Option<u32> {
+    let is_lower = before.is_none_or(|before| graph.floors < before.floors);
+    (is_lower && graph.tasks > 1).then_some(graph.tasks / 2)
+}
+
+/// The most tasks of one kind that `exec` has, but for its scans.
+fn widest_stage(exec: &ExecutionPlan) -> u32 {
+    let ExecutionPlan::Graph(graph) = exec else {
+        return 0;
+    };
+    let mut kinds = [0; 3];
+    for task in &graph.tasks {
+        match task.program {
+            TaskProgram::Scan(_) => {}
+            TaskProgram::Reducer(_) => kinds[0] += 1,
+            TaskProgram::Finaliser(_) => kinds[1] += 1,
+            TaskProgram::Join(_) => kinds[2] += 1,
+        }
+    }
+    kinds.into_iter().max().unwrap_or(0)
 }
 
 pub fn task_kind(program: &TaskProgram) -> &'static str {
@@ -391,7 +558,168 @@ pub fn task_kind(program: &TaskProgram) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use wcol_host::run_native::{Order, Threads};
+    use wcol_plan::plan::TableFile;
+
     use super::*;
+    use crate::query::{Limits, Query, Table, Tables};
+
+    /// Half as many tasks each time, while that lowers what they need.
+    #[test]
+    fn a_refused_graph_is_planned_with_fewer_tasks_while_that_helps() {
+        let refused = |tasks, floors| Checked {
+            tasks,
+            floors,
+            memory: 0,
+        };
+        assert_eq!(fewer_tasks(refused(32, 900), None), Some(16));
+        assert_eq!(
+            fewer_tasks(refused(16, 500), Some(refused(32, 900))),
+            Some(8)
+        );
+        assert_eq!(fewer_tasks(refused(3, 90), None), Some(1));
+        // One task is the fewest.
+        assert_eq!(fewer_tasks(refused(1, 80), Some(refused(3, 90))), None);
+        // The job fixes how many, or the scans' floors are what is over.
+        assert_eq!(fewer_tasks(refused(8, 900), Some(refused(8, 900))), None);
+        assert_eq!(fewer_tasks(refused(0, 900), None), None);
+    }
+
+    /// The widest graph with an eighth of the memory left past its floors, and never one of more
+    /// tasks for less memory. One task a stage needs its floors alone.
+    #[test]
+    fn a_graph_of_several_tasks_leaves_room_to_grow() {
+        // Halved from 8 tasks a stage, each with a floor of 60 beside the others' 40.
+        let tasks = |memory: u64| {
+            let graph = |tasks: u32| Checked {
+                tasks,
+                floors: 40 + 60 * u64::from(tasks),
+                memory,
+            };
+            let mut before = None;
+            let mut now = graph(8);
+            while !now.has_room() {
+                let fewer = graph(fewer_tasks(now, before)?);
+                before = Some(now);
+                now = fewer;
+            }
+            Some(now.tasks)
+        };
+        assert_eq!(tasks(99), None);
+        assert_eq!(tasks(100), Some(1));
+        // The floors of two are 160, which 181 holds without an eighth beside them.
+        assert_eq!([160, 181, 182].map(tasks), [1, 1, 2].map(Some));
+        // Of four 280, and of eight 520.
+        assert_eq!([280, 318, 319].map(tasks), [2, 2, 4].map(Some));
+        assert_eq!([520, 593, 594].map(tasks), [4, 4, 8].map(Some));
+        assert!((100..700).map(tasks).is_sorted());
+    }
+
+    /// A graph that fits is checked once, and one that cannot shrink never: small queries are those.
+    #[test]
+    fn only_a_graph_that_can_shrink_is_checked() {
+        let hits =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+        let tables = Arc::new(Tables::open(vec![Table::new("hits", vec![hits])]).unwrap());
+        let checks = |sql: &str| {
+            let query = Query::new(Arc::clone(&tables), sql, Limits::new(4, 1 << 30));
+            let first = query.planned(Threads::new(4)).unwrap().first.unwrap();
+            let checks = Cell::new(0);
+            let check = |_: &JobPlan| {
+                checks.set(checks.get() + 1);
+                None
+            };
+            let again = fewer(&first, &[], |_| panic!("{sql} is planned again"), check).unwrap();
+            assert!(again.is_none());
+            checks.get()
+        };
+        assert_eq!(
+            checks("SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0"),
+            0
+        );
+        assert_eq!(
+            checks("SELECT RegionID, COUNT(*) FROM hits GROUP BY RegionID"),
+            0
+        );
+        assert_eq!(
+            checks("SELECT WatchID, COUNT(*) FROM hits GROUP BY WatchID"),
+            1
+        );
+    }
+
+    /// After a step, whose values its scans may hold, a graph refused with one task a stage is
+    /// planned once more, for no set that a join implies.
+    #[test]
+    fn a_refused_graph_gives_up_its_implied_sets_last() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let [hits, tiny] = [
+            "data/hits_subset_500k.parquet",
+            "tests/fixtures/features/tiny.parquet",
+        ]
+        .map(|file| File::open(root.join(file)).unwrap());
+        let tables = [NativeTable::one("hits"), NativeTable::one("tiny")];
+        let sql = "SELECT COUNT(*) FROM hits JOIN tiny ON RegionID = id WHERE n = 70";
+        let hints = PlannerHints {
+            graph_rows: Some(LOCAL_GRAPH_ROWS),
+            ..PlannerHints::native(None)
+        };
+        let request = PlanRequest {
+            max_nodes: 4,
+            batch_rows: 1024,
+            job: json_job(&tables, sql, 10, hints),
+            files: [&hits, &tiny]
+                .map(|file| TableFile::Parquet(footer(file).unwrap()))
+                .into(),
+            iceberg: Vec::new(),
+            append: None,
+            statistics: Vec::new(),
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        let sources = [Source::File(&hits), Source::File(&tiny)];
+        let on = Runner::new(&sources, Order::Tiers.into());
+        let JobPlan::Json(Stage::Step, step) = plan(&request).unwrap() else {
+            panic!("no step finds the set");
+        };
+        let ran = on.run_graph(&step.exec, &mut StepTables::default());
+        let given = ran.unwrap().ok().unwrap().take_root().unwrap();
+        let steps = [given.as_slice()];
+        let tested = plan_next(&request, &steps).unwrap();
+        let least = plan_next_within(&request, &steps, Some(0)).unwrap();
+        assert_ne!(least.exec(), tested.exec());
+
+        // Room for the graph without the set alone.
+        let within = |job: &JobPlan, memory| {
+            Some(Checked {
+                tasks: widest_stage(job.exec()),
+                floors: 1 + u64::from(job.exec() != least.exec()),
+                memory,
+            })
+        };
+        let check = |job: &JobPlan| within(job, 1);
+        let plan = |most| plan_next_within(&request, &steps, Some(most));
+        let (found, most) = fewer(&tested, &steps, plan, check).unwrap().unwrap();
+        assert_eq!((found.exec(), most), (least.exec(), 0));
+
+        // Where none fits, the least still goes to run.
+        let nothing = |job: &JobPlan| within(job, 0);
+        let (found, most) = fewer(&tested, &steps, plan, nothing).unwrap().unwrap();
+        assert_eq!((found.exec(), most), (least.exec(), 0));
+
+        // One whose floors fit, but leave no room, stays where fewer tasks need as much.
+        let full = |_: &JobPlan| {
+            Some(Checked {
+                tasks: 8,
+                floors: 100,
+                memory: 100,
+            })
+        };
+        assert!(fewer(&tested, &steps, plan, full).unwrap().is_none());
+    }
 
     #[test]
     fn remote_files_get_more_scans_where_the_memory_holds_them() {

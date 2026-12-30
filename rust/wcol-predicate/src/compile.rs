@@ -7,10 +7,11 @@ use crate::spec::{CmpOp, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
 use wcol_data::catalog::PhysicalType::{self, *};
 
-/// Compile plan filters, each on the column of `columns` it names. `None` means a filter shape these kernels do not run: a column past
-/// `columns`; a text compared with a number, ordered against a text, or in a list with a
-/// number; a LIKE of a number; an OR or a regular expression, which their callers run. Every
-/// caller takes `None` as that one answer and evaluates the filter another way, or refuses it.
+/// Compile plan filters, each on the column of `columns` it names. `None` means a filter shape
+/// these kernels do not run: a column past `columns`; a text compared with a number, but for one
+/// that names a float (`'NaN'`, `'inf'`) and a float column; a text ordered against a text; a
+/// LIKE of a number; an OR or a regular expression, which their callers run. Every caller takes
+/// `None` as that one answer and evaluates the filter another way, or refuses it.
 pub fn compile<'a>(
     predicates: impl IntoIterator<Item = &'a Predicate>,
     columns: &[PhysicalType],
@@ -121,7 +122,7 @@ fn compile_compare(
             };
             CompiledPredicate::Text(compile_text_compare(op, text)?)
         }
-        Float | Double => CompiledPredicate::Float(float::compile_compare(op, value)),
+        Float | Double => CompiledPredicate::Float(float::compile_compare(op, value)?),
         Int32 => CompiledPredicate::Int(integer::compile_compare(op, value)?.narrow_i32()),
         Boolean | Int64 | Int96 => CompiledPredicate::Int(integer::compile_compare(op, value)?),
     })
@@ -141,9 +142,9 @@ fn compile_in(
             let texts: Vec<&str> = texts.collect::<Option<_>>()?;
             CompiledPredicate::Text(compile_text_in(&texts, negated))
         }
-        Float | Double => CompiledPredicate::Float(float::compile_in(values, negated)),
-        Int32 => CompiledPredicate::Int(integer::compile_in(values, negated).narrow_i32()),
-        Boolean | Int64 | Int96 => CompiledPredicate::Int(integer::compile_in(values, negated)),
+        Float | Double => CompiledPredicate::Float(float::compile_in(values, negated)?),
+        Int32 => CompiledPredicate::Int(integer::compile_in(values, negated)?.narrow_i32()),
+        Boolean | Int64 | Int96 => CompiledPredicate::Int(integer::compile_in(values, negated)?),
     })
 }
 

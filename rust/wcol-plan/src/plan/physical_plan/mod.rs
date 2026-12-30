@@ -20,7 +20,6 @@ use wcol_predicate::{Literal, Predicate};
 /// Failure while building a [`WcolPhysicalPlan`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlaceError {
-    EmptyNodes,
     BadConfig(BadConfig),
     DuplicateObject(String),
     MissingColumn {
@@ -40,12 +39,16 @@ pub enum PlaceError {
     },
     Overflow,
     Unsupported(&'static str),
+    /// An aggregate of `families` tables a scan, each with `reducers` of its own, on a host that
+    /// runs `most` in all.
+    ReducersPastHost {
+        reducers: u32,
+        families: u32,
+        most: u32,
+    },
     /// A logical plan that does not hold together (`check`): only the SQL planner
     /// builds one, so the planner's own mistake.
     Invariant(&'static str),
-    /// An aggregate with a column it does not take, or without the one it needs: the SQL
-    /// planner's mistake too.
-    Aggregates(String),
     RangeSort(String),
     /// A range sort planned for what it does not take: the planner's own mistake.
     RangeSortInvariant(&'static str),
@@ -55,7 +58,6 @@ pub enum PlaceError {
 impl fmt::Display for PlaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyNodes => f.write_str("physical planning needs at least one node"),
             Self::BadConfig(what) => write!(f, "planner config: {what}"),
             Self::DuplicateObject(what) => write!(f, "duplicate object id {what}"),
             Self::MissingColumn {
@@ -81,8 +83,16 @@ impl fmt::Display for PlaceError {
             ),
             Self::Overflow => f.write_str("byte range overflows"),
             Self::Unsupported(what) => write!(f, "{what}"),
+            Self::ReducersPastHost {
+                reducers,
+                families,
+                most,
+            } => write!(
+                f,
+                "a query that groups in {families} tables with {reducers} hash reducers each needs {}, where at most {most} may run",
+                families.saturating_mul(*reducers)
+            ),
             Self::Invariant(what) => write!(f, "{what}"),
-            Self::Aggregates(what) => write!(f, "{what}"),
             Self::RangeSort(what) => write!(f, "range sort boundary planning failed: {what}"),
             Self::RangeSortInvariant(what) => {
                 write!(f, "range sort boundary planning failed: {what}")
@@ -215,14 +225,14 @@ pub struct Fetch {
     pub row_groups: Vec<u32>,
 }
 
-/// `logical` placed on nodes `0..nodes`, over the table whose footers `metadata` is of.
+/// `logical` placed on at most the config's nodes, over the table whose footers `metadata` is of.
 pub fn lower_to_physical(
     logical: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<WcolPhysicalPlan, PlaceError> {
-    check_placed(logical, nodes, config)?;
+    config.validate()?;
+    check(logical)?;
     // A computed column is sized from its inputs' statistics, as its expression maps them.
     let metadata = &*metadata.with_computed(&logical.computed);
     // An export writes files, which only tasks do.
@@ -244,7 +254,7 @@ pub fn lower_to_physical(
     for unit in units.iter_mut() {
         unit.weight = unit_cost(&unit.chunks);
     }
-    let plan = place_units(logical, units, metadata, nodes, config)?;
+    let plan = place_units(logical, units, metadata, config)?;
     Ok(WcolPhysicalPlan::Scans(plan))
 }
 
@@ -255,10 +265,10 @@ pub fn lower_splits(
     logical: &WcolLogicalPlan,
     splits: impl Iterator<Item = (u64, u64)>,
     metadata: &ParquetMetadataCatalog,
-    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<ScanPlan, PlaceError> {
-    check_placed(logical, nodes, config)?;
+    config.validate()?;
+    check(logical)?;
     let unit = |(split, (bytes, rows))| Unit {
         node: NodeId(0),
         source: 0,
@@ -271,7 +281,7 @@ pub fn lower_splits(
     };
     let units = (0..).zip(splits).map(unit).collect();
     let metadata = metadata.with_computed(&logical.computed);
-    place_units(logical, units, &metadata, nodes, config)
+    place_units(logical, units, &metadata, config)
 }
 
 /// How many of `nodes` may read a CSV file's splits for `logical`: one if it [`ends_early`].
@@ -296,39 +306,21 @@ fn ends_early(logical: &WcolLogicalPlan) -> bool {
     matches!(kept, wcol_exec::tasks::scan::program::Keep::Any(_))
 }
 
-/// Whether `logical` can be placed on `nodes` nodes at all.
-fn check_placed(
-    logical: &WcolLogicalPlan,
-    nodes: u32,
-    config: &PhysicalPlannerConfig,
-) -> Result<(), PlaceError> {
-    if nodes == 0 {
-        return Err(PlaceError::EmptyNodes);
-    }
-    config.validate()?;
-    check(logical)
-}
-
-/// `units` placed on as many of `nodes` as their weight asks for, and what runs after their
-/// scans.
+/// `units` placed on as many of the config's nodes as their weight asks for, and what runs after
+/// their scans.
 fn place_units(
     logical: &WcolLogicalPlan,
     mut units: Vec<Unit>,
     metadata: &ParquetMetadataCatalog,
-    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<ScanPlan, PlaceError> {
     let planned_bytes = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.weight));
-    let cap = nodes.min(config.max_nodes).max(1);
-    let mut capped = config.clone();
-    capped.max_nodes = cap;
     // An object gets a node of its own while there are enough: the scans of one object balance
     // at run time, which those of several do only where all of a table's share (`Sharing`).
-    let objects = object_count(&units).min(cap as usize);
-    let count = (planned_node_slots(planned_bytes, &capped) as usize).max(objects);
-    let nodes = count.min(nodes as usize);
+    let objects = object_count(&units).min(config.max_nodes as usize);
+    let nodes = (planned_node_slots(planned_bytes, config) as usize).max(objects);
     place(&mut units, nodes);
 
     let source_rows = rows_of(&units);
@@ -369,20 +361,13 @@ fn shape_after(
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<(Shape, GroupBytes), PlaceError> {
-    let estimated_groups = logical
-        .aggregate()
-        .map_or(0, |agg| estimated_keys(agg, metadata, source_rows));
+    let groups = (logical.aggregate()).map_or(GroupBytes::NONE, |agg| {
+        group_bytes(agg, metadata, source_rows)
+    });
     let rows = Rows {
         source: source_rows,
-        groups: estimated_groups,
+        groups,
     };
     let shape = plan_shape(logical, producers, rows, config, metadata)?;
-    let bytes = match logical.aggregate() {
-        Some(agg) => {
-            let bytes_per_group = group_state_bytes(&agg.aggregates);
-            GroupBytes::of(estimated_groups, source_rows, bytes_per_group)
-        }
-        None => GroupBytes::NONE,
-    };
-    Ok((shape, bytes))
+    Ok((shape, groups))
 }

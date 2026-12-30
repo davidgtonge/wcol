@@ -9,7 +9,7 @@ use crate::program::stream_program::{
 };
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 
 /// The most inputs one copy reads: the host opens a reader for each.
 pub const MAX_COPY_INPUTS: usize = 256;
@@ -46,9 +46,11 @@ pub struct CopiedChunk {
     pub uncompressed: u64,
 }
 
+const PAGE_COPY_WIRE_VERSION: u8 = 1;
+
 pub fn encode_page_copy(program: &PageCopyProgram) -> WcolResult<Vec<u8>> {
     check(program)?;
-    let mut out = plan_header(OP_PAGE_COMPACT);
+    let mut out = plan_header(OP_PAGE_COMPACT, PAGE_COPY_WIRE_VERSION);
     out.extend_from_slice(&(program.inputs as u32).to_le_bytes());
     encode_catalog(&mut out, &program.columns);
     out.extend_from_slice(&(program.codec.code() as u32).to_le_bytes());
@@ -74,6 +76,7 @@ pub fn decode_page_copy(cur: &mut Cursor<'_>) -> WcolResult<PageCopyProgram> {
 }
 
 fn read_program(cur: &mut Cursor<'_>) -> Result<PageCopyProgram, Malformed> {
+    cur.version(PAGE_COPY_WIRE_VERSION)?;
     let inputs = cur.u32()? as usize;
     let columns = decode_catalog(cur)?;
     let codec = Codec::from_code(cur.i32()?).ok_or(Malformed::Invalid("codec is unknown"))?;
@@ -138,16 +141,14 @@ fn check(program: &PageCopyProgram) -> WcolResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::error::tests::assert_refuses_damage;
-    use crate::program::stream_program::{plan_operator, PROGRAM_TAG};
-    use wcol_data::catalog::ColumnKind;
+    use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
+    use crate::program::stream_program::plan_operator;
 
     fn program(inputs: usize, input: u16) -> PageCopyProgram {
         PageCopyProgram {
             inputs,
             columns: vec![CatalogColumn {
                 name: "v".into(),
-                kind: ColumnKind::Number,
                 physical: wcol_data::catalog::PhysicalType::Int64,
                 type_length: 0,
                 logical: wcol_data::catalog::Logical::None,
@@ -173,12 +174,11 @@ mod tests {
     fn a_page_copy_decodes_as_it_was_encoded() {
         let program = program(2, 1);
         let wire = encode_page_copy(&program).unwrap();
-        assert_eq!(&wire[..6], &[PROGRAM_TAG, 1, 0, 0, 0, OP_PAGE_COMPACT]);
         let decoded = decode_page_copy(&mut Cursor::new(&wire[6..])).unwrap();
         assert_eq!(decoded, program);
-        assert_refuses_damage("page copy", &wire, |bytes| {
-            decode_page_copy(&mut plan_operator(bytes)?.1)
-        });
+        let decode = |bytes: &[u8]| decode_page_copy(&mut plan_operator(bytes)?.1);
+        assert_refuses_damage("page copy", &wire, decode);
+        assert_refuses_version("page copy program", &wire, decode);
     }
 
     #[test]

@@ -1,18 +1,18 @@
 //! DuckDB's functions by name: each one the scan computes, or other expressions it does.
 
 use super::case::{coalesce, null_if};
-use super::columns::cast_to;
+use super::columns::{cast_to, Failing};
 use super::day::FIELD;
 use super::filter::collect_filters;
 use super::guard::Rows;
 use super::literal::expr_to_literal;
-use super::pattern::{escaped, regex_options};
-use super::{scaled, Columns, PlanError};
-use crate::plan::sql_parser::{BinOp, Expr, Function, Ident};
+use super::pattern::{escaped, regex_options, whole_text};
+use super::{scaled, Columns, PlanError, Print};
+use crate::plan::sql_parser::{BinOp, CastKind, Expr, Function, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Ends, Matches, MathFn, TextMap, Type, Value,
+    ArithOp, Branch, ColumnExpr, DateField, Ends, Matches, MathFn, TextMap, Ticks, Type, Value,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -29,8 +29,13 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
 ) -> Option<Expr<'a>> {
     use Function::*;
     Some(match (function?, args) {
+        (TryCast, [null]) if null.is_null_literal() => null.clone(),
         // A cast that never fails, whatever it is of, is its own TRY_CAST.
-        (TryCast, [cast @ Expr::Cast { to, .. }]) if cast_to(to.kind).is_none() => cast.clone(),
+        (TryCast, [cast @ Expr::Cast { to, .. }])
+            if cast_to(to.kind).is_none() && !matches!(to.kind, CastKind::Decimal { .. }) =>
+        {
+            cast.clone()
+        }
         (Extract, [Expr::Str(field), time]) => Expr::Call {
             name: Ident("extract"),
             function: Some(Function::extracting(field)?),
@@ -40,15 +45,15 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
         // Each text after its separator, but for the first separator.
         (ConcatWs, [Expr::Str(separator), args @ ..]) if !args.is_empty() => {
             let start = separator.chars().count() as i64 + 1;
-            Expr::call("substring", [joined(separator, args), Expr::Int(start)])
+            Expr::substring([joined(separator, args), Expr::Int(start)])
         }
         (Left, [text, length @ Expr::Int(0..)]) => {
-            Expr::call("substring", [text.clone(), Expr::Int(1), length.clone()])
+            Expr::substring([text.clone(), Expr::Int(1), length.clone()])
         }
         (Strpos, [text, Expr::Str(found)]) => position(text, found),
-        (Log, [value]) => Expr::call("log10", [value.clone()]),
+        (Log, [value]) => Expr::log10(value.clone()),
         (Log, [base, value]) => {
-            let log = |of: &Expr<'a>| Expr::call("log10", [of.clone()]);
+            let log = |of: &Expr<'a>| Expr::log10(of.clone());
             Expr::binary(BinOp::Div, log(value), log(base))
         }
         _ => return None,
@@ -71,7 +76,7 @@ impl Columns<'_, '_> {
             (ToDateTime, [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
             (Epoch, [time]) => self.epoch(time)?,
             (Field(field), [time]) => self.date_part(field, time)?,
-            (DateTrunc, [Expr::Str(field), time]) => self.date_trunc(field, time)?,
+            (DateTrunc, [Expr::Str(field), time]) => return self.date_trunc(field, time),
             (Strftime, [time, format]) => self.strftime(time, format)?,
             (Length, [text]) => ColumnExpr::CharLength {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
@@ -80,7 +85,7 @@ impl Columns<'_, '_> {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
             },
             (TryCast, [cast @ Expr::Cast { expr, to }]) => {
-                return self.cast(cast, expr, to.kind, CastTo::or_null)
+                return self.cast(cast, expr, to.kind, Failing::Null)
             }
             (Floor, [value]) => {
                 self.jumping([value])?;
@@ -128,7 +133,17 @@ impl Columns<'_, '_> {
                 RegexpReplace,
                 [text, Expr::Str(pattern), Expr::Str(replacement), Expr::Str(options)],
             ) => self.regexp_replace(text, pattern, replacement, options)?,
+            (RegexpExtract, [text, Expr::Str(pattern)]) => {
+                self.regexp_extract(text, pattern, 0, "")?
+            }
+            (RegexpExtract, [text, Expr::Str(pattern), Expr::Int(group)]) => {
+                self.regexp_extract(text, pattern, *group, "")?
+            }
+            (RegexpExtract, [text, Expr::Str(pattern), Expr::Int(group), Expr::Str(options)]) => {
+                self.regexp_extract(text, pattern, *group, options)?
+            }
             (Lower, [text]) => self.map_text(text, TextMap::Lower)?,
+            (Md5, [text]) => self.map_text(text, TextMap::Md5)?,
             (Upper, [text]) => self.map_text(text, TextMap::Upper)?,
             (Trim, args) => self.trim(Ends::Both, args)?,
             (Ltrim, args) => self.trim(Ends::Start, args)?,
@@ -198,6 +213,42 @@ impl Columns<'_, '_> {
             PlanError::UnsupportedFor(refused, why.to_string().into())
         })?;
         let replacement = replacement.to_string();
+        self.map_text(
+            text,
+            TextMap::RegexpReplace {
+                pattern,
+                replacement,
+                matches,
+            },
+        )
+    }
+
+    /// `REGEXP_EXTRACT(text, pattern, group, options)`: what `group` of the first match holds, 0
+    /// the match, or `''` where nothing matches. So the whole of a text is replaced by it: a text
+    /// without a match is all of the pattern's second branch, which leaves every group out.
+    fn regexp_extract(
+        &mut self,
+        text: &Expr<'_>,
+        pattern: &str,
+        group: i64,
+        options: &str,
+    ) -> Result<ColumnExpr, PlanError> {
+        let group = usize::try_from(group).ok().filter(|&group| group <= 9);
+        let group = group.ok_or(PlanError::Invalid("a REGEXP_EXTRACT group but 0 to 9"))?;
+        let (pattern, flags) = regex_options(pattern, options)?;
+        let pattern = format!("{flags}{pattern}");
+        let run = |pattern: &str, replacement: &str| {
+            Replace::new(pattern, replacement).map_err(|why| {
+                let refused = "a REGEXP_EXTRACT pattern or group the scan cannot run as RE2 does";
+                PlanError::UnsupportedFor(refused, why.to_string().into())
+            })
+        };
+        // First by itself: what is no pattern may be part of one.
+        run(&pattern, &format!(r"\{group}"))?;
+        let (whole, replacement) = whole_text(&pattern, group);
+        let pattern = format!("{whole}|(?s:^.*$)");
+        run(&pattern, &replacement)?;
+        let matches = Matches::First;
         self.map_text(
             text,
             TextMap::RegexpReplace {
@@ -297,12 +348,12 @@ impl Columns<'_, '_> {
         })
     }
 
-    /// `value`, or its opposite where it is below 0.
+    /// `value`, or its opposite where it is not above 0: a DOUBLE's zero has a sign.
     fn absolute(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
         let value = self.operand(value)?;
-        let below = compare(value, CmpOp::Lt, Literal::Int(0));
+        let not_above = compare(value, CmpOp::LtEq, Literal::Int(0));
         let branch = Branch {
-            when: vec![below],
+            when: vec![not_above],
             then: self.opposite(value)?,
         };
         self.add(ColumnExpr::Case {
@@ -407,6 +458,16 @@ impl Columns<'_, '_> {
         self.resolve(&replaced(text, &pattern, group))
     }
 
+    /// `time` down to the start of its `unit`, no longer than an hour: a DATE is one, and need not
+    /// have a TIMESTAMP.
+    fn start<'a>(&mut self, unit: &str, time: &Expr<'a>) -> Result<Expr<'a>, PlanError> {
+        let id = self.resolve(time)?;
+        Ok(match self.print(id) {
+            Print::Date => time.clone(),
+            _ => Expr::date_trunc(unit.to_string(), time.clone()),
+        })
+    }
+
     /// How many starts of a `field` lie after `from` up to `to`, as DuckDB's `DATE_DIFF` counts.
     fn boundaries(
         &mut self,
@@ -414,29 +475,42 @@ impl Columns<'_, '_> {
         from: &Expr<'_>,
         to: &Expr<'_>,
     ) -> Result<u32, PlanError> {
-        let per_year = match field.to_ascii_lowercase().as_str() {
-            "year" => 1,
-            "quarter" => 4,
-            "month" => 12,
+        let number = match field.to_ascii_lowercase().as_str() {
+            "year" => DateField::Year,
+            "quarter" => DateField::QuarterNumber,
+            "month" => DateField::MonthNumber,
             "day" => {
                 let mut day = |time: &Expr<'_>| self.resolve(&Expr::cast(time.clone(), "date"));
-                let (right, left) = (day(from)?, day(to)?);
-                return self.add(ColumnExpr::Arith {
-                    op: ArithOp::Sub,
-                    left,
-                    right,
-                    of: Type::Int,
+                let (from, to) = (day(from)?, day(to)?);
+                return self.add(ColumnExpr::DateSub {
+                    field: DateField::Day,
+                    from,
+                    to,
+                    ticks: [Ticks::Days; 2],
                 });
+            }
+            // The whole ones between the starts of the two each is in.
+            unit @ ("hour" | "minute" | "second" | "millisecond") => {
+                let (from, to) = (self.start(unit, from)?, self.start(unit, to)?);
+                return self.resolve(&Expr::date_sub(unit.to_string(), from, to));
             }
             _ => {
                 return Err(PlanError::Unsupported(
-                    "DATE_DIFF but of years, quarters, months or days",
+                    "DATE_DIFF of weeks, microseconds or a unit longer than a year",
                 ))
             }
         };
-        let to = counted(field, per_year, &self.once(to)?);
-        let from = counted(field, per_year, &self.once(from)?);
-        self.resolve(&Expr::binary(BinOp::Sub, to, from))
+        let mut number_of = |time: &Expr<'_>| {
+            let part = self.date_part(number, time)?;
+            self.add(part)
+        };
+        let (left, right) = (number_of(to)?, number_of(from)?);
+        self.add(ColumnExpr::Arith {
+            op: ArithOp::Sub,
+            left,
+            right,
+            of: Type::Int,
+        })
     }
 }
 
@@ -448,25 +522,8 @@ fn text<'a>(text: &str) -> Expr<'a> {
     Expr::Str(text.to_string().into())
 }
 
-fn extract<'a>(field: &str, time: &Expr<'a>) -> Expr<'a> {
-    Expr::call("extract", [text(field), time.clone()])
-}
-
-/// The number of `time`'s `field`, of which a year has `per_year`, counted from the year 0.
-fn counted<'a>(field: &str, per_year: i64, time: &Expr<'a>) -> Expr<'a> {
-    let year = extract("year", time);
-    match per_year {
-        1 => year,
-        _ => Expr::binary(
-            BinOp::Add,
-            Expr::binary(BinOp::Mul, year, Expr::Int(per_year)),
-            extract(field, time),
-        ),
-    }
-}
-
 fn replaced<'a>(value: &Expr<'a>, pattern: &str, by: &str) -> Expr<'a> {
-    Expr::call("regexp_replace", [value.clone(), text(pattern), text(by)])
+    Expr::regexp_replace([value.clone(), text(pattern), text(by)])
 }
 
 /// `before` and then the text of each of `args`, but for one that is NULL, joined.
@@ -475,7 +532,7 @@ fn joined<'a>(before: &str, args: &[Expr<'a>]) -> Expr<'a> {
         let cast = Expr::cast(arg.clone(), "varchar");
         let part = Expr::binary(BinOp::Concat, text(before), cast);
         match arg {
-            Expr::Null => text(""),
+            null if null.is_null_literal() => text(""),
             Expr::Str(_) | Expr::Int(_) => part,
             _ => Expr::Case {
                 branches: vec![(Expr::not_null(arg.clone()), part)],
@@ -491,8 +548,8 @@ fn joined<'a>(before: &str, args: &[Expr<'a>]) -> Expr<'a> {
 /// of what is before it.
 fn position<'a>(value: &Expr<'a>, found: &str) -> Expr<'a> {
     let before = replaced(value, &format!("(?s){}.*$", escaped(found)), "");
-    let at = Expr::binary(BinOp::Add, Expr::call("length", [before]), Expr::Int(1));
-    let contains = Expr::call("contains", [value.clone(), text(found)]);
+    let at = Expr::binary(BinOp::Add, Expr::length(before), Expr::Int(1));
+    let contains = Expr::contains(value.clone(), text(found));
     Expr::Case {
         branches: vec![
             (contains, at),

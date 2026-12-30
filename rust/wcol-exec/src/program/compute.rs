@@ -54,6 +54,10 @@ pub enum DateField {
     DayOfYear,
     /// Of a minute, its seconds' among them.
     Millisecond,
+    /// The number of its month or quarter, counted on through the years: how many of either lie
+    /// between two dates is one such number less the other.
+    MonthNumber,
+    QuarterNumber,
 }
 
 /// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.
@@ -71,9 +75,33 @@ impl Ticks {
             Self::Of(unit) => 86_400 * 10i64.pow(u32::from(unit.digits())),
         }
     }
+
+    /// The greatest a column of them holds, a DATE an `i32` and a TIMESTAMP an `i64`: DuckDB's
+    /// `infinity`, and negated its `-infinity`.
+    pub fn infinity(self) -> i64 {
+        match self {
+            Self::Days => i32::MAX.into(),
+            Self::Of(_) => i64::MAX,
+        }
+    }
+
+    /// Whether `value` is one of the two infinities.
+    pub fn is_infinite(self, value: i64) -> bool {
+        value == self.infinity() || value == -self.infinity()
+    }
 }
 
-/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE.
+/// A date or time column that has a text, as DuckDB casts one to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintedTime {
+    /// Days since 1970-01-01.
+    Date,
+    /// So many of `unit` since 1970-01-01 00:00, an instant if `utc`.
+    Timestamp { unit: TimeUnit, utc: bool },
+}
+
+/// What a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE, or, of an integer
+/// counting a DECIMAL's units, one that a shorter DECIMAL holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTo {
     Int32,
@@ -84,6 +112,13 @@ pub enum CastTo {
     TryInt32,
     TryInt64,
     TryFloat,
+    /// The integer, if it has no more than this many digits, up to 18.
+    Digits(u8),
+    /// [`Self::Digits`], NULL where it has more.
+    TryDigits(u8),
+    /// The integer without its last digits, this many, up to 18: rounded half away from zero, as
+    /// DuckDB casts a DECIMAL to one of fewer places. It never fails.
+    Shortened(u8),
 }
 
 impl CastTo {
@@ -93,7 +128,12 @@ impl CastTo {
             Self::Int32 => Self::TryInt32,
             Self::Int64 => Self::TryInt64,
             Self::Float => Self::TryFloat,
-            Self::TryInt32 | Self::TryInt64 | Self::TryFloat => self,
+            Self::Digits(digits) => Self::TryDigits(digits),
+            Self::TryInt32
+            | Self::TryInt64
+            | Self::TryFloat
+            | Self::TryDigits(_)
+            | Self::Shortened(_) => self,
         }
     }
 }
@@ -143,6 +183,8 @@ pub enum TextMap {
         separator: String,
         part: i64,
     },
+    /// The MD5 of its bytes, in 32 lower-case hexadecimal digits.
+    Md5,
     /// `before`, the value, then `after`: `||` of one text column and constants.
     Affix {
         before: String,
@@ -241,6 +283,9 @@ pub enum ColumnExpr {
         months: i32,
         add: i64,
     },
+    /// A DATE so many `days` on, an integer column: DuckDB's DATE and INTEGER
+    /// ([`wcol_data::date::add_days`]). Past a DATE's range the scan fails, as DuckDB does.
+    AddDays { column: u32, days: u32 },
     /// A date or time written out by one format: DuckDB's `STRFTIME`
     /// ([`crate::kernels::compute::Format`]).
     Strftime {
@@ -248,6 +293,8 @@ pub enum ColumnExpr {
         ticks: Ticks,
         format: String,
     },
+    /// A date or time as the text it prints as: DuckDB's cast to VARCHAR.
+    Printed { column: u32, print: PrintedTime },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
@@ -291,6 +338,7 @@ impl ColumnExpr {
             | Self::Arith { .. }
             | Self::Compare { .. }
             | Self::DateSub { .. }
+            | Self::AddDays { .. }
             | Self::Concat { .. } => None,
             Self::Cast { column, .. } | Self::Math { column, .. } | Self::Round { column, .. } => {
                 Some(column)
@@ -300,7 +348,8 @@ impl ColumnExpr {
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
-            | Self::Strftime { column, .. } => Some(column),
+            | Self::Strftime { column, .. }
+            | Self::Printed { column, .. } => Some(column),
             Self::ByteLength { text }
             | Self::CharLength { text }
             | Self::Fingerprint { text }
@@ -321,6 +370,10 @@ impl ColumnExpr {
                 from: left,
                 to: right,
                 ..
+            }
+            | Self::AddDays {
+                column: left,
+                days: right,
             } => {
                 (*left, *right) = (to(*left), to(*right));
             }
@@ -332,6 +385,7 @@ impl ColumnExpr {
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
             | Self::Strftime { column, .. }
+            | Self::Printed { column, .. }
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
             | Self::CharLength { text: column }
@@ -374,6 +428,10 @@ impl ColumnExpr {
                 from: left,
                 to: right,
                 ..
+            }
+            | Self::AddDays {
+                column: left,
+                days: right,
             } => [Some(left), Some(right)],
             _ => [None, None],
         };
@@ -407,6 +465,7 @@ impl ColumnExpr {
             Self::Constant(Value::Text(_))
             | Self::MapText { .. }
             | Self::Strftime { .. }
+            | Self::Printed { .. }
             | Self::Concat { .. } => Type::Text,
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Constant(Value::Float(_))
@@ -426,6 +485,7 @@ impl ColumnExpr {
             | Self::DateTrunc { .. }
             | Self::DateSub { .. }
             | Self::AddInterval { .. }
+            | Self::AddDays { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. }
             | Self::Fingerprint { .. }

@@ -13,19 +13,18 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::Cut;
 use wcol_data::error::{ErrorClass, WcolError};
 
-use crate::program::error::tests::{assert_refuses_damage, changed};
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version, changed};
 use crate::program::stream_program::plan_operator;
-use crate::program::types::AggKind;
-use crate::program::Cursor;
+use crate::program::types::{AggExpr, AggKind};
 use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
-use crate::tasks::reduce::program::{
-    decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
-};
+use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram, SpillTarget};
 use crate::testutil::{
-    self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
-    SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
+    self, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query, SpillHost,
+    GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
 use crate::transport::port_budget::Slots;
+#[cfg(feature = "native")]
+use crate::transport::spill::{HostAnswer, HostOp};
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 
 #[derive(Clone, Copy)]
@@ -85,6 +84,7 @@ fn a_damaged_reducer_program_is_refused() {
     let decode = |bytes: &[u8]| Ok(decode_hash_reducer_program(&mut plan_operator(bytes)?.1)?);
     let bytes = program(SPILLED);
     assert_refuses_damage("reducer program", &bytes, decode);
+    assert_refuses_version("reducer program", &bytes, decode);
     // The aggregates sent, where they are not its own, end the program: without them it is whole.
     let mut sending = decode(&bytes).unwrap();
     sending.emit_aggregates = Some(sending.aggregates.clone());
@@ -100,19 +100,6 @@ fn a_damaged_reducer_program_is_refused() {
             assert_eq!(read, sending);
         }
     }
-}
-
-/// A body another version laid out is refused, not read as this one's.
-#[test]
-fn a_program_of_another_version_is_refused() {
-    let bytes = program(RESIDENT);
-    let (_, mut planned) = plan_operator(&bytes).unwrap();
-    let planned = decode_hash_reducer_program(&mut planned).unwrap();
-    let mut body = Vec::new();
-    encode_hash_reducer_body(&planned, &mut body);
-    body[0] += 1;
-    let refused = decode_hash_reducer_program(&mut Cursor::new(&body)).unwrap_err();
-    assert!(refused.to_string().contains("version 2"), "{refused}");
 }
 
 /// A spill target encodes at one length, sized or not, so a program its host sizes is as long
@@ -292,14 +279,14 @@ fn assert_slots_are_packed(host: &SpillHost) {
 
 /// Every run's parts are numbered from 1, equal and full but the last.
 fn assert_parts_are_r2_shaped(host: &SpillHost) {
-    let mut part_of: HashMap<&str, u32> = HashMap::new();
+    let mut part_of: HashMap<testutil::JobRun, u32> = HashMap::new();
     for (key, part, last, len) in &host.puts {
-        let expected = part_of.entry(key).or_insert(0);
+        let expected = part_of.entry(*key).or_insert(0);
         *expected += 1;
-        assert_eq!(part, expected, "{key}");
+        assert_eq!(part, expected, "{key:?}");
         assert!(
             *last || *len == RUN_PART_BYTES,
-            "{key} part {part} of {len} bytes"
+            "{key:?} part {part} of {len} bytes"
         );
         assert!(*len > 0);
     }
@@ -323,6 +310,47 @@ fn a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part() {
         .iter()
         .all(|&(_, _, last, len)| !last && (1..=io).contains(&len)));
     assert_eq!(file.commits, r2.commits);
+}
+
+/// A host whose I/O owns the block it writes from or reads into gets the same output: the block
+/// moves out once an op, holds the part's bytes, and goes back once. A commit has none.
+#[cfg(feature = "native")]
+#[test]
+fn a_spill_ops_block_moves_out_of_the_session_and_back() {
+    let inputs = scans(GROUPS, 4, 12_000);
+    let mut in_place = SpillHost::default();
+    let serve = |s: &mut StreamPoolSession| in_place.serve(s);
+    let (expected, _) =
+        testutil::run_pool_in(RunParts::Any, &program(SPILLED), &inputs, serve).unwrap();
+    let mut runs: HashMap<testutil::JobRun, Vec<u8>> = HashMap::new();
+    let mut commits = 0;
+    let serve = |s: &mut StreamPoolSession| {
+        let (op, session) = (s.host_op().unwrap(), s.spill_session());
+        if op == HostOp::Commit {
+            assert!(s.spill_run_lend().is_err(), "a commit has no block");
+            commits += 1;
+            return s.complete_spill(HostAnswer::run(true)).unwrap();
+        }
+        let mut block = s.spill_run_lend().unwrap();
+        assert!(s.spill_run_lend().is_err(), "the block is out");
+        match op {
+            HostOp::Put(put) => {
+                assert_eq!(block.len() as u64, put.byte_length);
+                let run = runs.entry((session, put.run)).or_default();
+                run.extend(&*block);
+            }
+            HostOp::Read(read) => {
+                let from = &runs[&(session, read.run)][read.offset as usize..];
+                block.copy_from_slice(&from[..read.length as usize]);
+            }
+            HostOp::Commit | HostOp::Grow(_) => panic!("{op:?} has no block"),
+        }
+        s.spill_run_done(block.clone()).unwrap();
+        assert!(s.spill_run_done(block).is_err(), "it is back");
+    };
+    let (got, _) = testutil::run_pool_in(RunParts::Any, &program(SPILLED), &inputs, serve).unwrap();
+    assert!(got == expected && runs == in_place.runs);
+    assert_eq!(commits, in_place.commits);
 }
 
 /// A write that a full part cuts goes on where the part ended, however many parts cut it: the
@@ -354,7 +382,7 @@ fn workers_ffi_opens_reducers_whose_runs_go_in_r2_parts() {
     let len = program.len() as u32;
     // SAFETY: `program` outlives the call.
     let handle = unsafe { crate::ffi::pool::wcs_sp_open_graph(program.as_ptr(), len, 4, 1, 1) };
-    let session = handle.expect("the pool opens").0;
+    let session = handle.expect("the pool opens").session;
     let mut host = SpillHost::default();
     let (got, _) = testutil::drive_pool(session, &inputs, |s| host.serve(s)).unwrap();
     assert!(host.commits > 1);
@@ -381,9 +409,7 @@ fn a_spilling_v2_reducer_sends_every_group() {
     assert!(host.reads > runs.len());
     // Each run is committed once, so the host's count of commits is the task's runs.
     assert_eq!(host.commits, runs.len());
-    assert!(runs
-        .iter()
-        .all(|key| key.starts_with("wcol-spill/0000000000000003/")));
+    assert!(runs.iter().all(|key| key.0 == 3));
     assert_parts_are_r2_shaped(&host);
 }
 
@@ -647,14 +673,14 @@ fn a_failure_says_what_its_reader_can_use() {
 
 #[test]
 fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
-    let users = || vec![agg(AggKind::CountDistinct, Some(USER))];
-    let urls = || vec![agg(AggKind::CountDistinct, Some(URL))];
+    let users = || vec![AggExpr::of(AggKind::CountDistinct, USER)];
+    let urls = || vec![AggExpr::of(AggKind::CountDistinct, URL)];
     let q9 = || {
         vec![
-            agg(AggKind::Sum, Some(PRICE)),
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Avg, Some(REGION)),
-            agg(AggKind::CountDistinct, Some(USER)),
+            AggExpr::of(AggKind::Sum, PRICE),
+            AggExpr::CountStar,
+            AggExpr::of(AggKind::Avg, REGION),
+            AggExpr::of(AggKind::CountDistinct, USER),
         ]
     };
     let query = |group_by, aggregates| Query {
@@ -693,19 +719,19 @@ fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
 
 #[test]
 fn approx_distinct_is_every_groups_resident_and_spilled() {
-    let a2 = || vec![agg(AggKind::ApproxDistinct, Some(USER))];
+    let a2 = || vec![AggExpr::of(AggKind::ApproxDistinct, USER)];
     let a3 = || {
         vec![
-            agg(AggKind::Sum, Some(PRICE)),
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Avg, Some(REGION)),
-            agg(AggKind::ApproxDistinct, Some(USER)),
+            AggExpr::of(AggKind::Sum, PRICE),
+            AggExpr::CountStar,
+            AggExpr::of(AggKind::Avg, REGION),
+            AggExpr::of(AggKind::ApproxDistinct, USER),
         ]
     };
     let a4 = || {
         vec![
-            agg(AggKind::ApproxDistinct, Some(USER)),
-            agg(AggKind::ApproxDistinct, Some(PRICE)),
+            AggExpr::of(AggKind::ApproxDistinct, USER),
+            AggExpr::of(AggKind::ApproxDistinct, PRICE),
         ]
     };
     let query = |group_by, aggregates| Query {

@@ -11,7 +11,8 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `answers` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `low-memory` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
 | `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older C library |
-| `wheel` | `pypi.yml` | PRs that change the Python package or the dbt adapter, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older C library |
+| `wheel` | `pypi.yml` | PRs that change the Python package, the dbt adapter or the feature matrix, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older C library |
+| `package` | `crates.yml` | PRs that change a crate's manifest, by hand | x86-64 | a crate that does not build from its package, a query of the packages that WCOL has no part in |
 | `datafusion` | `datafusion.yml` | PRs that change its crate or what that is built on, a push to main that does | x86-64 | lint, a Rust test |
 | `ClickBench beside DataFusion` | `datafusion-bench.yml` | by hand, PRs labelled `datafusion-bench` | x86-64, arm64 | a query that fails, or answers of different numbers of rows; never speed |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
@@ -161,6 +162,16 @@ On your machine, in a virtual environment with `maturin` and what `python/tests/
 names, `npm run test:python` builds the package and runs its tests.
 
 Publishing to PyPI is in the workflow and off, until the repository variable `PYPI_PUBLISH` is `on`.
+
+## `package`
+
+The crates for crates.io, as [RELEASING.md](../RELEASING.md#the-rust-crates) has them. Each is
+packaged at the tag's version, or at `0.0.1`, and built from its package. Then a program outside the
+repository is built on the packages, with the newest versions of what they need and no `RUSTFLAGS`,
+and asks a query of the 500k sample six times over: it fails if `EXPLAIN` shows no part of WCOL's.
+The packages are kept as an artifact.
+
+Publishing them is in the workflow and off, until the repository variable `CRATES_PUBLISH` is `on`.
 
 ## `full hits`
 

@@ -3,14 +3,12 @@ use crate::plan::job_plan::plan_with;
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::union_table::written_columns;
 use std::path::PathBuf;
-use wcol_data::catalog::ColumnKind;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
 
 fn held(physical: PhysicalType, logical: Logical) -> CatalogColumn {
     CatalogColumn {
         name: "held".into(),
-        kind: ColumnKind::Number,
         physical,
         type_length: 0,
         logical,
@@ -41,7 +39,7 @@ fn a_row_export_types_a_column_as_it_prints() {
         ),
         (
             (PhysicalType::Int64, Logical::None),
-            print(millis),
+            print(millis, PhysicalType::Int64),
             (PhysicalType::Int64, millis),
         ),
         (
@@ -57,7 +55,7 @@ fn a_row_export_types_a_column_as_it_prints() {
         ),
         (
             (PhysicalType::Int64, millis),
-            print(millis),
+            print(millis, PhysicalType::Int64),
             (PhysicalType::Int64, millis),
         ),
         (
@@ -67,7 +65,7 @@ fn a_row_export_types_a_column_as_it_prints() {
         ),
         (
             (PhysicalType::Int32, decimal),
-            print(decimal),
+            print(decimal, PhysicalType::Int32),
             (PhysicalType::Int32, decimal),
         ),
     ];
@@ -325,4 +323,17 @@ fn every_kind_of_result_column_is_held_as_its_values_are() {
             }
         }
     }
+}
+
+#[test]
+fn a_time_in_seconds_is_not_exported_as_it_is() {
+    let of = |unit| OutputItem {
+        name: "x".into(),
+        source: crate::plan::sql_parser::OutputSource::Column(0),
+        print: Print::Timestamp { unit, utc: false },
+        number: None,
+    };
+    assert!(check_exported(&[of(TimeUnit::Millis)]).is_ok());
+    let refused = check_exported(&[of(TimeUnit::Seconds)]).unwrap_err();
+    assert!(refused.as_str().contains("write CAST(.. AS TIMESTAMP)"));
 }

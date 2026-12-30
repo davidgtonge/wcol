@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::stop::Until;
+pub use wcol_data::stop::Until;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::TableFile;
 use wcol_remote::client::{Client, Store, Usage};
@@ -25,6 +25,9 @@ use wcol_host::run_native::RangeRead;
 
 /// How much of a file's end is read to open it: most footers, in the first request.
 const TAIL_BYTES: u64 = 64 << 10;
+/// The most files opened together that each keep that end, in memory that a query then lacks: 4 MiB.
+/// Those of a table of more are seldom small enough to be read from it.
+const MOST_ENDS: usize = 64;
 
 /// The clients that read files, each made for the first file it reads, so that a query of files
 /// here sets up neither.
@@ -32,6 +35,8 @@ pub struct Stores {
     /// The most requests of each in flight at once.
     at_once: usize,
     s3: Mutex<Option<Arc<S3>>>,
+    /// The most files opened together that each keep the end they were opened by.
+    ends: usize,
     /// `None` if a file at a URL is refused.
     web: Option<OnceLock<Arc<Web>>>,
 }
@@ -46,14 +51,20 @@ enum Named<'a> {
 impl Default for Stores {
     /// Those of one query.
     fn default() -> Self {
-        Self::new(REMOTE_READS)
+        Self {
+            ends: MOST_ENDS,
+            ..Self::new(REMOTE_READS)
+        }
     }
 }
 
 impl Stores {
+    /// Those of a host that caches what it reads, `at_once` requests of each in flight: no file
+    /// keeps its end, as the cache has a small one whole from the first read of it.
     pub fn new(at_once: usize) -> Self {
         Self {
             at_once,
+            ends: 0,
             s3: Mutex::default(),
             web: Some(OnceLock::new()),
         }
@@ -78,10 +89,11 @@ impl Stores {
                 true => 1,
                 false => REMOTE_READS,
             };
+            let keep = files.len() <= self.ends;
             concurrent::map(&files, at_once, |file| match file {
                 Named::Here(file) => OpenFile::here(*file),
-                Named::S3(s3, object) => parquet(s3, object.clone(), until),
-                Named::Web(web, address) => parquet(web, address.clone(), until),
+                Named::S3(s3, object) => parquet(s3, object.clone(), keep, until),
+                Named::Web(web, address) => parquet(web, address.clone(), keep, until),
             })
         })
     }
@@ -130,6 +142,7 @@ impl Stores {
     }
 
     /// What was asked of them all, if anything was.
+    #[doc(hidden)]
     pub fn usage(&self) -> Option<Usage> {
         let s3 = self.s3.lock().unwrap_or_else(PoisonError::into_inner);
         let s3 = s3.as_ref().map(|s3| s3.usage());
@@ -157,9 +170,10 @@ fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
 fn parquet<S: Store + 'static>(
     client: &Arc<Client<S>>,
     file: S::File,
+    keep: bool,
     until: &Until,
 ) -> WcolResult<OpenFile> {
-    let (file, footer) = open_parquet(client, file, until)?;
+    let (file, footer) = open_parquet(client, file, keep, until)?;
     Ok(OpenFile {
         read: TableFile::Parquet(Arc::new(footer)),
         from: Place::Elsewhere {
@@ -169,16 +183,26 @@ fn parquet<S: Store + 'static>(
     })
 }
 
-/// Parquet `file` of `client`'s as it is now, and its footer.
+/// Parquet `file` of `client`'s as it is now, and its footer. To `keep` the end that was read to
+/// open it answers what lies in it without another request, as all of a small file does: it is kept
+/// only where a whole column chunk does.
+#[doc(hidden)]
 pub fn open_parquet<S: Store>(
     client: &Arc<Client<S>>,
     file: S::File,
+    keep: bool,
     until: &Until,
 ) -> WcolResult<(Ranges<S>, Plan)> {
     let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES, until)?;
     let footer = footer(&file, &tail, until)?;
-    let until = until.clone();
-    Ok((Ranges { file, until }, footer))
+    let from = file.size() - tail.len() as u64;
+    let is_read_from = keep && footer.chunks.iter().any(|chunk| chunk.pages.start >= from);
+    let ranges = Ranges {
+        file,
+        end: if is_read_from { tail } else { Vec::new() },
+        until: until.clone(),
+    };
+    Ok((ranges, footer))
 }
 
 /// The footer of `file`, which ends in `tail`.
@@ -205,8 +229,11 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8], until: &Until) -> WcolRes
 
 /// A `wcol-remote` file as a source the host reads by ranges. The trait is the host's and the
 /// file `wcol-remote`'s, so the type that joins them is here; a read through it is the file's own.
+#[doc(hidden)]
 pub struct Ranges<S: Store> {
     file: RemoteFile<S>,
+    /// The last bytes of that version, if any are kept.
+    end: Vec<u8>,
     /// What it was opened until: a read that is not told otherwise is waited for until then too.
     until: Until,
 }
@@ -236,7 +263,19 @@ impl<S: Store> RemoteVersion for Ranges<S> {
         self.file.is_current(until)
     }
 
+    fn held_bytes(&self) -> u64 {
+        self.end.len() as u64
+    }
+
     fn read_until(&self, buf: &mut [u8], offset: u64, until: &Until) -> WcolResult<()> {
-        self.file.read_exact_at(buf, offset, until)
+        let kept = (offset.checked_sub(self.size() - self.held_bytes()))
+            .and_then(|at| self.end.get(at as usize..)?.get(..buf.len()));
+        match kept {
+            Some(kept) => {
+                buf.copy_from_slice(kept);
+                Ok(())
+            }
+            None => self.file.read_exact_at(buf, offset, until),
+        }
     }
 }

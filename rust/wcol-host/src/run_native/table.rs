@@ -22,15 +22,14 @@ use wcol_exec::transport::spill::{Grant, GrowPlan};
 use super::claims::Claims;
 use super::io::Completion;
 use super::memory::{Freed, Pool, Room};
-use super::run::{idle, Asked, BadTransition, Enqueue, Idle, Life, Outstanding, Passed, Taken};
+use super::run::{
+    idle, Asked, BadTransition, Enqueue, Idle, Life, Outstanding, Passed, Ran, Taken,
+};
 use super::spill::Grown;
 
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
 pub(super) struct Table<U, T, E> {
     slots: Vec<Life<U, T, E>>,
-    /// Tasks whose slots refused them back, a scheduler bug. Kept, not dropped: a spill op of
-    /// theirs may be out, and use their memory until the run's I/O threads have stopped.
-    refused: Vec<Taken<U, T>>,
     ready: Vec<usize>,
     /// Tasks ever put on `ready` since the run began, with it ([`Self::queue`]).
     queued: usize,
@@ -42,6 +41,11 @@ pub(super) struct Table<U, T, E> {
     /// Tasks not ended yet.
     unfinished: usize,
 }
+
+/// A place in the ready queue, as it is now: not a task, which the table's other calls take. To
+/// find a task's place there took up to 0.1% more instructions with 128 reducers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReadyPlace(pub usize);
 
 /// A task taken to run.
 pub(super) struct Started<U, T> {
@@ -71,7 +75,6 @@ impl<U, T, E> Table<U, T, E> {
             pending: slots.iter().map(|_| AtomicBool::new(false)).collect(),
             unfinished: slots.len(),
             slots,
-            refused: Vec::new(),
             claims,
             pool,
         }
@@ -122,10 +125,10 @@ impl<U, T, E> Table<U, T, E> {
         }
     }
 
-    /// Take the ready queue's task at `index` to run: `None` for a scan that waits its turn,
+    /// Take the task at `place` off the ready queue to run: `None` for a scan that waits its turn,
     /// which is queued again once a task ends ([`Pool::open`]).
-    pub fn start(&mut self, index: usize) -> Result<Option<Started<U, T>>, BadTransition> {
-        let at = self.ready.swap_remove(index);
+    pub fn start(&mut self, place: ReadyPlace) -> Result<Option<Started<U, T>>, BadTransition> {
+        let at = self.ready.swap_remove(place.0);
         let Some(room) = self.pool.open(at) else {
             self.slots[at].turned_away()?;
             return Ok(None);
@@ -134,16 +137,15 @@ impl<U, T, E> Table<U, T, E> {
         Ok(Some(Started { at, task, room }))
     }
 
-    /// A pass of `task`, task `at`, is over, `finished` or blocked: what became of it, and, of a
-    /// finished one, the completions that waited for it, for the caller to drop.
+    /// A pass of `task`, task `at`, is over: what became of it, and, of a finished one, the
+    /// completions that waited for it, for the caller to drop.
     pub fn passed(
         &mut self,
         at: usize,
         task: T,
-        finished: bool,
+        ran: Ran,
     ) -> Result<(Passed<T>, VecDeque<Completion>), BadTransition> {
-        let passed = self.slots[at].passed(task, finished);
-        let passed = passed.map_err(|(bad, task)| self.keep(bad, Taken::Open(task)))?;
+        let passed = self.slots[at].passed(task, ran)?;
         let late = match passed {
             Passed::End(_) => self.completions(at),
             Passed::Again(_) | Passed::Parked => VecDeque::new(),
@@ -153,13 +155,7 @@ impl<U, T, E> Table<U, T, E> {
 
     /// Task `at` failed to open, or to run: it is kept until the run it failed has stopped.
     pub fn failed(&mut self, at: usize, task: Taken<U, T>) -> Result<(), BadTransition> {
-        let failed = self.slots[at].failed(task);
-        failed.map_err(|(bad, task)| self.keep(bad, task))
-    }
-
-    fn keep(&mut self, bad: BadTransition, task: Taken<U, T>) -> BadTransition {
-        self.refused.push(task);
-        bad
+        self.slots[at].failed(task)
     }
 
     /// What the run does with no task ready, `io` reads and spill ops out, and `held` crossing
@@ -180,8 +176,10 @@ impl<U, T, E> Table<U, T, E> {
         freed: Freed,
         end: impl FnOnce(u64) -> E,
     ) -> Result<(), BadTransition> {
-        let pool = &mut self.pool;
-        self.slots[at].ended(|| end(pool.ended(at, freed)))?;
+        let Some(held) = self.pool.ended(at, freed) else {
+            return Err(self.slots[at].bad(Asked::End));
+        };
+        self.slots[at].ended(end(held))?;
         self.unfinished -= 1;
         // Each end tries all that wait, and each try goes over the ready queue: the cube of the
         // scans, 2 ms for 128, and a graph has no more (`MAX_SCANS` in `wcol-plan`), as a task

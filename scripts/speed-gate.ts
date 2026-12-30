@@ -18,7 +18,8 @@
  *
  * A few queries also run on the native host's default memory path, under `<query> shared`:
  * no `targetGroupBytes`, so the host sizes each reducer's table to its share of `--memory`
- * (`docs/native-host.md` section 6).
+ * (`docs/native-host.md` section 6). So do the joins, which are the gate's own queries, of the
+ * sample to itself: ClickBench has none.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -44,9 +45,27 @@ const MEMORY = 32 << 20;
 /** The queries run on that path: Q32, and A3, whose sketches widen the reducers' states as
  * they grow. A refusal of a growth within a share would fail the gate. */
 const SHARED_QUERIES = ["Q32", "A3"];
+/** 40 MiB, where the joins' floors take up to 37 MB: too little for the tables of the LEFT and the
+ * SEMI JOIN, which spill. */
+const JOIN_MEMORY = 40 << 20;
+/** Joins as the planner makes them, with no hint: of a few rows and all of the sample's, one that
+ * holds texts, and one with a condition beside its key. */
+const JOINS = {
+  "inner join": `SELECT l.RegionID, COUNT(*) AS n, SUM(r.ResolutionWidth) AS width
+    FROM hits l JOIN hits r ON l.WatchID = r.WatchID
+    WHERE r.AdvEngineID <> 0 GROUP BY l.RegionID ORDER BY n DESC, l.RegionID LIMIT 10`,
+  "left join": `SELECT l.RegionID, COUNT(*) AS n, COUNT(r.SearchPhrase) AS found, MIN(r.SearchPhrase) AS least
+    FROM hits l LEFT JOIN hits r ON l.WatchID = r.WatchID AND r.SearchPhrase <> ''
+    WHERE l.AdvEngineID <> 0 GROUP BY l.RegionID ORDER BY n DESC, l.RegionID LIMIT 10`,
+  "semi join": `SELECT COUNT(*) AS n, SUM(l.ResolutionWidth) AS width
+    FROM hits l SEMI JOIN hits r ON r.UserID = l.UserID AND r.WatchID > l.WatchID
+    WHERE l.AdvEngineID <> 0`,
+};
 /** How much instructions may grow by. They repeat to about a millionth under cachegrind; at 3%
  * Q32 passed its rank breaking ties by unpacking both keys again (+2.7% on 500k rows). */
 const INSTRUCTION_SLACK = 0.01;
+/** Q16's: it counts 1.3% more in about one run of 25 of the same engine (`docs/speed-gate.md`). */
+const Q16_INSTRUCTION_SLACK = 0.015;
 
 type Volume = { runs: number; records: number; bytes: number };
 
@@ -107,7 +126,7 @@ function compare(baseline: Measured, measured: Measured): Change[] {
         counter,
         base: baseline[query]?.[counter],
         now,
-        slack: COUNTERS[counter]?.slack ?? INSTRUCTION_SLACK,
+        slack: COUNTERS[counter]?.slack ?? (query === "Q16" ? Q16_INSTRUCTION_SLACK : INSTRUCTION_SLACK),
       }))
       .filter((change) => change.base !== change.now),
   );
@@ -223,7 +242,9 @@ const caseOf = (args: string[], suffix: string) => (query: string) => {
 };
 const planned = QUERIES.map(caseOf(["--hints", JSON.stringify(HINTS)], ""));
 const shared = SHARED_QUERIES.map(caseOf(["--hints", JSON.stringify(SHARED_HINTS), "--memory", `${MEMORY}`], " shared"));
-const CASES = [...planned, ...shared];
+const joinArgs = ["--memory", `${JOIN_MEMORY}`];
+const joins = Object.entries(JOINS).map(([name, sql]) => ({ name, sql, args: joinArgs }));
+const CASES = [...planned, ...shared, ...joins];
 
 const rust = path.join(ROOT, "rust");
 if (process.env.NATIVE_BENCH === undefined) {
@@ -235,7 +256,7 @@ if (process.env.NATIVE_BENCH === undefined) {
 const bench = process.env.NATIVE_BENCH ?? path.join(process.env.CARGO_TARGET_DIR ?? path.join(rust, "target"), "release/native_bench");
 
 const started = performance.now();
-const reports = [planned, shared].flatMap((cases) => runBench(bench, cases, ["--runs", "1"]).reports);
+const reports = [planned, shared, joins].flatMap((cases) => runBench(bench, cases, ["--runs", "1"]).reports);
 const measured: Measured = Object.fromEntries(reports.map((report) => [report.name, counters(report)]));
 const names = CASES.map((c) => c.name);
 assert(names.every((name) => name in measured), `native_bench did not answer every query of ${names.join(", ")}`);

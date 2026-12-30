@@ -2,13 +2,11 @@
 //! at a time. What to read next is decided here; the host reads it.
 
 use crate::plan::refusal::refused;
-use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::tasks::join::joins_on;
 use wcol_iceberg::{
     manifests, vector_rows, Bounds, Column, Content, Deletes, Error, Ranges, Room, Table,
     TableFiles,
@@ -18,6 +16,7 @@ use wcol_predicate::Predicate;
 
 #[cfg(feature = "trino")]
 use crate::plan::column_types::alike;
+use crate::plan::column_types::key_kind;
 use crate::plan::iceberg_deletes::position_rows;
 use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
@@ -25,7 +24,8 @@ use crate::plan::job_plan::{take_byte_list, take_job, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
-    inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, Sql, TableShape,
+    at_home, inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, Sql,
+    TableShape,
 };
 use crate::plan::TableFile;
 
@@ -150,16 +150,36 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
 }
 
 /// The names `sql` reads rows by, for a host with more tables than a query names, that it may read
-/// the metadata of those alone. A name may also be of a query of the WITH.
-pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
-    let names = names_read(sql)?;
-    Ok(names.into_iter().map(|name| name.0).collect())
+/// the metadata of those alone: a table's own, of those in the schema `home`, or in none if that is
+/// empty. A name may also be of a query of the WITH.
+pub fn tables_named(sql: &str, home: &[String]) -> WcolResult<Vec<String>> {
+    Ok(names_read(sql, home)?)
 }
 
-/// `sql` with the tables that it names `within` a catalog and database named alone
-/// ([`sql_parser::tables_alone`](crate::plan::sql_parser::tables_alone)).
-pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> WcolResult<Cow<'a, str>> {
-    Ok(crate::plan::sql_parser::tables_alone(sql, within)?)
+/// A table as a query names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedTable {
+    /// The schema it is in, after the catalog that is in: none of one named alone.
+    pub within: Vec<String>,
+    pub name: String,
+}
+
+impl NamedTable {
+    /// What its host calls it, for the query to find it.
+    pub fn called(&self) -> String {
+        at_home(&self.within, &self.name)
+    }
+}
+
+/// The tables that `sql` reads, for a host with several schemas: each once, however often `sql` names
+/// it, and no query of its WITH.
+pub fn tables_read(sql: &str) -> WcolResult<Vec<NamedTable>> {
+    let read = crate::plan::sql_parser::tables_read(sql)?.into_iter();
+    let table = |mut within: Vec<String>| {
+        let name = within.pop()?;
+        Some(NamedTable { within, name })
+    };
+    Ok(read.filter_map(table).collect())
 }
 
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them
@@ -173,16 +193,13 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
         columns: columns.iter().map(|column| column.name).collect(),
         #[cfg(feature = "trino")]
         alike: footer.leaves.iter().map(alike).collect(),
-        joins_on: footer
-            .leaves
-            .iter()
-            .map(|leaf| joins_on(leaf.physical))
-            .collect(),
+        key: Box::new(|at| key_kind(&footer.leaves[at])),
+        is_bytes: (footer.leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
         rows: 0,
         values: Box::new(|_| None),
     };
     let names = Names::default();
-    let Ok(written) = parse_sql(sql, &[shape], &names) else {
+    let Ok(written) = parse_sql(sql, &[shape], &names, None) else {
         return Vec::new();
     };
     let mut filters = Vec::new();

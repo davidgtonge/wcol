@@ -4,8 +4,17 @@ version = "0.1.0"
 edition = "2021"
 description = "WCOL's canonical data: batches, column views, dictionaries, the catalog and the WCS1 wire"
 license = "MIT"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# What only tests and examples call: a whole frame made at once, dictionaries of numbers, and whether
+# a mask selects a row. Never in a shipped build.
+test-support = []
 
 [dependencies]

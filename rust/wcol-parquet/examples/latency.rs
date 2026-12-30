@@ -20,8 +20,7 @@ use std::time::Instant;
 
 use support::{mib, Sizing};
 use wcol_parquet::footer::Footer;
-use wcol_parquet::schedule::Op;
-use wcol_parquet::{Action, Config, Event, Fusion, Scanner};
+use wcol_parquet::{Action, Config, Event, Fusion, Op, Scanner};
 
 /// Each read's transfer rate once it starts: an assumption, not a measurement.
 const BANDWIDTH: f64 = 100e6;
@@ -47,7 +46,7 @@ struct Run {
 
 /// Scan with `config` through the simulated host, with `latency` seconds a read.
 fn simulate(bytes: &[u8], footer: &Footer, config: Config, latency: f64) -> Run {
-    let row_groups = footer.row_groups.len();
+    let row_groups = footer.row_groups().len();
     let mut scanner = Scanner::new(footer.clone(), config, Fusion::default()).unwrap();
     let mut run = Run::default();
     let mut clock = 0.0;

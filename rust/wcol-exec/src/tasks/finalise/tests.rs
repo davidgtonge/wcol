@@ -1,27 +1,18 @@
 use super::*;
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
-use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{Logical, PhysicalType};
 
-fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn {
+fn column(name: &str, physical: PhysicalType) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
         max_def: 1,
         max_rep: 0,
         null_free: false,
-    }
-}
-
-fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
     }
 }
 
@@ -38,6 +29,7 @@ fn program() -> FinaliseProgram {
             spill_target: SpillTarget::Bytes(16 << 20),
             partition: 3,
             having: None,
+            sort_room: SortRoom::Bytes(7),
         }),
         tail: TailProgram {
             steps: vec![
@@ -79,14 +71,14 @@ fn program() -> FinaliseProgram {
 fn groups() -> Groups {
     Groups {
         catalog: vec![
-            column("URL", ColumnKind::Text, PhysicalType::ByteArray),
-            column("UserID", ColumnKind::Number, PhysicalType::Int64),
+            column("URL", PhysicalType::ByteArray),
+            column("UserID", PhysicalType::Int64),
         ],
         group_by: vec![0],
         aggregates: vec![
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Count, Some(1)),
-            agg(AggKind::Sum, Some(1)),
+            AggExpr::CountStar,
+            AggExpr::of(AggKind::Count, 1),
+            AggExpr::of(AggKind::Sum, 1),
         ],
         computed: vec![
             GroupValue::AddMultiple(AddMultiple {
@@ -136,8 +128,8 @@ fn a_finaliser_program_round_trips() {
 #[test]
 fn every_operation_of_a_value_round_trips() {
     let ops: Vec<ValueOp> = (0..=u8::MAX).map_while(tag_op).collect();
-    assert_eq!(ops.len(), 17);
-    assert!((17..=u8::MAX).all(|tag| tag_op(tag).is_none()));
+    assert_eq!(ops.len(), 18);
+    assert!((18..=u8::MAX).all(|tag| tag_op(tag).is_none()));
     for (tag, op) in ops.into_iter().enumerate() {
         assert_eq!(usize::from(op_tag(op)), tag);
         let apply = computing(GroupValue::Apply(Apply {
@@ -222,9 +214,9 @@ fn a_streaming_finaliser_reads_one_producer() {
 #[test]
 fn a_damaged_finaliser_program_is_refused() {
     let bytes = encode_finalise_program(&program());
-    assert_refuses_damage("finaliser program", &bytes, |bytes| {
-        Ok(decode_finalise_program(bytes)?)
-    });
+    let decode = |bytes: &[u8]| Ok(decode_finalise_program(bytes)?);
+    assert_refuses_damage("finaliser program", &bytes, decode);
+    assert_refuses_version("finaliser program", &bytes, decode);
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(decode_finalise_program(&trailing).is_err());
@@ -265,7 +257,7 @@ fn another_program_is_not_a_finaliser() {
         producer_count: 4,
         catalog: groups().catalog,
         group_by: vec![0],
-        aggregates: vec![agg(AggKind::CountStar, None)],
+        aggregates: vec![AggExpr::CountStar],
         skip: 0,
         fetch: None,
         cut: wcol_aggregate::Cut::None,

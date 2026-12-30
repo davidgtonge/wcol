@@ -7,6 +7,7 @@
 //! and is refused where that cannot name its columns.
 
 use super::super::{AggFn, Expr, FrameBound, FrameUnit, Function, Window, WindowFrame};
+use super::aggregate::reads_numbers;
 use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
@@ -14,7 +15,6 @@ use super::{sort_key, Columns, Miss, NumberKind, PlanError};
 use std::num::NonZeroU64;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
-use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{
     self, Frame, Pick, Rank, SortTarget, WindowAggregate, WindowFunction,
 };
@@ -23,9 +23,40 @@ use wcol_predicate::Literal;
 use NumberKind::{Decimal, Integer, Near, Nearest};
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), \
-     PERCENT_RANK(), CUME_DIST(), NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
+     PERCENT_RANK(), CUME_DIST(), NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN, MAX, \
+     BOOL_OR, BOOL_AND and COUNT_IF";
 
 const BUCKETS: &str = "an NTILE of other than a whole number of at least 1";
+
+/// COUNT, SUM or AVG of `arg`, as `func` is, over the frame of `window`.
+fn aggregate(
+    func: AggFn,
+    arg: &Expr<'_>,
+    window: &Window<'_>,
+    cols: &mut Columns<'_, '_>,
+) -> Result<WindowFunction, PlanError> {
+    let column = match arg {
+        Expr::Star => None,
+        arg => Some(cols.resolve(arg)?),
+    };
+    let number = column
+        .is_some_and(|id| cols.kind(id) == Some(ColumnKind::Number) && cols.print(id).is_stored());
+    let of = match (func, column) {
+        (AggFn::Count, None) => WindowAggregate::CountStar,
+        (AggFn::Count, Some(column)) => WindowAggregate::Count(column),
+        (AggFn::Sum, Some(column)) if number => WindowAggregate::Sum(column),
+        (AggFn::Avg, Some(column)) if number => WindowAggregate::Avg(column),
+        (AggFn::Sum | AggFn::Avg, _) => {
+            reads_numbers(func, arg, cols)?;
+            return Err(PlanError::Unsupported(
+                "a window SUM or AVG of a column that is not a plain number",
+            ));
+        }
+        _ => return Err(PlanError::Unsupported(FUNCTIONS)),
+    };
+    let frame = frame(window.frame, !window.order.is_empty())?;
+    Ok(WindowFunction::Aggregate { of, frame })
+}
 
 /// `window`, in a row query of `cols`, as a column its rows gain: the caller numbers it, after
 /// every column the query computes.
@@ -65,46 +96,20 @@ pub(super) fn plan_window(
             (Some(Function::Lag), [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
             (Some(Function::Lead), [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
             (Some(Function::FirstValue), [arg]) => pick(arg, Pick::First, window, cols)?,
+            (Some(Function::FirstPresent), [arg]) => pick(arg, Pick::FirstPresent, window, cols)?,
+            (Some(Function::LastPresent), [arg]) => pick(arg, Pick::LastPresent, window, cols)?,
             (Some(Function::LastValue), [arg]) => pick(arg, Pick::Last, window, cols)?,
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },
         Expr::Agg {
-            func: AggFn::Min,
-            distinct: false,
-            arg,
-        } => pick(arg, Pick::Least, window, cols)?,
-        Expr::Agg {
-            func: AggFn::Max,
-            distinct: false,
-            arg,
-        } => pick(arg, Pick::Greatest, window, cols)?,
-        Expr::Agg {
             func,
             distinct: false,
             arg,
-        } => {
-            let column = match arg.as_ref() {
-                Expr::Star => None,
-                arg => Some(cols.resolve(arg)?),
-            };
-            let number = column.is_some_and(|id| {
-                cols.kind(id) == Some(ColumnKind::Number) && cols.print(id) == Print::Plain
-            });
-            let of = match (func, column) {
-                (AggFn::Count, None) => WindowAggregate::CountStar,
-                (AggFn::Count, Some(column)) => WindowAggregate::Count(column),
-                (AggFn::Sum, Some(column)) if number => WindowAggregate::Sum(column),
-                (AggFn::Avg, Some(column)) if number => WindowAggregate::Avg(column),
-                (AggFn::Sum | AggFn::Avg, _) => {
-                    return Err(PlanError::Unsupported(
-                        "a window SUM or AVG of a column that is not a plain number",
-                    ))
-                }
-                _ => return Err(PlanError::Unsupported(FUNCTIONS)),
-            };
-            let frame = frame(window.frame, !window.order.is_empty())?;
-            WindowFunction::Aggregate { of, frame }
-        }
+        } => match cols.of_numbers(*func, arg)? {
+            AggFn::Min => pick(arg, Pick::Least, window, cols)?,
+            AggFn::Max => pick(arg, Pick::Greatest, window, cols)?,
+            func => aggregate(func, arg, window, cols)?,
+        },
         _ => return Err(PlanError::Unsupported(FUNCTIONS)),
     };
     let partition = window.partition.iter().map(|key| cols.resolve(key));
@@ -131,7 +136,7 @@ fn shift(
     rest: &[Expr<'_>],
     cols: &mut Columns<'_, '_>,
 ) -> Result<WindowFunction, PlanError> {
-    let column = number(arg, cols)?;
+    let column = cols.resolve(arg)?;
     let (rows, default) = match rest {
         [] => (Some(1), None),
         [rows] => (whole(rows), None),
@@ -166,21 +171,10 @@ fn pick(
     cols: &mut Columns<'_, '_>,
 ) -> Result<WindowFunction, PlanError> {
     Ok(WindowFunction::Pick {
-        column: number(arg, cols)?,
+        column: cols.resolve(arg)?,
         row,
         frame: frame(window.frame, !window.order.is_empty())?,
     })
-}
-
-/// The column `arg` is, one of numbers: a date's or time's are of its units.
-fn number(arg: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
-    let column = cols.resolve(arg)?;
-    match cols.kind(column) {
-        Some(ColumnKind::Number) => Ok(column),
-        _ => Err(PlanError::Unsupported(
-            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
-        )),
-    }
 }
 
 /// The whole number `expr` is written as.
@@ -196,8 +190,11 @@ fn whole(expr: &Expr<'_>) -> Option<i64> {
 fn default_for(column: u32, expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
     const OTHER: PlanError =
         PlanError::Unsupported("a LAG or LEAD default of another type than its column");
+    if expr.written_null().is_some() {
+        return cols.null_like(column);
+    }
     // A date's or time's text, or a DECIMAL's number, in the column's units.
-    if cols.print(column) != Print::Plain && expr_to_literal(expr).is_some() {
+    if !cols.print(column).is_stored() && expr_to_literal(expr).is_some() {
         let ColumnLiteral::Scaled(literal) = column_literal(expr, column, cols)? else {
             return Err(OTHER);
         };
@@ -233,8 +230,8 @@ fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> 
             start,
             end,
         }) => Ok(Frame::Rows {
-            start: offset(start, UnboundedPreceding)?,
-            end: offset(end, UnboundedFollowing)?,
+            start: offset(start)?,
+            end: offset(end)?,
         }),
         Some(WindowFrame {
             start: UnboundedPreceding,
@@ -249,30 +246,27 @@ fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> 
     }
 }
 
-/// A ROWS frame's bound as places on from the row, `None` the partition's edge `unbounded`
-/// names.
-fn offset(bound: FrameBound, unbounded: FrameBound) -> Result<Option<i64>, PlanError> {
+/// A ROWS frame's bound as places on from the row, `None` the partition's edge: its start of a
+/// frame's start, and its end of an end, for the parser refuses a frame with them the other way.
+fn offset(bound: FrameBound) -> Result<Option<i64>, PlanError> {
     let places = |rows: u64| i64::try_from(rows).map_err(|_| PlanError::Unsupported(FRAMES));
     match bound {
-        bound if bound == unbounded => Ok(None),
+        FrameBound::UnboundedPreceding | FrameBound::UnboundedFollowing => Ok(None),
         FrameBound::Preceding(rows) => Ok(Some(-places(rows)?)),
         FrameBound::CurrentRow => Ok(Some(0)),
         FrameBound::Following(rows) => Ok(Some(places(rows)?)),
-        FrameBound::UnboundedPreceding | FrameBound::UnboundedFollowing => {
-            Err(PlanError::Unsupported(FRAMES))
-        }
     }
 }
 
 const FRAMES: &str = "a RANGE frame other than from the partition's first row to the current row \
                       or its last, or a GROUPS frame";
 
-/// How column `id` prints: one of `windows`' that takes another's values as that does, and any
-/// other of theirs plain.
-pub(super) fn print(id: u32, windows: &[types::Window], cols: &Columns<'_, '_>) -> Print {
+/// The column whose values column `id` holds: itself, or of one of `windows`' the one that it
+/// takes them from, if it does.
+pub(super) fn column(id: u32, windows: &[types::Window]) -> Option<u32> {
     match windows.iter().find(|window| window.column == id) {
-        Some(window) => (window.function.picks()).map_or(Print::Plain, |of| cols.print(of)),
-        None => cols.print(id),
+        Some(window) => window.function.picks(),
+        None => Some(id),
     }
 }
 
@@ -285,17 +279,40 @@ pub(super) fn window_name(window: &Window<'_>) -> String {
     }
     if !window.order.is_empty() {
         let keys = window.order.iter().map(|item| {
-            let desc = if item.desc { " DESC" } else { "" };
-            let nulls = if item.nulls_first { " NULLS FIRST" } else { "" };
+            let desc = if item.order.descending { " DESC" } else { "" };
+            let nulls = if item.order.nulls_first {
+                " NULLS FIRST"
+            } else {
+                ""
+            };
             format!("{}{desc}{nulls}", output_name(&item.expr))
         });
         clauses.push(format!("ORDER BY {}", keys.collect::<Vec<_>>().join(", ")));
     }
+    clauses.extend(window.frame.and_then(frame_name));
     format!(
         "{} OVER ({})",
         output_name(&window.function),
         clauses.join(" ")
     )
+}
+
+/// `frame` as DuckDB names it: the one that an ordered window has without a frame clause has no name,
+/// and any other it runs is one of ROWS.
+fn frame_name(frame: WindowFrame) -> Option<String> {
+    use FrameBound::{CurrentRow, Following, Preceding, UnboundedFollowing, UnboundedPreceding};
+    let WindowFrame { unit, start, end } = frame;
+    if (unit, start, end) == (FrameUnit::Range, UnboundedPreceding, CurrentRow) {
+        return None;
+    }
+    let name = |bound| match bound {
+        UnboundedPreceding => "UNBOUNDED PRECEDING".to_owned(),
+        Preceding(rows) => format!("{rows} PRECEDING"),
+        CurrentRow => "CURRENT ROW".to_owned(),
+        Following(rows) => format!("{rows} FOLLOWING"),
+        UnboundedFollowing => "UNBOUNDED FOLLOWING".to_owned(),
+    };
+    Some(format!("ROWS BETWEEN {} AND {}", name(start), name(end)))
 }
 
 #[cfg(test)]

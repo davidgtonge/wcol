@@ -10,11 +10,13 @@ use wcol_data::{utf8_span, OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, WcolC
 use super::{
     frame_bytes, push_computed, sort_room, ColData, FinalValues, GroupOrder, PlainCol, ValuesError,
 };
-use crate::program::types::{AddMultiple, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
+use crate::program::types::{
+    AddMultiple, AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget,
+};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::reduce::schema;
 use crate::testutil::{
-    agg, aggregates, catalog, scan, stream_of, wcs_frames, Query, GROUPS, REGION, URL, USER,
+    aggregates, catalog, scan, stream_of, wcs_frames, Query, GROUPS, REGION, URL, USER,
 };
 
 /// The final values of `payloads`, partial frames of GROUPS, pushed in that order.
@@ -56,17 +58,63 @@ fn rows_are_in_key_order_however_the_groups_were_split_across_frames() {
         offsets,
         lengths,
         bytes,
-        nulls,
+        present,
         ..
     } = &view.columns[0]
     else {
         panic!("URL is text");
     };
     let urls: Vec<Option<&[u8]>> = (0..view.row_count)
-        .map(|row| (nulls[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row)))
+        .map(|row| (present[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row)))
         .collect();
     assert!(urls[0].is_none());
     assert!(urls.windows(2).all(|pair| pair[0] <= pair[1]));
+}
+
+/// A free order leaves a frame's groups as they landed; under a sort of the plan's it changes
+/// nothing, so ties are in key order there.
+#[test]
+fn a_free_order_leaves_groups_as_they_landed_unless_the_plan_sorts_them() {
+    let query = Query {
+        group_by: &[USER],
+        aggregates: || vec![AggExpr::CountStar],
+    };
+    let schema = schema(query.group_by, &(query.aggregates)(), &catalog()).unwrap();
+    let stream = scan(query, 0, 1, 500);
+    let mut partials = wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial);
+    let (_, payload) = partials.next().unwrap();
+    let users = |order: GroupOrder| {
+        let mut values = FinalValues::new(schema.clone(), Vec::new(), order).unwrap();
+        values.push(payload, Origin::Outside).unwrap();
+        let mut storage = Vec::new();
+        let batch = values.take().unwrap();
+        let view = batch.view_with(&mut storage);
+        let WcolColumn::I64 {
+            values, present, ..
+        } = &view.columns[0]
+        else {
+            panic!("a user is an integer");
+        };
+        (0..view.row_count)
+            .map(|row| (present[row] != 0).then(|| values.get(row)))
+            .collect::<Vec<_>>()
+    };
+    let (by_key, mut landed) = (users(GroupOrder::KEYS), users(GroupOrder::KEYS.free()));
+    assert!(by_key.is_sorted());
+    assert!(!landed.is_sorted());
+    landed.sort_unstable();
+    assert_eq!(landed, by_key);
+
+    let by_count = || {
+        let key = SortKey {
+            target: SortTarget::Column(1),
+            order: KeyOrder::DESCENDING,
+        };
+        GroupOrder::split(&[CoordinatorStep::Sort(vec![key])])
+            .unwrap()
+            .0
+    };
+    assert_eq!(users(by_count().free()), users(by_count()));
 }
 
 /// One frame's final values, held and then taken, stay within [`frame_bytes`] at both of its
@@ -74,7 +122,7 @@ fn rows_are_in_key_order_however_the_groups_were_split_across_frames() {
 /// fills the frame.
 #[test]
 fn a_frames_final_values_stay_within_their_bound() {
-    let count = || vec![agg(AggKind::CountStar, None)];
+    let count = || vec![AggExpr::CountStar];
     let queries = [
         GROUPS,
         Query {
@@ -242,7 +290,7 @@ fn groups(schema: &Schema, rows: usize, text: usize) -> (Vec<u32>, Vec<u8>, Vec<
 
 /// What a column of final values holds: its vectors' capacities.
 fn capacity_bytes(column: &PlainCol) -> usize {
-    column.nulls.capacity()
+    column.present.capacity()
         + match &column.data {
             ColData::I64(values) => values.capacity() * size_of::<i64>(),
             ColData::F64(values) => values.capacity() * size_of::<f64>(),
@@ -250,6 +298,7 @@ fn capacity_bytes(column: &PlainCol) -> usize {
             ColData::Bytes { offsets, bytes } => {
                 offsets.capacity() * size_of::<u32>() + bytes.capacity()
             }
+            ColData::Picked { rows, .. } => rows.capacity() * size_of::<u32>(),
         }
 }
 
@@ -258,14 +307,18 @@ fn batch_bytes(batch: &OwnedWcolBatch) -> usize {
     let mut storage = Vec::new();
     let view = batch.view_with(&mut storage);
     let bytes = |column: &WcolColumn| match column {
-        WcolColumn::I64 { values, nulls, .. } => values.len() * size_of::<i64>() + nulls.len(),
-        WcolColumn::F64 { values, nulls, .. } => values.len() * size_of::<f64>() + nulls.len(),
+        WcolColumn::I64 {
+            values, present, ..
+        } => values.len() * size_of::<i64>() + present.len(),
+        WcolColumn::F64 {
+            values, present, ..
+        } => values.len() * size_of::<f64>() + present.len(),
         WcolColumn::Utf8 {
             offsets,
             bytes,
-            nulls,
+            present,
             ..
-        } => size_of_val(*offsets) + bytes.len() + nulls.len(),
+        } => size_of_val(*offsets) + bytes.len() + present.len(),
         _ => panic!("final values write no dictionaries"),
     };
     view.columns.iter().map(bytes).sum()
@@ -277,8 +330,8 @@ fn batch_bytes(batch: &OwnedWcolBatch) -> usize {
 fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
     let sum_and_count = || {
         vec![
-            agg(AggKind::Sum, Some(USER)),
-            agg(AggKind::Count, Some(USER)),
+            AggExpr::of(AggKind::Sum, USER),
+            AggExpr::of(AggKind::Count, USER),
         ]
     };
     let query = Query {
@@ -310,7 +363,7 @@ fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
     let mut storage = Vec::new();
     let view = batch.view_with(&mut storage);
     let cell = |column: &WcolColumn, row: usize| match column {
-        WcolColumn::I64 { nulls, .. } | WcolColumn::Utf8 { nulls, .. } if nulls[row] == 0 => {
+        WcolColumn::I64 { present, .. } | WcolColumn::Utf8 { present, .. } if present[row] == 0 => {
             "NULL".to_string()
         }
         WcolColumn::I64 { values, .. } => values.get(row).to_string(),
@@ -345,7 +398,7 @@ fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
 /// is; past `i64` it fails, as a sum past `i128` does.
 #[test]
 fn a_computed_key_adds_an_integer_to_its_key() {
-    let count = || vec![agg(AggKind::CountStar, None)];
+    let count = || vec![AggExpr::CountStar];
     let query = Query {
         group_by: &[USER],
         aggregates: count,
@@ -365,12 +418,15 @@ fn a_computed_key_adds_an_integer_to_its_key() {
         let batch = values.take()?;
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
-        let WcolColumn::I64 { values, nulls, .. } = view.columns[2] else {
+        let WcolColumn::I64 {
+            values, present, ..
+        } = view.columns[2]
+        else {
             panic!("a computed key is an integer");
         };
         Ok::<_, ValuesError>(
             (0..view.row_count)
-                .map(|row| (nulls[row] != 0).then(|| values.get(row)))
+                .map(|row| (present[row] != 0).then(|| values.get(row)))
                 .collect::<Vec<_>>(),
         )
     };
@@ -391,7 +447,7 @@ fn a_computed_value_past_i128_overflows() {
     let column = |data| PlainCol {
         id: 0,
         data,
-        nulls: vec![1],
+        present: vec![1],
     };
     let states = [
         column(ColData::Wide(vec![i128::MAX - 1])),
@@ -404,7 +460,7 @@ fn a_computed_value_past_i128_overflows() {
             factor,
         };
         let mut out = PlainCol {
-            nulls: Vec::new(),
+            present: Vec::new(),
             ..column(ColData::Wide(Vec::new()))
         };
         push_computed(&mut out, computed, &states).map(|()| out.data)
@@ -423,8 +479,8 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
     use wcol_predicate::CmpOp;
     let sum_and_count = || {
         vec![
-            agg(AggKind::Sum, Some(USER)),
-            agg(AggKind::Count, Some(USER)),
+            AggExpr::of(AggKind::Sum, USER),
+            AggExpr::of(AggKind::Count, USER),
         ]
     };
     let query = Query {
@@ -470,10 +526,10 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
         let cell = |column: &WcolColumn, row: usize| match column {
-            WcolColumn::I64 { nulls, .. }
-            | WcolColumn::F64 { nulls, .. }
-            | WcolColumn::Utf8 { nulls, .. }
-                if nulls[row] == 0 =>
+            WcolColumn::I64 { present, .. }
+            | WcolColumn::F64 { present, .. }
+            | WcolColumn::Utf8 { present, .. }
+                if present[row] == 0 =>
             {
                 "NULL".to_string()
             }
@@ -533,7 +589,7 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
 fn only_a_float_rounds_before_its_point() {
     use crate::program::types::{Apply, Operand, ValueOp};
     let round = |kind| {
-        let schema = schema(&[REGION], &[agg(kind, Some(USER))], &catalog()).unwrap();
+        let schema = schema(&[REGION], &[AggExpr::of(kind, USER)], &catalog()).unwrap();
         let tens = GroupValue::Apply(Apply {
             op: ValueOp::Round,
             left: Operand::Aggregate(0),

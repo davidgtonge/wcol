@@ -345,12 +345,7 @@ fn each_table_is_looked_at_by_itself() {
         std::fs::rename(&next, &path).unwrap();
     };
     write("1\n");
-    let here = Table::Files(wcol::query::Table {
-        name: "here".into(),
-        files: vec![path.clone()],
-        types: Vec::new(),
-        uncut: false,
-    });
+    let here = Table::Files(wcol::query::Table::new("here", vec![path.clone()]));
     let mode = Mode::Alone(vec![table("events", "events"), here]);
     let address = start_of(&served, mode, SETTINGS);
     let silent = served.failures.lock().unwrap();
@@ -400,12 +395,7 @@ fn a_site_that_says_nothing_holds_up_no_other() {
     let (at, elsewhere) = (silent.serve(), other.serve());
     let table = |name: &str, at: &str, files: usize| {
         let files = (0..files).map(|file| format!("{at}/{name}/{file}.parquet").into());
-        Table::Files(wcol::query::Table {
-            name: name.into(),
-            files: files.collect(),
-            types: Vec::new(),
-            uncut: false,
-        })
+        Table::Files(wcol::query::Table::new(name, files.collect()))
     };
     // Looking at these alone takes all the requests that a store may have at once.
     let mut tables: Vec<Table> = (["a", "b", "c", "d"].iter())
@@ -610,6 +600,131 @@ fn athena_answers_what_is_not_answered_here() {
     let status = got(get(&format!("{address}/status")).call()).body;
     let answered = json!({ "wcol": 1, "athena": 4, "athena_scanned": 3000 });
     assert_eq!(status["answered"], answered);
+}
+
+/// How a query writes a table's name decides nothing but which table it is: one of the database is
+/// read here, and all else is Athena's, which gets the client's own text.
+#[test]
+fn a_table_is_the_databases_however_it_is_named() {
+    let count = |from: &str| format!("SELECT COUNT(*) FROM {from}");
+    let one = "WITH events AS (SELECT id FROM db.events WHERE id = 200)";
+    let greatest = |column: &str, from: &str| format!("{one} SELECT MAX({column}) FROM {from}");
+    let apart = "db.events e LEFT JOIN events ON events.id = e.id";
+    let renamed = "db.events LEFT JOIN events w ON w.id = db.events.id";
+    let alike = "db.events LEFT JOIN events ON events.id = db.events.id";
+    let ours = [
+        (count("events"), 299),
+        (count(r#""db"."events""#), 299),
+        (count("DB . Events"), 299),
+        (count(r#""AwsDataCatalog"."db"."events""#), 299),
+        (count("awsdatacatalog.db.EVENTS AS e WHERE e.id > 397"), 2),
+        // A column with as much of its table's name as the query likes.
+        ("SELECT MAX(db.events.id) FROM events".into(), 399),
+        ("SELECT MAX(events.id) FROM db.events".into(), 399),
+        (
+            "SELECT MAX(db.events.id) FROM awsdatacatalog.db.events".into(),
+            399,
+        ),
+        (
+            "SELECT MAX(awsdatacatalog.db.events.id) FROM db.events".into(),
+            399,
+        ),
+        // One table under two names.
+        (count("events a JOIN db.events b ON a.id = b.id"), 299),
+        (
+            count("events WHERE id > (SELECT MAX(id) - 1 FROM db.events)"),
+            1,
+        ),
+        // Two tables, one named alone.
+        (count("events e JOIN db.trimmed t ON e.id = t.id"), 281),
+        (
+            count("trimmed t JOIN awsdatacatalog.db.events e ON e.id = t.id"),
+            281,
+        ),
+        // A WITH query of a table's name.
+        (
+            "WITH events AS (SELECT 7 AS a) SELECT a FROM events".into(),
+            7,
+        ),
+        (
+            format!(
+                "WITH big AS (SELECT id FROM db.events WHERE id > 397) {}",
+                count("big")
+            ),
+            2,
+        ),
+        (
+            format!(
+                "WITH events AS (SELECT id FROM db.events WHERE id > 397) {}",
+                count("events")
+            ),
+            2,
+        ),
+        (
+            format!("WITH events AS (SELECT 7 AS a) {}", count("db.events")),
+            299,
+        ),
+        // Beside the table, which its whole name still finds.
+        (greatest("db.events.id", renamed), 399),
+        (greatest("e.id", apart), 399),
+        (greatest("events.id", apart), 200),
+    ];
+    let theirs = [
+        (count("other.events"), "another database"),
+        (count("other.db.events"), "another database"),
+        (count("x.awsdatacatalog.db.events"), "another database"),
+        (
+            count("events a JOIN other.events b ON a.id = b.id"),
+            "another database",
+        ),
+        (
+            count("events WHERE id IN (SELECT id FROM other.events)"),
+            "another database",
+        ),
+        (
+            "SELECT MAX(other.events.id) FROM events".into(),
+            "another database",
+        ),
+        // The WITH query's or the table's, and a table that is not read.
+        (greatest("db.events.id", alike), "ambiguous"),
+        (greatest("db.events.id", "events"), r#""db"."events""#),
+        // One name with a point in it, and no table here.
+        (count(r#""db.events""#), "none of the tables here"),
+        (count("db.nope"), "none of the tables here"),
+        (
+            count("events JOIN db.nope ON true"),
+            "is not a table in sources",
+        ),
+        (
+            "SELECT db.events.* FROM db.events".into(),
+            "expected identifier",
+        ),
+        (
+            "SELECT id FROM  db . /* no name */ ".into(),
+            "expected identifier",
+        ),
+    ];
+    let athena = Arc::new(fake_athena::Athena::default());
+    let says = |sql: &String| {
+        let rows = Says::Rows(vec![("n", "bigint")], vec![some(&["-1"])]);
+        (sql.clone(), rows)
+    };
+    let theirs_said = theirs.iter().map(|(sql, _)| says(sql));
+    athena.answers.lock().unwrap().extend(theirs_said);
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    for (sql, value) in ours {
+        let body = by(ask(&address, &sql), "wcol", "");
+        assert_eq!(body["rows"], json!([[value]]), "{sql}");
+    }
+    assert!(athena.started.lock().unwrap().is_empty());
+    for (sql, why) in &theirs {
+        assert_eq!(by(ask(&address, sql), "athena", why)["rows"], json!([[-1]]));
+    }
+    let sent = athena.started.lock().unwrap();
+    assert!(
+        sent.iter().eq(theirs.iter().map(|(sql, _)| sql)),
+        "{sent:?}"
+    );
 }
 
 #[test]
@@ -1132,6 +1247,11 @@ fn the_command_learns_athenas_tables_with_a_containers_role() {
     athena.tables.lock().unwrap().extend([
         ("events".to_owned(), described(false)),
         ("salaries".to_owned(), described(true)),
+        ("seen".to_owned(), json!({ "TableType": "VIRTUAL_VIEW" })),
+        (
+            "old".to_owned(),
+            json!({ "TableType": "EXTERNAL_TABLE", "Parameters": { "EXTERNAL": "TRUE" } }),
+        ),
     ]);
     let (_command, address) = command(&served, &athena);
     let healthy = |address: &str| {
@@ -1149,8 +1269,20 @@ fn the_command_learns_athenas_tables_with_a_containers_role() {
     let theirs = |id: &str| id.len() < 36;
     let first = begin(&address, sql, "0");
     assert!(theirs(&first), "{first}");
-    let governed = begin(&address, "SELECT COUNT(*) FROM salaries", "governed");
-    assert!(theirs(&governed), "{governed}");
+    // Nor do a table that Lake Formation governs, a view and one that is not Iceberg, by any name.
+    let never = [
+        "SELECT COUNT(*) FROM salaries",
+        r#"SELECT COUNT(*) FROM "db"."seen""#,
+        "SELECT COUNT(*) FROM AwsDataCatalog.DB.old",
+    ];
+    let stay_there = |time: &str| {
+        for sql in never {
+            let id = begin(&address, sql, &format!("{sql} {time}"));
+            assert!(theirs(&id), "{sql}: {id}");
+            assert_eq!(athena.started.lock().unwrap().last().unwrap(), sql);
+        }
+    };
+    stay_there("first");
     let began = Instant::now();
     let ours = (1..)
         .find_map(|n: u32| {
@@ -1167,11 +1299,16 @@ fn the_command_learns_athenas_tables_with_a_containers_role() {
     assert_eq!(cells(&answer), [["_col0"], ["2"]]);
     let written = served.written.lock().unwrap();
     assert!(written.contains_key(&format!("s3://results/{ours}.csv")));
-    let governed = begin(&address, "SELECT COUNT(*) FROM salaries", "governed again");
-    assert!(theirs(&governed), "{governed}");
+    stay_there("again");
     let status = got(get(&format!("{address}/status")).call()).body;
-    let why = status["tables"]["salaries"]["error"].as_str().unwrap();
-    assert!(why.contains("Lake Formation"), "{why}");
+    for (table, said) in [
+        ("salaries", "Lake Formation"),
+        ("seen", "Iceberg"),
+        ("old", "Iceberg"),
+    ] {
+        let why = status["tables"][table]["error"].as_str().unwrap();
+        assert!(why.contains(said), "{table}: {why}");
+    }
 }
 
 /// Its connections are opened once at the start, not again at the first refresh.

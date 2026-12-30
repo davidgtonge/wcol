@@ -1,21 +1,20 @@
 //! Row frames passed on as they came: what a task does with a producer's rows when it changes
 //! none of them.
 
-use crate::error::{WcolError, WcolResult};
+use crate::error::WcolResult;
 use crate::wcs::{
     write_header, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_SOURCE_END, WCS_HEADER_BYTES,
 };
-use crate::wcs_frame::{self, Carry};
+use crate::wcs_frame::Header;
 
-use super::ended_whole;
+use super::RowFrames;
 
 /// One producer's row stream, its frames passed on in a stream it shares with others: each
 /// carries its producer (its source), whose dictionaries the reader keeps apart, and a scope no
 /// other producer's has. Its producer passes on no other's: only a graph's root does.
 #[derive(Default)]
 pub struct RowFrameForward {
-    carry: Carry,
-    ended: bool,
+    frames: RowFrames,
     /// The scope its last frame arrived in, and the one it left in.
     scope: Option<(u32, u32)>,
     /// Bytes of that scope's dictionaries so far.
@@ -36,20 +35,21 @@ impl RowFrameForward {
         out: &mut Vec<u8>,
     ) -> WcolResult<()> {
         let Self {
-            carry,
-            ended,
+            frames,
             scope,
             coming,
             kept,
         } = self;
-        wcs_frame::feed(carry, input, |header, payload| {
-            if *ended {
-                return Err(WcolError::from("WCS frame after END"));
-            }
+        frames.feed(input, |header, payload| {
             let start = out.len();
             let mut pass = |frame_type| {
                 out.resize(start + WCS_HEADER_BYTES, 0);
-                write_header(&mut out[start..], frame_type, 0, source, payload.len());
+                let header = Header {
+                    frame_type,
+                    partition: source,
+                    ..header
+                };
+                write_header(&mut out[start..], header);
                 out.extend_from_slice(payload);
             };
             let scope_at = match header.frame_type {
@@ -57,7 +57,6 @@ impl RowFrameForward {
                 // After the batch's kind.
                 FRAME_DATA_BATCH => 1,
                 FRAME_END => {
-                    *ended = true;
                     if *kept > 0 {
                         pass(FRAME_SOURCE_END);
                     }
@@ -103,11 +102,11 @@ impl RowFrameForward {
 
     /// Bytes copied from the input to complete frames its end cut.
     pub fn copied(&self) -> u64 {
-        self.carry.copied()
+        self.frames.carry.copied()
     }
 
     /// Whether the stream has ended whole.
     pub fn finish_feed(&self) -> WcolResult<()> {
-        ended_whole(self.ended, &self.carry)
+        self.frames.finish()
     }
 }

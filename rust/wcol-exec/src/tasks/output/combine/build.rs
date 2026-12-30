@@ -67,35 +67,35 @@ pub(super) fn mark_runs(
     };
     starts[first >> 5] |= 1 << (first & 31);
     for k in 0..parts {
-        let (rows, nulls) = (rows.clone(), columns.key_holds_null(k));
+        let (rows, present) = (rows.clone(), columns.key_holds_null(k));
         match *columns.key(k) {
             WcolColumn::I64 {
-                values, nulls: n, ..
+                values, present: n, ..
             } => match values {
-                IntValues::I64(v) => slice_changes(starts, kept, rows, nulls.then_some(n), v),
-                IntValues::I32(v) => slice_changes(starts, kept, rows, nulls.then_some(n), v),
-                IntValues::Bools(v) => slice_changes(starts, kept, rows, nulls.then_some(n), v),
+                IntValues::I64(v) => slice_changes(starts, kept, rows, present.then_some(n), v),
+                IntValues::I32(v) => slice_changes(starts, kept, rows, present.then_some(n), v),
+                IntValues::Bools(v) => slice_changes(starts, kept, rows, present.then_some(n), v),
             },
             WcolColumn::F64 {
-                values, nulls: n, ..
+                values, present: n, ..
             } => match values {
-                FloatValues::F64(v) => changes(starts, kept, rows, nulls.then_some(n), |r| {
+                FloatValues::F64(v) => changes(starts, kept, rows, present.then_some(n), |r| {
                     canonical(v[r]).to_bits()
                 }),
-                FloatValues::F32(v) => changes(starts, kept, rows, nulls.then_some(n), |r| {
+                FloatValues::F32(v) => changes(starts, kept, rows, present.then_some(n), |r| {
                     canonical(f64::from(v[r])).to_bits()
                 }),
             },
-            WcolColumn::DictId { ids, nulls: n, .. } => {
-                slice_changes(starts, kept, rows, nulls.then_some(n), ids)
-            }
+            WcolColumn::DictId {
+                ids, present: n, ..
+            } => slice_changes(starts, kept, rows, present.then_some(n), ids),
             WcolColumn::Utf8 {
                 offsets,
                 lengths,
                 bytes,
-                nulls: n,
+                present: n,
                 ..
-            } => changes(starts, kept, rows, nulls.then_some(n), |r| {
+            } => changes(starts, kept, rows, present.then_some(n), |r| {
                 utf8_span(offsets, lengths, bytes, r)
             }),
         }
@@ -103,18 +103,18 @@ pub(super) fn mark_runs(
 }
 
 /// Set the bit of each kept row of `rows` past the first whose value differs from the kept
-/// row's before it: `value` of the row, or NULL where `nulls`, when the batch holds one, says
+/// row's before it: `value` of the row, or NULL where `present`, when the batch holds one, says
 /// so.
 fn changes<T: PartialEq>(
     starts: &mut [u32],
     kept: &[u32],
     rows: Range<usize>,
-    nulls: Option<&[u8]>,
+    present: Option<&[u8]>,
     value: impl Fn(usize) -> T,
 ) {
-    match nulls {
-        Some(nulls) => {
-            let value = |r| (nulls[r] != 0).then(|| value(r));
+    match present {
+        Some(present) => {
+            let value = |r| (present[r] != 0).then(|| value(r));
             compare(starts, kept, rows, value, None)
         }
         None => compare(starts, kept, rows, value, None),
@@ -127,11 +127,11 @@ fn slice_changes<T: PartialEq + Copy>(
     starts: &mut [u32],
     kept: &[u32],
     rows: Range<usize>,
-    nulls: Option<&[u8]>,
+    present: Option<&[u8]>,
     values: &[T],
 ) {
-    match nulls {
-        Some(_) => changes(starts, kept, rows, nulls, |r| values[r]),
+    match present {
+        Some(_) => changes(starts, kept, rows, present, |r| values[r]),
         None => compare(starts, kept, rows, |r| values[r], Some(values)),
     }
 }
@@ -225,18 +225,18 @@ pub(super) fn text_len(column: &WcolColumn<'_>, r: usize) -> usize {
         WcolColumn::Utf8 {
             offsets,
             lengths,
-            nulls,
+            present,
             ..
-        } if nulls[r] != 0 => match lengths {
+        } if present[r] != 0 => match lengths {
             None => (offsets[r + 1] - offsets[r]) as usize,
             Some(lengths) => lengths[r] as usize,
         },
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
-        } if nulls[r] != 0 => dictionary
+        } if present[r] != 0 => dictionary
             .as_entries()
             .bytes(ids[r] as usize)
             .map_or(0, <[u8]>::len),
@@ -384,9 +384,9 @@ fn mask_words(columns: Columns<'_, '_>, parts: Range<usize>, heads: &[u32], word
         if !columns.key_holds_null(p) {
             continue;
         }
-        let nulls = columns.key(p).nulls();
+        let present = columns.key(p).present();
         for (mask, &row) in words.iter_mut().zip(heads) {
-            *mask |= u64::from(nulls[row as usize] == 0) << bit;
+            *mask |= u64::from(present[row as usize] == 0) << bit;
         }
     }
 }
@@ -413,20 +413,20 @@ fn put_texts(
             offsets,
             lengths,
             bytes,
-            nulls,
+            present,
             ..
-        } => put_each(heads, folds, at, keys, |r| match nulls[r] {
+        } => put_each(heads, folds, at, keys, |r| match present[r] {
             0 => &[],
             _ => utf8_span(offsets, lengths, bytes, r),
         }),
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } if dictionary.as_entries().kind() == EntryKind::Bytes => {
             let entries = dictionary.as_entries();
-            put_each(heads, folds, at, keys, |r| match nulls[r] {
+            put_each(heads, folds, at, keys, |r| match present[r] {
                 0 => &[],
                 _ => entries
                     .bytes(ids[r] as usize)
@@ -468,23 +468,33 @@ fn gather(
 ) -> Result<(), Fault> {
     match (column, float) {
         (column, false) if text == TextKeys::Hashed && is_text(column) => {
-            fill(words, heads, column.nulls(), |r| text_word(column, r))
+            fill(words, heads, column.present(), |r| text_word(column, r))
         }
-        (&WcolColumn::I64 { values, nulls, .. }, false) => match values {
-            IntValues::I64(v) => fill(words, heads, nulls, |r| v[r] as u64),
-            IntValues::I32(v) => fill(words, heads, nulls, |r| i64::from(v[r]) as u64),
-            IntValues::Bools(v) => fill(words, heads, nulls, |r| u64::from(v[r])),
+        (
+            &WcolColumn::I64 {
+                values, present, ..
+            },
+            false,
+        ) => match values {
+            IntValues::I64(v) => fill(words, heads, present, |r| v[r] as u64),
+            IntValues::I32(v) => fill(words, heads, present, |r| i64::from(v[r]) as u64),
+            IntValues::Bools(v) => fill(words, heads, present, |r| u64::from(v[r])),
         },
-        (&WcolColumn::F64 { values, nulls, .. }, true) => match values {
-            FloatValues::F64(v) => fill(words, heads, nulls, |r| canonical(v[r]).to_bits()),
-            FloatValues::F32(v) => fill(words, heads, nulls, |r| {
+        (
+            &WcolColumn::F64 {
+                values, present, ..
+            },
+            true,
+        ) => match values {
+            FloatValues::F64(v) => fill(words, heads, present, |r| canonical(v[r]).to_bits()),
+            FloatValues::F32(v) => fill(words, heads, present, |r| {
                 canonical(f64::from(v[r])).to_bits()
             }),
         },
         (
             &WcolColumn::DictId {
                 ids,
-                nulls,
+                present,
                 dictionary,
                 ..
             },
@@ -495,7 +505,7 @@ fn gather(
                 (EntryKind::Int, false) | (EntryKind::Float, true) => {}
                 _ => return Err(Fault::Type(p)),
             }
-            fill(words, heads, nulls, |r| {
+            fill(words, heads, present, |r| {
                 match entries.get(ids[r] as usize) {
                     Some(Entry::Int(v)) => v as u64,
                     Some(Entry::Float(v)) => canonical(v).to_bits(),
@@ -509,12 +519,12 @@ fn gather(
     Ok(())
 }
 
-/// Write into `words` the `word` of each of `heads`' rows, or 0 where `nulls` says NULL.
+/// Write into `words` the `word` of each of `heads`' rows, or 0 where `present` says NULL.
 #[inline]
-fn fill(words: &mut [u64], heads: &[u32], nulls: &[u8], word: impl Fn(usize) -> u64) {
+fn fill(words: &mut [u64], heads: &[u32], present: &[u8], word: impl Fn(usize) -> u64) {
     for (w, &row) in words.iter_mut().zip(heads) {
         let row = row as usize;
-        *w = match nulls[row] {
+        *w = match present[row] {
             0 => 0,
             _ => word(row),
         };

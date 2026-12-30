@@ -10,7 +10,8 @@ use super::quantiles::has_quantile;
 use super::unnest::nests;
 use super::walk::{children, exprs, visit_mut};
 use super::{
-    Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, TableShape, Written,
+    is_with_schema, own_name, Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem,
+    Source, Stem, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -24,15 +25,17 @@ type Known<'t> = Vec<(Ident<'t>, Columns<'t>)>;
 struct Side<'a, 't> {
     name: Option<Ident<'a>>,
     columns: Columns<'t>,
-    /// Those of its columns that a USING joins to a side's before it, each with whose it is where
-    /// the query names it without a table.
+    /// Those of its columns that a USING joins, each with whose it is where the query names it
+    /// without a table.
     shared: Vec<(Ident<'a>, Owner<'a>)>,
 }
 
 /// Whose a column is that a USING joins.
 #[derive(Clone, Copy)]
 enum Owner<'a> {
-    /// The table's of this name, whose rows the JOIN keeps.
+    /// The side's own, whose rows the JOIN keeps.
+    Own,
+    /// The table's of this name, which is its `Own`.
     Table(Ident<'a>),
     /// Of a FULL JOIN, either side's: the one that is not NULL.
     Either,
@@ -47,6 +50,11 @@ impl<'a, 't> Side<'a, 't> {
         }
     }
 
+    /// Whether the query may call it `table`: one in a schema by its own name too.
+    fn is(&self, table: Ident<'_>) -> bool {
+        (self.name).is_some_and(|name| same_name(name, table) || same_name(own_name(name), table))
+    }
+
     fn has(&self, column: Ident<'_>) -> bool {
         has(self.columns.as_deref().unwrap_or_default(), column)
     }
@@ -56,10 +64,31 @@ impl<'a, 't> Side<'a, 't> {
         shared.find_map(|(own, owner)| same_name(*own, column).then_some(*owner))
     }
 
-    /// Whether it has `column`, and as its own where the query names it without a table.
-    fn owns(&self, column: Ident<'_>) -> bool {
-        self.has(column) && !matches!(self.owner(column), Some(Owner::Table(_)))
+    fn set_owner(&mut self, column: Ident<'a>, owner: Owner<'a>) {
+        self.shared.retain(|(own, _)| !same_name(*own, column));
+        self.shared.push((column, owner));
     }
+
+    /// Whether `column` is one that a FULL JOIN's USING joins.
+    fn is_either(&self, column: Ident<'_>) -> bool {
+        matches!(self.owner(column), Some(Owner::Either))
+    }
+
+    /// Whether it has `column`, or may, as its own where the query names it without a table.
+    fn may_own(&self, column: Ident<'_>) -> bool {
+        (self.columns.is_none() || self.has(column))
+            && !matches!(self.owner(column), Some(Owner::Table(_)))
+    }
+}
+
+/// The sides whose `column` may be where the query names it without a table: those that a USING
+/// joins by it, and only where there is none, any that has it.
+fn owners<'s, 'a, 't>(sides: &'s [Side<'a, 't>], column: Ident<'_>) -> Vec<&'s Side<'a, 't>> {
+    let mut owners: Vec<_> = sides.iter().filter(|side| side.may_own(column)).collect();
+    if owners.iter().any(|side| side.owner(column).is_some()) {
+        owners.retain(|side| side.owner(column).is_some());
+    }
+    owners
 }
 
 /// What a query's expressions may name columns of: its own sides, then the queries' around it.
@@ -192,35 +221,43 @@ fn selected<'s, 'a>(expr: &Expr<'a>, select: &'s [SelectItem<'a>]) -> Option<&'s
 
 /// Spells out each `t.*` of `query`, which reads `scope`, as the columns of `t`, and each `*` as
 /// those of every side, where the query's rewrites or its other clauses need to know them: of a
-/// JOIN, in a query with a subquery, or whose SELECT items it groups by or counts. Of one table,
-/// `t.*` is else the `*` it is. A star of a JOIN of a side whose columns are not known stays.
+/// JOIN or a VALUES, in a query with a subquery, or whose SELECT items it groups by or counts; and
+/// each that excludes some. Of one table, `t.*` is else the `*` it is. A star of a JOIN of a side
+/// whose columns are not known stays.
 fn spell_out<'a: 't, 't>(
     query: &mut Written<'a>,
     scope: &Scope<'_, 'a, 't>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
     let counted = |item: &OrderItem<'a>| matches!(item.expr, Expr::Int(_));
-    let told = scope.joined
+    // Their reader may rename them.
+    let written = matches!(&query.from.source, Source::Nested { query, .. }
+        if matches!(query.from.source, Source::Made(_)));
+    let told = written
+        || scope.joined
         || query.distinct
         || !query.group_by.is_empty()
         || query.order_by.iter().any(counted)
         || exprs(query).into_iter().any(holds_query);
     let mut select = Vec::with_capacity(query.select.len());
     for item in std::mem::take(&mut query.select) {
-        let columns = match item.expr {
-            Expr::Star if told => columns_of_all(scope, names)?,
-            Expr::Star => None,
-            Expr::StarOf(table) => {
-                let side = side_named(scope, table)?;
-                match told {
-                    true => columns_of(side, scope, names)?,
-                    false => None,
-                }
-            }
+        let (table, exclude): (_, &[_]) = match &item.expr {
+            Expr::Star => (None, &[]),
+            Expr::StarOf { table, exclude } => (*table, exclude),
             _ => {
                 select.push(item);
                 continue;
             }
+        };
+        let side = table.map(|table| side_named(scope, table)).transpose()?;
+        let all = || match side {
+            Some(side) => columns_of(side, scope, names),
+            None => columns_of_all(scope, names),
+        };
+        let columns = match exclude {
+            [] if told => all()?,
+            [] => None,
+            _ => Some(without(all()?, exclude)?),
         };
         match columns {
             Some(columns) => select.extend(columns),
@@ -235,13 +272,33 @@ fn spell_out<'a: 't, 't>(
     Ok(())
 }
 
+/// `columns`, those of a `*`, but for those named in `exclude`, each of which is one of them.
+fn without<'a>(
+    columns: Option<Vec<SelectItem<'a>>>,
+    exclude: &[Ident<'a>],
+) -> Result<Vec<SelectItem<'a>>, PlanError> {
+    let mut columns = columns.ok_or(PlanError::Unsupported(
+        "a * EXCLUDE of a table or query whose columns WCOL does not know apart",
+    ))?;
+    for &name in exclude {
+        let all = columns.len();
+        columns.retain(|item| item.name().is_none_or(|own| !same_name(own, name)));
+        if columns.len() == all {
+            return Err(PlanError::UnknownColumn(name.0.into()));
+        }
+    }
+    match columns.is_empty() {
+        true => Err(PlanError::Invalid("a * that EXCLUDE leaves no column")),
+        false => Ok(columns),
+    }
+}
+
 /// The side of `scope` named `table`, which no other has the name of.
 fn side_named<'s, 'a, 't>(
     scope: &'s Scope<'_, 'a, 't>,
     table: Ident<'_>,
 ) -> Result<&'s Side<'a, 't>, PlanError> {
-    let own = |side: &&Side<'a, 't>| side.name.is_some_and(|name| same_name(name, table));
-    let mut sides = scope.sides.iter().filter(own);
+    let mut sides = scope.sides.iter().filter(|side| side.is(table));
     match (sides.next(), sides.next()) {
         (Some(side), None) => Ok(side),
         (None, _) => Err(PlanError::UnknownTable(table.0.into())),
@@ -262,7 +319,7 @@ fn columns_of_all<'a: 't, 't>(
         };
         for mut item in columns {
             match item.name().and_then(|column| side.owner(column)) {
-                None => {}
+                None | Some(Owner::Own) => {}
                 Some(Owner::Table(table)) => {
                     let own = columns_of(side_named(scope, table)?, scope, names)?;
                     let same = |own: &SelectItem<'a>| match (own.name(), item.name()) {
@@ -388,6 +445,11 @@ fn sides<'a: 't, 't>(
 ) -> Result<Vec<Side<'a, 't>>, PlanError> {
     let side = match source {
         Source::OneRow => return Ok(Vec::new()),
+        Source::Made(made) => {
+            let columns = made.names().into_iter().map(|name| names.add(name));
+            let columns = columns.collect();
+            Side::new(alias, Some(columns))
+        }
         Source::Named(name) => {
             let columns = known.iter().rfind(|(own, _)| same_name(*own, *name));
             let columns = columns.and_then(|(_, columns)| columns.clone());
@@ -412,7 +474,7 @@ fn sides<'a: 't, 't>(
             let (left, right) = (&mut join.left, &mut join.right);
             for side in [&mut *left, &mut *right] {
                 if side.alias.is_none() && matches!(side.source, Source::Nested { .. }) {
-                    side.alias = Some(names.fresh("#u"));
+                    side.alias = Some(names.fresh(Stem::Unnamed));
                 }
             }
             let mut both = sides(&mut left.source, left.alias, known, outer, names)?;
@@ -460,26 +522,34 @@ fn joined_by<'a: 't, 't>(
     kind: JoinKind,
 ) -> Result<Expr<'a>, PlanError> {
     let (left, right) = sides.split_at_mut(left);
-    let table_of = |sides: &[Side<'a, 't>]| {
-        let mut owning = (sides.iter()).filter(|side| side.columns.is_none() || side.owns(column));
-        match (owning.next().and_then(|side| side.name), owning.next()) {
-            (Some(table), None) => Ok(table),
-            _ => Err(PlanError::Invalid(
-                "USING a column that not just one table on each side of its JOIN has",
-            )),
-        }
+    let table_of = |sides: &[Side<'a, 't>]| match owners(sides, column)[..] {
+        [Side {
+            name: Some(table), ..
+        }] => Ok(*table),
+        ref sides if sides.iter().any(|side| side.is_either(column)) => Err(
+            PlanError::Unsupported("USING a column that a FULL JOIN with USING before it joins by"),
+        ),
+        _ => Err(PlanError::Invalid(
+            "USING a column that not just one table on each side of its JOIN has",
+        )),
     };
     let tables = [table_of(left)?, table_of(right)?];
-    let owner = match kind {
-        JoinKind::Full => Owner::Either,
+    let (kept, joined) = match kind {
+        JoinKind::Full => (Owner::Either, Owner::Either),
         JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti => {
-            Owner::Table(tables[0])
+            (Owner::Own, Owner::Table(tables[0]))
         }
     };
-    // A USING within the right side may have made it another table's, whose it no longer is.
-    for side in right.iter_mut().filter(|side| side.has(column)) {
-        side.shared.retain(|(own, _)| !same_name(*own, column));
-        side.shared.push((column, owner));
+    let is = |side: &Side<'a, 't>, table| side.name.is_some_and(|name| same_name(name, table));
+    for side in left.iter_mut().filter(|side| is(side, tables[0])) {
+        side.set_owner(column, kept);
+    }
+    // What a USING within the right side made this table's is now the left one's too.
+    for side in right {
+        let was = matches!(side.owner(column), Some(Owner::Table(_)));
+        if was || is(side, tables[1]) {
+            side.set_owner(column, joined);
+        }
     }
     let [left, right] = tables.map(|table| Box::new(Expr::Qualified { table, column }));
     Ok(Expr::Compare {
@@ -527,6 +597,13 @@ impl<'a: 't, 't> Naming<'_, 'a, 't> {
                     }
                     false
                 }
+                Expr::Qualified { table, column } => {
+                    match called(self.scope, *table, *column) {
+                        Ok(name) => *table = name,
+                        Err(err) => named = Err(err),
+                    }
+                    false
+                }
                 Expr::Agg { arg, .. } if !aliases.is_empty() => {
                     named = self.name(arg, &[], false);
                     false
@@ -542,6 +619,35 @@ impl<'a: 't, 't> Naming<'_, 'a, 't> {
             }
         });
         named
+    }
+}
+
+/// What names the table that `column` is said to be of: the nearest that the query may call
+/// `table`, if either has a schema's name, and else `table`.
+fn called<'a>(
+    scope: &Scope<'_, 'a, '_>,
+    table: Ident<'a>,
+    column: Ident<'a>,
+) -> Result<Ident<'a>, PlanError> {
+    let mut next = Some(scope);
+    while let Some(scope) = next {
+        let mut names = (scope.sides.iter().filter(|side| side.is(table))).filter_map(|s| s.name);
+        let in_schema = |name: &Ident<'_>| is_with_schema(name.0);
+        match (names.next(), names.next()) {
+            (None, _) => next = scope.outer,
+            (Some(name), None) => return Ok(Some(name).filter(in_schema).unwrap_or(table)),
+            (Some(name), Some(other)) if in_schema(&name) || in_schema(&other) => {
+                return Err(PlanError::AmbiguousColumn {
+                    name: format!("{}.{}", table.0, column.0).into(),
+                    could_be: format!("of {} or {}", name.0, other.0).into(),
+                });
+            }
+            (Some(_), Some(_)) => return Ok(table),
+        }
+    }
+    match is_with_schema(table.0) {
+        true => Err(PlanError::UnknownTable(table.0.into())),
+        false => Ok(table),
     }
 }
 
@@ -578,11 +684,16 @@ fn side_of<'s, 'a, 't>(
     scope: &'s Scope<'_, 'a, 't>,
     column: Ident<'_>,
 ) -> Result<Option<&'s Side<'a, 't>>, PlanError> {
-    let mut sides = scope.sides.iter().filter(|side| side.owns(column));
-    let found = sides.next();
-    match sides.next() {
-        None => Ok(found),
-        Some(_) => Err(PlanError::Invalid(
+    match owners(&scope.sides, column)[..] {
+        [] => Ok(None),
+        [side] => Ok(Some(side)),
+        ref sides if sides.iter().any(|side| side.is_either(column)) => {
+            Err(PlanError::Unsupported(
+                "a column of a FULL JOIN with USING, named without its table: write \
+                 COALESCE(a.k, b.k)",
+            ))
+        }
+        _ => Err(PlanError::Invalid(
             "a column named without its table, which two tables the query reads have",
         )),
     }

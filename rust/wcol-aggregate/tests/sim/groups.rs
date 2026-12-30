@@ -9,7 +9,7 @@ use crate::oracle::{assert_same, assert_top, oracle, read_output, Summary};
 use crate::partials::{frames_of, PartialGroup, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::frame::DecodeError;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use wcol_aggregate::{frame, schema, Cut, Error, Widths};
 use wcol_data::wcs::{encode_frame, FRAME_END};
@@ -147,17 +147,17 @@ fn large_partials_split_into_many_frames_are_decoded() {
 fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
     let specs = vec![
         AggSpec {
-            kind: 0,
+            kind: AggKind::CountStar,
             column: u32::MAX,
             agg: Agg::Count,
         },
         AggSpec {
-            kind: 2,
+            kind: AggKind::Sum,
             column: 1,
             agg: Agg::SumInt,
         },
     ];
-    let schema = Schema::new(0, 0, 0, specs).unwrap();
+    let schema = Schema::new(&[], specs).unwrap();
     let mut end = vec![0; HEADER_BYTES];
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
     let empty_row = Summary::from([(vec![], vec![(0, None), (0, None)])]);

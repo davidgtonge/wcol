@@ -5,10 +5,8 @@ use crate::plan::csv::CsvFile;
 use crate::plan::job::{NamedObject, TableLocation};
 use crate::plan::job_plan::PlanRequest;
 use crate::plan::physical_plan::ParquetMetadataCatalog;
-use crate::plan::refusal::bad_input;
-#[cfg(feature = "csv")]
-use crate::plan::refusal::refused;
-use crate::plan::subquery::Sources;
+use crate::plan::refusal::{bad_input, refused};
+use crate::plan::sources::Sources;
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::catalog::Logical;
@@ -52,9 +50,15 @@ pub(super) fn job_tables(host: &PlanRequest) -> WcolResult<Sources> {
     };
     for (at, source) in request.sources().iter().enumerate() {
         let table = &source.table;
+        // They are of physical types alone, which typing a column leaves as it is.
+        let statistics = host.statistics.get(at).cloned().flatten();
         let read = match &source.location {
             TableLocation::Objects(objects) => typed_files(source, take(objects.len())?)?,
             TableLocation::Host { files } => typed_files(source, take(*files)?)?,
+            // A footer knows neither the rows an Iceberg table deleted nor its columns' ids.
+            TableLocation::Iceberg(_) if statistics.is_some() => {
+                return Err(format!("statistics of footers for the Iceberg table {table}").into());
+            }
             TableLocation::Iceberg(_) => {
                 let iceberg = iceberg
                     .next()
@@ -67,8 +71,6 @@ pub(super) fn job_tables(host: &PlanRequest) -> WcolResult<Sources> {
             }
         };
         let ids = object_ids(table, read.len());
-        // They are of physical types alone, which typing a column leaves as it is.
-        let statistics = host.statistics.get(at).cloned().flatten();
         if statistics
             .as_ref()
             .is_some_and(|known| !are_of(known, &read))
@@ -89,12 +91,22 @@ fn are_of(known: &ParquetMetadataCatalog, files: &[TableFile]) -> bool {
     rows.eq(files.iter().map(TableFile::rows))
 }
 
+/// What a table is called of which `file` is the only one, as any but a Parquet file is.
+fn alone(file: &TableFile) -> Option<&'static str> {
+    match file {
+        TableFile::Parquet(_) => None,
+        #[cfg(feature = "csv")]
+        TableFile::Csv(_) => Some("of CSV"),
+        #[cfg(feature = "native")]
+        TableFile::Held(_) => Some("in memory"),
+    }
+}
+
 /// `files`, all of `source`'s, with each column it types read as its type.
 fn typed_files(source: &NamedObject, files: &[TableFile]) -> WcolResult<Vec<TableFile>> {
-    #[cfg(feature = "csv")]
-    if files.len() > 1 && files.iter().any(|file| matches!(file, TableFile::Csv(_))) {
+    if let (2.., Some(kind)) = (files.len(), files.iter().find_map(alone)) {
         return Err(refused(format!(
-            "table {} has several files: a table of CSV has one",
+            "table {} has several files: a table {kind} has one",
             source.table
         )));
     }

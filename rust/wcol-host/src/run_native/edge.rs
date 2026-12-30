@@ -99,9 +99,7 @@ pub(super) struct Out {
     full: SyncSender<Item>,
     free: Receiver<Box<[u8]>>,
     waiting: Waiting,
-    /// The port holds no buffer: its buffers are published, or on their way back.
-    pub empty: bool,
-    pub stream: Stream,
+    pub sent: Sent,
 }
 
 /// A task's producer ends, in port order whatever order they were made in, as only
@@ -126,14 +124,17 @@ impl Outs {
     }
 }
 
-/// How far a producer's stream is.
+/// How much of its stream a producer has sent. Once it has sent anything, the stream ends with
+/// `End`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Stream {
-    /// Nothing was published: it would end `Absent`.
-    Unsent,
-    /// A buffer was published: it ends with `End`.
-    Sent,
-    /// Its end is sent.
+pub(super) enum Sent {
+    /// Nothing: its port holds the buffer it started with, and it would end `Absent`.
+    Nothing,
+    /// What it wrote before the buffer its port holds.
+    Some,
+    /// All it wrote: its port holds no buffer, as each is published or on its way back.
+    All,
+    /// Its end.
     Ended,
 }
 
@@ -249,8 +250,7 @@ impl Out {
             full,
             free,
             waiting,
-            empty: false,
-            stream: Stream::Unsent,
+            sent: Sent::Nothing,
         }
     }
 
@@ -264,21 +264,21 @@ impl Out {
         let took = published.is_some();
         if let Some((buf, len)) = published {
             send(&self.full, Item::Published(buf, len), self.to.gone())?;
-            (self.stream, self.empty) = (Stream::Sent, true);
+            self.sent = Sent::All;
             (moved.any, moved.wake) = (true, true);
             moved.carried = len;
         }
-        let end = match self.stream {
-            Stream::Unsent => Some(Item::Absent),
-            Stream::Sent => Some(Item::End),
-            Stream::Ended => None,
+        let end = match self.sent {
+            Sent::Nothing => Some(Item::Absent),
+            Sent::Some | Sent::All => Some(Item::End),
+            Sent::Ended => None,
         };
         if let Some(end) = end.filter(|_| session.output_done(self.port) == 1) {
             send(&self.full, end, self.to.gone())?;
-            self.stream = Stream::Ended;
+            self.sent = Sent::Ended;
             (moved.any, moved.wake) = (true, true);
         }
-        if self.empty && self.stream != Stream::Ended {
+        if self.sent == Sent::All {
             // A port with news that published nothing and has not ended is one its task would
             // write.
             let buf = match receive(&self.free, self.to.gone())? {
@@ -290,7 +290,7 @@ impl Out {
             };
             if let Some(buf) = buf {
                 session.output_give(self.port, buf)?;
-                (self.empty, moved.any) = (false, true);
+                (self.sent, moved.any) = (Sent::Some, true);
             }
         }
         Ok(moved)

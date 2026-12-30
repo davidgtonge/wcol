@@ -1,7 +1,7 @@
 //! The filters a query puts on one table's rows wherever it reads them.
 
 use super::filter::{collect_filter, terms};
-use super::{settled, Column, Columns};
+use super::{round_beside_singles, settled, Column, Columns};
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::walk::visit_mut;
 use crate::plan::sql_parser::{Expr, Ident, JoinKind, Query, Reads};
@@ -35,7 +35,7 @@ pub fn read_filters<'a>(
                 query.where_.iter().flat_map(terms).cloned().collect(),
             )];
         }
-        Reads::Table(_) => return Vec::new(),
+        Reads::Table(_) | Reads::Made(_) => return Vec::new(),
         Reads::Join(join) => join,
     };
     let sides = (0..2).filter(|&at| same_name(join.sides[at].0, table));
@@ -50,7 +50,9 @@ pub fn read_filters<'a>(
         let conditions = kept.into_iter().chain(paired).flatten();
         let own = conditions.flat_map(terms).filter_map(|term| {
             let mut term = term.clone();
-            own_columns(&mut term, join.sides[at].1).then_some(term)
+            let own = own_columns(&mut term, join.sides[at].1);
+            visit_mut(&mut term, &mut round_beside_singles(columns));
+            own.then_some(term)
         });
         planned(own.collect())
     };

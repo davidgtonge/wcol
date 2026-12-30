@@ -180,20 +180,25 @@ fn the_read_window_holds_what_the_scan_reads_and_no_more() {
             (1 << 41, 1),
         ],
     );
-    let fit = |columns: &[usize], window, read_bytes, gap| {
-        fit_reads(&footer, columns, window, read_bytes, gap).unwrap()
+    let fit = |footer: &Footer, columns: &[usize], (buffers, read_bytes), gap| {
+        let most = ReadWindow {
+            buffers,
+            read_bytes,
+        };
+        let fit = fit_reads(footer, columns, most, gap).unwrap();
+        (fit.buffers, fit.read_bytes)
     };
     // One read of each row group's 200 bytes: two buffers of 200, not eight of 2 MiB.
-    assert_eq!(fit(&[0, 1], 8, 2 << 20, 0), (2, 200));
+    assert_eq!(fit(&footer, &[0, 1], (8, 2 << 20), 0), (2, 200));
     // Reads cut at 64 bytes take four a row group, so the window keeps its eight buffers.
-    assert_eq!(fit(&[0, 1], 8, 64, 0), (8, 64));
-    assert_eq!(fit(&[0, 1], 4, 64, 0), (4, 64));
+    assert_eq!(fit(&footer, &[0, 1], (8, 64), 0), (8, 64));
+    assert_eq!(fit(&footer, &[0, 1], (4, 64), 0), (4, 64));
     // One column: a chunk a row group.
-    assert_eq!(fit(&[1], 8, 2 << 20, 0), (2, 100));
-    assert_eq!(fit(&[], 8, 2 << 20, 0), (1, 1));
+    assert_eq!(fit(&footer, &[1], (8, 2 << 20), 0), (2, 100));
+    assert_eq!(fit(&footer, &[], (8, 2 << 20), 0), (1, 1));
     // Chunks 10 bytes apart join only within the gap allowed.
     let gapped = placed(&[1], &[(4, 100), (114, 100)]);
-    let fit = |gap| fit_reads(&gapped, &[0, 1], 8, 2 << 20, gap).unwrap();
+    let fit = |gap| fit(&gapped, &[0, 1], (8, 2 << 20), gap);
     assert_eq!(fit(9), (2, 100));
     assert_eq!(fit(10), (1, 210));
 }

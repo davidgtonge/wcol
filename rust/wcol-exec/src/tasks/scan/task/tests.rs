@@ -1,7 +1,9 @@
 use super::memory::fused_bytes;
 use super::*;
 use crate::program::row_id::{row_id, RowPosition};
-use crate::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
+use crate::program::types::{
+    AggExpr, AggKind, KeyOrder, Rank, SortKey, SortTarget, Window, WindowFunction,
+};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
@@ -18,7 +20,7 @@ use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Grant, Room};
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
@@ -66,11 +68,7 @@ fn rows(send: RowSend) -> ScanOutput {
 
 /// `COUNT(*)` by `group_by`, to `partitions` reducers.
 fn count_by(group_by: Vec<u32>, partitions: u32) -> ScanOutput {
-    let count = AggExpr {
-        kind: AggKind::CountStar,
-        column: None,
-        offset: 0,
-    };
+    let count = AggExpr::CountStar;
     ScanOutput::Combine(vec![Combine {
         group_by,
         aggregates: vec![count],
@@ -497,13 +495,9 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
     let columns = [0, 1, 2].map(|column| WcolColumn::I64 {
         column,
         values: IntValues::I64(&values),
-        nulls: &present,
+        present: &present,
     });
-    let batch = WcolBatch {
-        row_count: values.len(),
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(values.len(), 0, &columns).unwrap();
     output.take(&batch, None).unwrap();
     let room = (output.views.as_ptr(), output.views.capacity());
     assert!(room.1 >= 2, "the first batch built two views there");
@@ -513,12 +507,45 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
     }
 }
 
+/// A scan under a rank's limit sends each batch's rows within it, and ranks no more batches once
+/// one has few past it.
+#[test]
+fn a_rank_s_limit_drops_rows_until_a_batch_has_few_past_it() {
+    let first = Window {
+        column: 9,
+        function: WindowFunction::Rank {
+            rank: Rank::RowNumber,
+            at_most: Some(1),
+        },
+        partition: vec![0],
+        order: Vec::new(),
+    };
+    let rows = Rows {
+        columns: vec![0, 2],
+        keep: Keep::First(first),
+        send: RowSend::Coordinator,
+    };
+    let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
+    // Rows in partitions of four, which it leaves one of; of two; and each in its own.
+    for (rows_each, goes_on) in [(4, true), (2, true), (1, false)] {
+        let values: Vec<i64> = (0..64).map(|row| row / rows_each).collect();
+        let present = vec![1u8; values.len()];
+        let columns = [0, 2].map(|column| WcolColumn::I64 {
+            column,
+            values: IntValues::I64(&values),
+            present: &present,
+        });
+        let batch = WcolBatch::new(values.len(), 0, &columns).unwrap();
+        output.take(&batch, None).unwrap();
+        assert_eq!(matches!(output.kept, Kept::First(_)), goes_on);
+    }
+}
+
 /// A top-k whose rows outgrow its room asks its host for more and holds the batch until the
 /// host answers; granted, it goes on in the batch from the row it stopped at, by the residual
 /// filter's mask of it, and refused, it fails.
 #[test]
 fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
-    use crate::transport::spill::decode_grow;
     let ScanOutput::Rows(rows) = top_k(3) else {
         unreachable!("a top-k is a rows output")
     };
@@ -527,13 +554,9 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
     let columns = [0, 1, 2].map(|column| WcolColumn::I64 {
         column,
         values: IntValues::I64(&values),
-        nulls: &present,
+        present: &present,
     });
-    let batch = WcolBatch {
-        row_count: values.len(),
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(values.len(), 0, &columns).unwrap();
     // Rows of values 0 to 9 pass the residual filter: the batch's last ten.
     let mut residual = SelectionMask::with_rows(values.len());
     (54..64).for_each(|row| residual.set_selected(row, true));
@@ -542,7 +565,7 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
         let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
         output.room = Room::new(0);
         output.take(&batch, residual).unwrap();
-        let plan = decode_grow(output.growing().expect("the first row asks")).unwrap();
+        let plan = output.growing().expect("the first row asks");
         assert!(plan.extra_bytes > 0);
         assert!(output.holding());
         if !granted {
@@ -575,7 +598,6 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
 /// it copies the batch, and refused, it fails. A batch that fits the room is copied at once.
 #[test]
 fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
-    use crate::transport::spill::decode_grow;
     let ScanOutput::Rows(rows) = rows(RowSend::Coordinator) else {
         unreachable!("a rows output")
     };
@@ -590,23 +612,19 @@ fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
             offsets: &starts,
             lengths: Some(&lengths),
             bytes: page,
-            nulls: &present,
+            present: &present,
         },
         WcolColumn::I64 {
             column: 2,
             values: IntValues::I64(&numbers),
-            nulls: &present,
+            present: &present,
         },
     ];
-    let batch = WcolBatch {
-        row_count: 2,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(2, 0, &columns).unwrap();
     for granted in [true, false] {
         let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
         output.take(&batch, None).unwrap();
-        let plan = decode_grow(output.growing().expect("its text asks")).unwrap();
+        let plan = output.growing().expect("its text asks");
         assert!(plan.extra_bytes >= 12, "{plan:?}");
         assert!(output.holding());
         assert_eq!(output.sink.pending_port(), None, "nothing is copied yet");
@@ -670,7 +688,6 @@ fn numbers(names: &[&str]) -> Vec<CatalogColumn> {
         .iter()
         .map(|name| CatalogColumn {
             name: (*name).into(),
-            kind: ColumnKind::Number,
             physical: INT64,
             type_length: 0,
             logical: wcol_data::catalog::Logical::None,
@@ -679,14 +696,6 @@ fn numbers(names: &[&str]) -> Vec<CatalogColumn> {
             null_free: false,
         })
         .collect()
-}
-
-fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
-    }
 }
 
 fn computation(
@@ -743,25 +752,21 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&g),
-            nulls: &present,
+            present: &present,
         },
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I64(&v),
-            nulls: &present,
+            present: &present,
         },
     ];
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let selection = SelectionMask::all(n);
-    let ordinary = |bytes| computation(vec![0], vec![agg(AggKind::CountStar, None)], 2, bytes);
+    let ordinary = |bytes| computation(vec![0], vec![AggExpr::CountStar], 2, bytes);
     let distinct = |bytes| {
         computation(
             vec![0],
-            vec![agg(AggKind::CountDistinct, Some(1))],
+            vec![AggExpr::of(AggKind::CountDistinct, 1)],
             2,
             bytes,
         )
@@ -809,10 +814,9 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
         "a small table flushes mid-batch and resumes: {small_takes} takes"
     );
 
-    let ord_schema =
-        crate::tasks::reduce::schema(&[0], &[agg(AggKind::CountStar, None)], &catalog).unwrap();
+    let ord_schema = crate::tasks::reduce::schema(&[0], &[AggExpr::CountStar], &catalog).unwrap();
     let dist_schema =
-        crate::tasks::reduce::schema(&[0], &[agg(AggKind::CountDistinct, Some(1))], &catalog)
+        crate::tasks::reduce::schema(&[0], &[AggExpr::of(AggKind::CountDistinct, 1)], &catalog)
             .unwrap();
     let counts = |frames: &[Vec<u8>],
                   schema: &wcol_aggregate::schema::Schema,
@@ -847,7 +851,6 @@ fn a_text_min_too_long_to_hold_is_refused() {
     let mut catalog = numbers(&["g"]);
     catalog.push(CatalogColumn {
         name: "s".into(),
-        kind: ColumnKind::Text,
         physical: PhysicalType::ByteArray,
         type_length: 0,
         max_def: 1,
@@ -861,22 +864,18 @@ fn a_text_min_too_long_to_hold_is_refused() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&g),
-            nulls: &present,
+            present: &present,
         },
         WcolColumn::Utf8 {
             column: 1,
             offsets: &offsets,
             lengths: None,
             bytes: &long,
-            nulls: &present,
+            present: &present,
         },
     ];
-    let batch = WcolBatch {
-        row_count: 1,
-        dict_scope: 0,
-        columns: &columns,
-    };
-    let min = computation(vec![0], vec![agg(AggKind::Min, Some(1))], 1, 4 << 20);
+    let batch = WcolBatch::new(1, 0, &columns).unwrap();
+    let min = computation(vec![0], vec![AggExpr::of(AggKind::Min, 1)], 1, 4 << 20);
     let mut combines = Combines::open(&[min], &catalog, SLOT, 1).unwrap();
     let error = combines.begin(&batch, None).unwrap_err();
     assert!(error.as_str().contains("never cut"), "{error}");

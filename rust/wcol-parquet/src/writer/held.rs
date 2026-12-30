@@ -3,7 +3,7 @@
 use compact_parquet_thrift::encode::ColumnValues;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{DictEntries, Entry, WcolColumn};
+use wcol_data::{DictEntries, Entries, Entry, WcolColumn};
 
 use super::{has_value, ParquetSinkColumn, Selected, BYTE_ARRAY_OVERHEAD};
 
@@ -51,6 +51,30 @@ impl Held {
         }
     }
 
+    /// Hold the rows' values themselves in place of their dictionary's ids.
+    pub(super) fn make_plain(&mut self, schema: &ParquetSinkColumn) -> WcolResult<()> {
+        if let HeldValues::Ids { dictionary, ids } = &self.values {
+            let mut values = Values::new(schema.physical);
+            values.extend_coded(schema, dictionary.as_entries(), ids.iter().copied())?;
+            self.values = HeldValues::Plain(values);
+        }
+        Ok(())
+    }
+
+    /// Bytes that byte arrays the rows' ids index would take as plain values, with their
+    /// overhead; 0 for plain rows and any other values.
+    pub(super) fn coded_bytes(&self) -> usize {
+        let HeldValues::Ids { dictionary, ids } = &self.values else {
+            return 0;
+        };
+        let entries = dictionary.as_entries();
+        let bytes = ids.iter().map(|&id| match entries.get(id as usize) {
+            Some(Entry::Bytes(value)) => value.len() + BYTE_ARRAY_OVERHEAD,
+            _ => 0,
+        });
+        bytes.sum()
+    }
+
     /// Bytes the rows' byte arrays take, with their overhead; 0 for ids and any other values.
     pub(super) fn value_bytes(&self) -> usize {
         match &self.values {
@@ -61,7 +85,8 @@ impl Held {
         }
     }
 
-    /// Append `column`'s rows `rows`, plain or ids as the rows held are.
+    /// Append `column`'s rows `rows`, plain or ids as the rows held are: ids' own values where
+    /// those are plain.
     pub(super) fn extend(
         &mut self,
         schema: &ParquetSinkColumn,
@@ -70,16 +95,16 @@ impl Held {
     ) -> WcolResult<()> {
         let at = self.rows;
         self.rows += rows.len();
-        let nulls = column.nulls();
+        let present = column.present();
         if schema.optional {
             self.present.resize(self.rows.div_ceil(8), 0);
             for (at, row) in (at..).zip(rows) {
-                self.present[at / 8] |= u8::from(has_value(nulls, row)) << (at % 8);
+                self.present[at / 8] |= u8::from(has_value(present, row)) << (at % 8);
             }
-        } else if rows.into_iter().any(|row| !has_value(nulls, row)) {
+        } else if rows.into_iter().any(|row| !has_value(present, row)) {
             return Err(schema.null_in_required());
         }
-        let rows = rows.filter(|&row| has_value(nulls, row));
+        let rows = rows.filter(|&row| has_value(present, row));
         match (&mut self.values, column) {
             (HeldValues::Plain(values), WcolColumn::I64 { values: from, .. }) => {
                 values.extend(schema, rows.map(|row| Entry::Int(from.get(row))))
@@ -94,8 +119,14 @@ impl Held {
                 ids.extend(rows.map(|row| from[row]));
                 Ok(())
             }
-            (HeldValues::Plain(_), WcolColumn::DictId { .. }) | (HeldValues::Ids { .. }, _) => {
-                Err("a row group holds plain values and ids of one column".into())
+            (
+                HeldValues::Plain(values),
+                WcolColumn::DictId {
+                    ids, dictionary, ..
+                },
+            ) => values.extend_coded(schema, dictionary.as_entries(), rows.map(|row| ids[row])),
+            (HeldValues::Ids { .. }, _) => {
+                Err("a row group holds ids of a column whose values are plain".into())
             }
         }
     }
@@ -248,6 +279,25 @@ impl Values {
                 Ok(())
             }),
         }
+    }
+
+    /// Append the entries of `entries` that `ids` index.
+    fn extend_coded(
+        &mut self,
+        schema: &ParquetSinkColumn,
+        entries: Entries<'_>,
+        ids: impl Iterator<Item = u32>,
+    ) -> WcolResult<()> {
+        let mut known = true;
+        let found = ids.map_while(|id| {
+            let entry = entries.get(id as usize);
+            known = entry.is_some();
+            entry
+        });
+        self.extend(schema, found)?;
+        known
+            .then_some(())
+            .ok_or_else(|| "dictionary id out of range".into())
     }
 
     pub(super) fn len(&self) -> usize {

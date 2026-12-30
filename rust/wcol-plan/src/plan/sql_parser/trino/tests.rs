@@ -46,15 +46,37 @@ fn reads_what_means_the_same_as_it_is() {
         "SELECT a.id AS id FROM t a LEFT JOIN t b ON a.id = b.id WHERE b.url IS NULL",
         "SELECT id, ROW_NUMBER() OVER (PARTITION BY url ORDER BY at) AS r FROM t",
         "SELECT CASE id WHEN 1 THEN 'one' ELSE url END AS name FROM t",
+        "SELECT id IS DISTINCT FROM 1.5 AS a FROM t WHERE url IS NOT DISTINCT FROM 'x'",
         "SELECT round(price, 2) AS r, round(id) AS i, concat_ws('-', url, url) AS c FROM t",
         "SELECT CAST('2020-01-01 10:00:00.123' AS TIMESTAMP) AS a FROM t",
+        "SELECT 1 AS a, 'x' AS b, DATE '2024-01-01' AS c WHERE 1 < 2",
+        // Numbers, though of dates.
+        "SELECT SUM(CASE WHEN day > DATE '2020-01-01' THEN 1 END) - \
+         MAX(CASE WHEN day IS NULL THEN 1 END) AS a FROM t",
+        "SELECT a - b AS c FROM (SELECT extract('year', day) AS a, COUNT(day) AS b FROM t \
+         GROUP BY 1) AS s",
+        "SELECT CASE WHEN day > DATE '2020-01-01' THEN 1 ELSE 2 END - 1 AS a FROM t",
+        "SELECT extract('day', day) + 1 AS a, coalesce(id, length(url)) - 1 AS b, \
+         row_number() OVER (PARTITION BY day ORDER BY id) - 1 AS c FROM t",
     ] {
         means(sql, sql);
     }
 }
 
 #[test]
+fn reads_a_named_window_as_the_one_written() {
+    means(
+        "SELECT id, RANK() OVER w AS r FROM t WINDOW w AS (PARTITION BY url ORDER BY at)",
+        "SELECT id, RANK() OVER (PARTITION BY url ORDER BY at) AS r FROM t",
+    );
+}
+
+#[test]
 fn reads_trinos_names() {
+    means(
+        "SELECT CAST(extract('day', day) AS bigint) + 1 AS a FROM t",
+        "SELECT CAST(round(extract('day', day)) AS bigint) + 1 AS a FROM t",
+    );
     for (sql, expected) in [
         ("day_of_week(at)", "extract('isodow', at)"),
         ("EXTRACT(DOW FROM at)", "extract('isodow', at)"),
@@ -67,6 +89,9 @@ fn reads_trinos_names() {
         ("date(at)", "CAST(at AS date)"),
         ("mod(id, 10)", "id % 10"),
         ("approx_distinct(url)", "APPROX_COUNT_DISTINCT(url)"),
+        ("arbitrary(url)", "ANY_VALUE(url)"),
+        ("count_if(id > 1)", "COUNT(CASE WHEN id > 1 THEN 1 END)"),
+        ("bool_or(id > 1)", "BOOL_OR(id > 1)"),
         ("date_trunc('hour', at)", "date_trunc('hour', at)"),
         ("trim(url, 'x')", "trim(url, 'x')"),
         (
@@ -159,6 +184,15 @@ fn a_cast_to_an_integer_rounds_a_tie_away_from_zero() {
     );
 }
 
+/// A `||` takes no date or time, whose text there is another; of a text or an integer it is the cast.
+#[test]
+fn a_cast_to_varchar_is_of_a_text_or_an_integer() {
+    means(
+        "SELECT CAST(id AS VARCHAR) AS c FROM t",
+        "SELECT CAST(id || '' AS VARCHAR) AS c FROM t",
+    );
+}
+
 #[test]
 fn names_columns_by_their_places() {
     for (sql, expected) in [
@@ -181,29 +215,58 @@ fn names_columns_by_their_places() {
 
 #[test]
 fn a_cast_names_its_type_as_trino_does() {
-    for to in [
-        "float8",
-        "int4",
-        "text",
-        "datetime",
-        "timestamptz",
-        "TIMESTAMP WITH TIME ZONE",
-    ] {
+    for to in ["float8", "int4", "text", "datetime", "DECIMAL(10, 2)"] {
         let sql = format!("SELECT CAST('2020-01-01' AS {to}) AS c FROM t");
-        let why = "a cast but to INTEGER, BIGINT, DOUBLE, VARCHAR, DATE or TIMESTAMP";
+        let why = "a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP";
         assert_eq!(refused(&sql, &COLUMNS), Err(why), "{to}");
     }
+    let sql = "SELECT CAST('2020-01-01' AS TIMESTAMP WITH TIME ZONE) AS c FROM t";
+    let why = "a TIMESTAMP with a time zone, there of milliseconds";
+    assert_eq!(refused(sql, &COLUMNS), Err(why));
 }
 
 #[test]
 fn says_what_may_differ() {
     for (sql, why) in [
+        (
+            "SELECT FIRST_VALUE(id IGNORE NULLS) OVER (ORDER BY id) AS h FROM t",
+            "IGNORE NULLS inside a call",
+        ),
         ("SELECT id / 2 AS h FROM t", "a division"),
         ("SELECT price / id AS h FROM t", "a division"),
         ("SELECT SUM(id) / 0 AS h FROM t", "a division"),
         ("SELECT id % id AS h FROM t", "a remainder"),
         ("SELECT id * 1.1 AS x FROM t", "decimals"),
+        ("SELECT DATE '2020-01-02' - 7 AS x FROM t", "a DATE"),
+        // There neither is a number added to a DATE.
+        ("SELECT day + 1 AS x FROM t", "a DATE"),
+        ("SELECT MAX(day) - 1 AS x FROM t", "a DATE"),
+        ("SELECT date_trunc('month', day) - 1 AS x FROM t", "a DATE"),
+        ("SELECT greatest(day, day) - 1 AS x FROM t", "may be a DATE"),
+        (
+            "SELECT lag(day) OVER (ORDER BY id) + 1 AS x FROM t",
+            "may be a DATE",
+        ),
+        (
+            "SELECT 1 + a AS x FROM (SELECT MAX(day) AS a FROM t) AS s",
+            "may be a DATE",
+        ),
+        // There the days between two DATEs are an INTERVAL.
+        ("SELECT day - day AS x FROM t", "a DATE"),
+        ("SELECT MAX(day) - MIN(day) AS x FROM t", "a DATE"),
+        (
+            "SELECT coalesce(day, day) - CASE WHEN id > 1 THEN day END AS x FROM t",
+            "may be a DATE",
+        ),
+        (
+            "SELECT a - b AS x FROM (SELECT day AS a, date(at) AS b FROM t) AS s",
+            "may be a DATE",
+        ),
         ("SELECT id FROM t WHERE price > 5", "comparison of doubles"),
+        (
+            "SELECT id FROM t WHERE price IS DISTINCT FROM 5",
+            "comparison of doubles",
+        ),
         ("SELECT MAX(price) AS m FROM t", "greatest of doubles"),
         ("SELECT EXTRACT(EPOCH FROM at) AS d FROM t", "a function"),
         ("SELECT APPROX_COUNT_DISTINCT(id) AS n FROM t", "a function"),
@@ -232,6 +295,7 @@ fn says_what_may_differ() {
             "of a subquery",
         ),
         ("SELECT regexp_split(url, 'x') AS r FROM t", "a function"),
+        ("SELECT md5(url) AS h FROM t", "MD5(text) runs"),
         ("SELECT TRIM(url, url) AS c FROM t", "a function"),
         ("SELECT date_diff('dow', at, at) AS d FROM t", "a function"),
         ("SELECT date_sub('day', at, at) AS d FROM t", "a function"),
@@ -268,6 +332,10 @@ fn says_what_may_differ() {
         (
             "SELECT n AS n, id AS n FROM (SELECT COUNT(*) AS n FROM t) AS s",
             "an alias",
+        ),
+        (
+            "SELECT DISTINCT ON (url) id FROM t ORDER BY url, id",
+            "QUALIFY",
         ),
         ("SELECT id FROM t semi JOIN t b ON t.id = b.id", "SEMI"),
         ("SELECT id FROM t UNION SELECT id FROM t", "set operation"),

@@ -8,9 +8,9 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
-use wcol_parquet::column::Shortage;
-use wcol_parquet::schedule::Op;
-use wcol_parquet::{growth_budgets, reservation, Action, Budgets, Event, Fusion, Scanner};
+use wcol_parquet::{
+    growth_budgets, reservation, Action, Budgets, Event, Fusion, Op, Scanner, Shortage,
+};
 
 use super::claims::{Claims, More};
 use super::scan_memory::ScanMemory;
@@ -18,7 +18,7 @@ use super::scan_memory::ScanMemory;
 use crate::program::types::READ_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{describe, scan_config, source_offset, Dictionaries};
-use crate::transport::spill::Grant;
+use crate::transport::spill::{Grant, GrowPlan};
 use wcol_data::error::WcolResult;
 use wcol_data::{WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
@@ -26,7 +26,7 @@ use wcol_predicate::Predicate;
 use super::program::{RowGroups, ScanProgram};
 
 use lending::{begin, lend, Lending, RowIds};
-use room::ScannerRoom;
+use room::{past_footer, ScannerRoom};
 pub use skipping::skipping_bytes;
 use skipping::Skipping;
 
@@ -275,7 +275,7 @@ impl ParquetScan {
             Action::Batch(batch) => {
                 begin(&batch, &mut self.lending)?;
                 let selection = batch.selection();
-                Ok(Next::Rows(lend(batch, &self.lending, views), selection))
+                Ok(Next::Rows(lend(batch, &self.lending, views)?, selection))
             }
             Action::NeedRowGroups { room } => {
                 self.asked = Some(room);
@@ -308,15 +308,18 @@ impl ParquetScan {
             Action::Done => Ok(Next::Done),
             Action::NeedRoom(need) => match self.room.ask(need) {
                 true => Ok(Next::Grow),
-                false => Err(describe(need.into(), &self.names, &self.lending.row_groups)),
+                false => {
+                    let lacks = describe(need.into(), &self.names, &self.lending.row_groups);
+                    Err(past_footer(lacks))
+                }
             },
             Action::Failed(error) => Err(describe(error, &self.names, &self.lending.row_groups)),
         }
     }
 
-    /// The growth the scanner's pages or dictionaries wait on the host for, encoded
+    /// The growth the scanner's pages or dictionaries wait on the host for
     /// ([`crate::transport::spill`]).
-    pub fn growth(&self) -> Option<&[u8]> {
+    pub fn growth(&self) -> Option<GrowPlan> {
         self.room.asking()
     }
 
@@ -342,7 +345,7 @@ impl ParquetScan {
             return Ok(None);
         };
         let selection = batch.selection();
-        Ok(Some((lend(batch, &self.lending, views), selection)))
+        Ok(Some((lend(batch, &self.lending, views)?, selection)))
     }
 
     fn answer(&self) -> Option<Answer> {

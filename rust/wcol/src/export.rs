@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_plan::plan::job::{Dialect, ExportTo, Job, JobRequest, PlannerHints};
-use wcol_plan::plan::job_plan::{self, plan_next, JobPlan, ParquetGraph, PlanRequest};
+use wcol_plan::plan::job::{Dialect, ExportFiles, ExportTo, Job, JobRequest, PlannerHints};
+use wcol_plan::plan::job_plan::{self, plan_next_within, JobPlan, ParquetGraph, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
@@ -34,6 +34,7 @@ use wcol_host::file_at::{storage_failed, write_next};
 /// batches' room from the start (`parquet_sink_bytes`), so they decide how little memory a wide
 /// export runs in. One thread exports ClickBench's 105 columns from Parquet within 320 MiB, most
 /// of it the reader's.
+#[doc(hidden)]
 pub const BATCH_ROWS: u32 = 8192;
 
 /// Where an export goes: a name that nothing has yet.
@@ -82,6 +83,7 @@ const ROW_GROUP_ROWS: u32 = 122_880;
 /// The job that exports `sql` over `tables` to `target`, in row groups of at most `row_group_rows`,
 /// or as large as DuckDB's: as [`json_job`](crate::native_job::json_job) asks for one that answers
 /// in JSON.
+#[doc(hidden)]
 pub fn parquet_job(
     tables: &[NativeTable<'_>],
     sql: &str,
@@ -89,13 +91,16 @@ pub fn parquet_job(
     row_group_rows: Option<NonZeroU32>,
     hints: PlannerHints,
 ) -> Job {
-    let (layout, partition_by, file_bytes) = match target {
-        Target::File(_) => (OutputLayout::SingleFile, Vec::new(), None),
+    let (files, file_bytes) = match target {
+        Target::File(_) => (ExportFiles::Single, None),
         Target::Folder {
             partition_by,
             file_bytes,
             ..
-        } => (OutputLayout::Partitioned, partition_by.clone(), *file_bytes),
+        } => match partition_by.is_empty() {
+            true => (ExportFiles::Partitioned, *file_bytes),
+            false => (ExportFiles::By(partition_by.clone()), *file_bytes),
+        },
     };
     Job {
         request: JobRequest::Parquet {
@@ -103,13 +108,14 @@ pub fn parquet_job(
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: Some(sql.into()),
             to: ExportTo::Host,
-            partition_by,
-            layout: Some(layout),
+            files,
             // The planner takes as many scans as files of this size need. One byte needs them all.
             target_file_bytes: file_bytes.map_or(1, NonZeroU64::get),
             target_row_group_rows: row_group_rows.map_or(ROW_GROUP_ROWS, NonZeroU32::get),
         },
         dialect: Dialect::default(),
+        home: Vec::new(),
+        now: None,
         hints,
     }
 }
@@ -383,11 +389,13 @@ impl Written {
     }
 }
 
-/// An export's end: what it wrote, and the tasks its graphs ran.
+/// An export's end: what it wrote, and the tasks its graphs ran, at most `most_tasks` a stage in
+/// the one with the least room, if any had too little for more.
 #[derive(Clone, Copy, Debug)]
 pub struct Exported {
     pub written: Written,
     pub tasks: usize,
+    pub most_tasks: Option<u32>,
 }
 
 /// An export all of whose files are whole, and that has yet to get its target's name.
@@ -409,6 +417,7 @@ impl Whole {
 ///
 /// [`Query::export`]: crate::query::Query::export
 #[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub fn run_export(
     on: &Runner,
     request: &PlanRequest,
@@ -428,7 +437,8 @@ pub(crate) fn write_export(
 ) -> WcolResult<Whole> {
     let steps = run_steps(
         job,
-        |steps| plan_next(request, steps),
+        |steps, most_tasks| plan_next_within(request, steps, most_tasks),
+        |job| on.check(job),
         |exec, tables| on.run_graph(exec, tables),
     )?;
     let JobPlan::Parquet(job_plan::Stage::Last, ParquetGraph { exec, .. }) =
@@ -469,8 +479,13 @@ pub(crate) fn write_export(
     };
     let ran: usize = steps.graphs.iter().map(|graph| graph.kinds.len()).sum();
     let tasks = ran + graph.tasks.len();
+    let limits = (steps.graphs.iter().filter_map(|graph| graph.most_tasks)).chain(steps.most_tasks);
     Ok(Whole {
         to,
-        exported: Exported { written, tasks },
+        exported: Exported {
+            written,
+            tasks,
+            most_tasks: limits.min(),
+        },
     })
 }

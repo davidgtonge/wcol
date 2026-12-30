@@ -14,7 +14,7 @@ use wcol_exec::program::result_columns::{encode_result_columns, ResultColumn};
 use wcol_parquet::Plan;
 
 /// Execution graph wire plus its result-column trailer.
-pub fn encode_graph_with_columns(
+fn encode_graph_with_columns(
     exec: &ExecutionPlan,
     columns: &[ResultColumn],
 ) -> WcolResult<Vec<u8>> {
@@ -51,7 +51,7 @@ fn push_group_bytes(out: &mut Vec<u8>, groups: GroupBytes) {
 /// Kinds `0`, `1`, `4` and `5` end with the group state's bytes ([`GroupBytes`]), a `u8`, `0` an
 /// estimate or `1` an upper bound, then the `u64`: the host uses them to pick where reducers
 /// run, and to refuse a query that would not fit.
-pub fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
+pub(super) fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
     let mut out = Vec::new();
     match plan {
         JobPlan::Json(stage, graph) => {
@@ -102,13 +102,14 @@ pub fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
 /// per footer `u64` file size and bytes footer (each table's in the job's order), then `u32`
 /// table count and bytes per table: its Iceberg ones, as
 /// `iceberg_table` gave them, then bytes: the table it appends to, as `iceberg_append` gave it,
-/// or none. Optional trailing `u32` min
-/// bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
+/// or none; then `u32` min bytes per node, `u32` the hash reducers the host fixes, `u32` those it
+/// prefers ([`PlannerHints::preferred_reducers`]) and `u32` the most it runs
+/// ([`PlannerHints::host_reducers`]), each 0 where the host says none.
 fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let mut cur = input;
     let max_nodes = take_u32(&mut cur)?;
     let batch_rows = take_u32(&mut cur)?;
-    let job = take_job(&mut cur)?;
+    let mut job = take_job(&mut cur)?;
     let files = take_footers(&mut cur)?.into_iter().map(TableFile::Parquet);
     let files = files.collect();
     let iceberg = (take_byte_list(&mut cur)?.into_iter())
@@ -118,25 +119,14 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let append = (!append.is_empty())
         .then(|| AppendTarget::parse(append))
         .transpose()?;
-    let min_raw = if cur.is_empty() {
-        None
-    } else {
-        Some(take_u32(&mut cur)?)
-    };
-    let hash_raw = if cur.is_empty() {
-        None
-    } else {
-        Some(take_u32(&mut cur)?)
-    };
+    let mut count = || take_u32(&mut cur).map(|count| Some(count).filter(|&count| count > 0));
+    let min_bytes_per_node = count()?.map(u64::from);
+    let hash_reducers = count()?;
+    job.hints.preferred_reducers = count()?;
+    job.hints.host_reducers = count()?;
     if !cur.is_empty() {
         return Err("trailing bytes after job plan request".into());
     }
-    // A zero before a hash-reducer override omits it; alone it is refused, as planning refuses
-    // any (`job_config`).
-    let min_bytes_per_node = match (min_raw, hash_raw) {
-        (None, _) | (Some(0), Some(_)) => None,
-        (Some(bytes), _) => Some(u64::from(bytes)),
-    };
     Ok(PlanRequest {
         max_nodes,
         batch_rows,
@@ -147,13 +137,13 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
         // What a request brings is planned over once.
         statistics: Vec::new(),
         min_bytes_per_node,
-        hash_reducers: hash_raw.filter(|&count| count > 0),
+        hash_reducers,
     })
 }
 
 /// Host input: `u32` step count, then each step's root row frames as bytes, in the order the
 /// steps ran ([`plan_next`]); then [`parse_plan_request`] input. Output: [`encode_job_plan`].
-pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
+pub(crate) fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let steps = take_byte_list(&mut cur)?;
     encode_job_plan(&plan_next(&parse_plan_request(cur)?, &steps)?)
@@ -161,7 +151,7 @@ pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.
 /// Page copy reads only the footers, and each file's size places its footer.
-pub fn concat_program_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
+pub(crate) fn concat_program_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let count = take_u32(&mut cur)? as usize;
     let mut footers = Vec::with_capacity(count.min(FOOTERS_AHEAD));

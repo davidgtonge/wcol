@@ -4,20 +4,21 @@
 use super::columns::find_column;
 use super::filter::chain;
 use super::literal::expr_to_literal;
-use super::scaled::{literal, Groups, Held};
-use super::{Column, Columns, Numbers, PlanError, TYPED};
+use super::output::{output_name, unfiltered};
+use super::scaled::{exact_constant, literal, Groups, Held};
+use super::truth::NO_NUMBER;
+use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
+use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
 use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
+use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
 use wcol_predicate::{CmpOp, Literal};
 
 const NOT_OVER_GROUPS: &str = "an expression over aggregates WCOL cannot compute";
-
-const NOT_BETWEEN: &str = "a MEDIAN or QUANTILE_CONT of other than numbers: write \
-    QUANTILE_DISC(x, 0.5), which is one of the values";
 
 /// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
 /// aggregate without GROUP BY. A window's function is no aggregate of the rows.
@@ -40,7 +41,9 @@ pub(super) fn plan_having(
         (cols.clone(), groups.agg.aggregates.clone(), None);
     match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
         Ok(()) => (*cols, groups.agg.aggregates) = (bounded, aggregates),
-        Err(PlanError::Unsupported(_) | PlanError::UnsupportedFor(..)) => bound = None,
+        Err(
+            PlanError::Unsupported(_) | PlanError::UnsupportedFor(..) | PlanError::NotNumbers(_),
+        ) => bound = None,
         Err(other) => return Err(other),
     }
     // Any other HAVING keeps a group by its truth, once the group's values are final. So
@@ -98,7 +101,7 @@ fn count_bound(
         ));
     };
     let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
-    if !matches!(aggregate.kind, AggKind::Count | AggKind::CountStar) {
+    if !aggregate.is_count() {
         return Err(PlanError::Unsupported(
             "HAVING over an aggregate other than COUNT",
         ));
@@ -151,17 +154,25 @@ pub(super) fn group_operand(
         distinct,
     } = expr
     {
-        return aggregate_operand(*func, arg, *distinct, cols, groups);
+        let planned = groups.agg.aggregates.len();
+        let operand = aggregate_operand(*func, arg, *distinct, cols, groups);
+        // Asked only of one that failed or reads a text, as asking copies the columns.
+        let of_text = |added: &AggExpr| {
+            let kind = added.column().and_then(|id| cols.kind(id));
+            kind == Some(ColumnKind::Text)
+        };
+        if operand.is_err() || groups.agg.aggregates[planned..].iter().any(of_text) {
+            reads_numbers(*func, arg, cols)?;
+        }
+        return operand;
     }
     if let Some(key) =
         (cols.find(expr)).and_then(|id| groups.agg.group_by.iter().position(|&k| k == id))
     {
         return Ok(Operand::Key(key as u32));
     }
-    if let Expr::Number(number) = expr {
-        if let Some((units, scale)) = number.scaled() {
-            return Ok(groups.add(GroupValue::Constant(units), Held::Decimal(scale)));
-        }
+    if let Some((units, held)) = exact_constant(expr) {
+        return Ok(groups.constant(units, held));
     }
     match expr_to_literal(expr) {
         Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
@@ -174,10 +185,31 @@ pub(super) fn group_operand(
         None => {}
     }
     let (op, left, right) = match expr {
+        // NULL where 0 is 0.
+        null if null.is_null_literal() => {
+            let of = match null {
+                Expr::Cast { to, .. } => to.kind,
+                _ => CastKind::Int64,
+            };
+            let (zero, held) = match of {
+                CastKind::Double => (Operand::Float(0), Held::Float),
+                CastKind::Boolean => (Operand::Int(0), Held::Truth),
+                CastKind::Decimal { scale, .. } => (Operand::Int(0), Held::Decimal(scale)),
+                _ => (Operand::Int(0), Held::Int),
+            };
+            return Ok(groups.apply(ValueOp::NullIf, zero, zero, held));
+        }
+        Expr::Binary {
+            op: BinOp::Neg,
+            right,
+            ..
+        } if cols.number_kind(right).has_signed_zero() => {
+            return groups.compute(ValueOp::Mul, right, &Expr::Int(-1), cols);
+        }
         Expr::Binary { op, left, right } => {
             let op = match op {
                 BinOp::Add => ValueOp::Add,
-                BinOp::Sub => ValueOp::Sub,
+                BinOp::Sub | BinOp::Neg => ValueOp::Sub,
                 BinOp::Mul => ValueOp::Mul,
                 BinOp::Div => ValueOp::Div,
                 BinOp::Rem => return Err(PlanError::Unsupported("% over aggregates")),
@@ -187,6 +219,7 @@ pub(super) fn group_operand(
             };
             (op, left, right)
         }
+        Expr::Cast { to, .. } if to.kind == CastKind::Boolean => return Err(NO_NUMBER),
         Expr::Cast { expr: value, to } => {
             if to.kind != CastKind::Double {
                 return Err(PlanError::Unsupported(
@@ -207,6 +240,53 @@ pub(super) fn group_operand(
         _ => return Err(PlanError::Unsupported(NOT_OVER_GROUPS)),
     };
     groups.compute(op, left, right, cols)
+}
+
+/// Refuse `func` of `arg` if it takes numbers and `arg` holds none. One of a column WCOL does not
+/// read is left to be refused by that column's type.
+pub(super) fn reads_numbers(
+    func: AggFn,
+    arg: &Expr<'_>,
+    cols: &Columns<'_, '_>,
+) -> Result<(), PlanError> {
+    let read = match func {
+        AggFn::Count
+        | AggFn::Min
+        | AggFn::Max
+        | AggFn::AnyValue
+        | AggFn::Quantile(_)
+        | AggFn::Truths(_) => return Ok(()),
+        AggFn::Spread(spread) if spread.of_pairs() => sides(arg).to_vec(),
+        AggFn::Sum | AggFn::Avg | AggFn::ApproxDistinct | AggFn::Spread(_) => vec![arg.clone()],
+    };
+    // A copy resolves it, as a spread reads other columns than its argument's own. What it does
+    // not resolve is refused where the aggregate is planned.
+    let mut cols = cols.clone();
+    for value in &read {
+        let Ok(id) = cols.resolve(value) else {
+            continue;
+        };
+        if cols.kind(id) == Some(ColumnKind::Text) && !reads(value, &|expr| cols.unread(expr)) {
+            return Err(PlanError::NotNumbers(Box::new(NotNumbers {
+                aggregate: output_name(&Expr::aggregate(func, unfiltered(arg).clone())),
+                value: output_name(unfiltered(value)),
+                is: no_number(id, &cols),
+            })));
+        }
+    }
+    Ok(())
+}
+
+/// What column `id`, which holds no numbers, is of.
+fn no_number(id: u32, cols: &Columns<'_, '_>) -> &'static str {
+    match cols.print(id) {
+        Print::Date => "a DATE",
+        Print::Time { .. } => "a TIME",
+        Print::Timestamp { .. } => "a TIMESTAMP",
+        Print::Uuid => "a UUID",
+        Print::Boolean => "a BOOLEAN",
+        Print::Plain | Print::Decimal { .. } => "text",
+    }
 }
 
 /// [`group_operand`] of `function` of `args`, one of the few that the finaliser computes.
@@ -244,6 +324,7 @@ fn aggregate_operand(
     if let AggFn::Spread(spread) = func {
         return spread_operand(spread.of, arg, cols, groups);
     }
+    let func = cols.of_numbers(func, arg)?;
     if let Some((column, offset)) = sum_plus(func, arg, cols.table) {
         let [base, times] = sum_and_count(column).map(|a| add_new(&mut groups.agg.aggregates, a));
         let value = GroupValue::AddMultiple(AddMultiple {
@@ -256,7 +337,7 @@ fn aggregate_operand(
     let aggregate = aggregate_of(func, arg, distinct, cols)?;
     let operand = Operand::Aggregate(add_new(&mut groups.agg.aggregates, aggregate));
     // The average of a DECIMAL's units is a double, and so is that of its values.
-    match (func, aggregate.column.and_then(|id| cols.scale(id))) {
+    match (func, aggregate.column().and_then(|id| cols.scale(id))) {
         (AggFn::Avg, Some(scale @ 1..)) => groups.float(operand, Held::Decimal(scale)),
         _ => Ok(operand),
     }
@@ -312,14 +393,11 @@ fn variance(
 
 /// The variance of `column`, or the covariance of its pairs, as an aggregate of `groups`.
 fn variance_of(column: u32, over: Over, groups: &mut Groups) -> Operand {
-    let aggregate = AggExpr {
-        kind: match over {
-            Over::Population => AggKind::VarPop,
-            Over::Sample => AggKind::VarSamp,
-        },
-        column: Some(column),
-        offset: 0,
+    let kind = match over {
+        Over::Population => AggKind::VarPop,
+        Over::Sample => AggKind::VarSamp,
     };
+    let aggregate = AggExpr::of(kind, column);
     Operand::Aggregate(add_new(&mut groups.agg.aggregates, aggregate))
 }
 
@@ -390,28 +468,37 @@ fn coalesced(
     Ok(rest)
 }
 
-/// [`group_operand`] of a QUANTILE_CONT's `args`: two values around its place, and how far past
-/// the first it is of what is between them. In doubles, but a DECIMAL's is one of its own scale,
-/// what is past that dropped, as DuckDB has them.
+/// [`group_operand`] of a QUANTILE_CONT's `args` ([`Expr::between`]): two values around its place,
+/// and how far past the first it is of what is between them. In doubles, but a DECIMAL's is one of
+/// its own scale, what is past that dropped, as DuckDB has them.
 fn between(
     args: &[Expr<'_>],
     cols: &mut Columns<'_, '_>,
     groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
-    let [first, second, past] = args else {
-        return Err(PlanError::Invalid(
-            "a quantile between other than two values",
-        ));
+    let [first, second, past, Expr::Str(quantile), Expr::Str(value)] = args else {
+        return Err(PlanError::Bug("a quantile between other than two values"));
     };
     let operands = [
         group_operand(first, cols, groups)?,
         group_operand(second, cols, groups)?,
     ];
     let past = group_operand(past, cols, groups)?;
+    let column = match operands[0] {
+        Operand::Aggregate(at) => groups.agg.aggregates[at as usize].column(),
+        _ => None,
+    };
+    let truth = column.is_some_and(|id| cols.print(id) == Print::Boolean);
     let decimal = match groups.held(operands[0], cols) {
         Ok(held @ Held::Decimal(_)) => Some(held),
-        Ok(Held::Int | Held::Float) => None,
-        Err(_) => return Err(PlanError::Unsupported(NOT_BETWEEN)),
+        Ok(Held::Int | Held::Float) if !truth => None,
+        _ => {
+            return Err(PlanError::NotNumbers(Box::new(NotNumbers {
+                aggregate: quantile.to_string(),
+                value: value.to_string(),
+                is: column.map_or("text", |id| no_number(id, cols)),
+            })));
+        }
     };
     let [first, second] = match decimal {
         Some(_) => operands,
@@ -445,7 +532,7 @@ fn high(
     groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
     let [sum] = args else {
-        return Err(PlanError::Invalid("a part of other than one SUM"));
+        return Err(PlanError::Bug("a part of other than one SUM"));
     };
     let sum = group_operand(sum, cols, groups)?;
     let held = groups.held(sum, cols)?;
@@ -464,12 +551,11 @@ fn aggregate_of(
     cols: &mut Columns<'_, '_>,
 ) -> Result<AggExpr, PlanError> {
     if matches!((func, arg), (AggFn::Count, Expr::Star)) {
-        return Ok(AggExpr {
-            column: None,
-            kind: AggKind::CountStar,
-            offset: 0,
-        });
+        return Ok(AggExpr::CountStar);
     }
+    // DuckDB's mean of a DATE is a TIMESTAMP, and so NULL's is NULL.
+    let mean_of_null = func == AggFn::Avg && arg.written_null().is_some();
+    let arg = if mean_of_null { &Expr::Null } else { arg };
     let (column, offset) =
         agg_arg(arg, cols)?.ok_or(PlanError::Unsupported("aggregate argument is not a column"))?;
     let kind = if distinct && matches!(func, AggFn::Count) {
@@ -479,16 +565,15 @@ fn aggregate_of(
     };
     // A sum of dates means nothing its integer does.
     match (cols.print(column), kind) {
-        (Print::Plain, _) => {}
+        (Print::Plain | Print::Boolean, _) => {}
         (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
         (_, AggKind::Sum | AggKind::Avg) => return Err(PlanError::Unsupported(TYPED)),
-        (_, AggKind::Count | AggKind::CountDistinct | AggKind::CountStar) => {}
+        (_, AggKind::Count | AggKind::CountDistinct) => {}
         (_, AggKind::ApproxDistinct | AggKind::VarPop | AggKind::VarSamp) => {}
     }
-    // Text aggregates stay in the plan; executors reject what they cannot run.
-    Ok(AggExpr {
-        column: Some(column),
+    Ok(AggExpr::Of {
         kind,
+        column,
         offset,
     })
 }
@@ -499,11 +584,13 @@ fn agg_kind(func: AggFn) -> Result<AggKind, PlanError> {
         AggFn::Count => AggKind::Count,
         AggFn::Sum => AggKind::Sum,
         AggFn::Avg => AggKind::Avg,
-        AggFn::Min => AggKind::Min,
+        // The least is one of them.
+        AggFn::Min | AggFn::AnyValue => AggKind::Min,
         AggFn::Max => AggKind::Max,
         AggFn::ApproxDistinct => AggKind::ApproxDistinct,
         AggFn::Quantile(_) => return Err(PlanError::Unsupported("a quantile as one aggregate")),
         AggFn::Spread(_) => return Err(PlanError::Unsupported("a spread as one aggregate")),
+        AggFn::Truths(truths) => agg_kind(truths.of_numbers())?,
     })
 }
 
@@ -532,11 +619,7 @@ fn sum_plus(func: AggFn, arg: &Expr<'_>, columns: &[Column<'_>]) -> Option<(u32,
 
 /// `SUM(x)` and `COUNT(x)` of column `x`.
 fn sum_and_count(column: u32) -> [AggExpr; 2] {
-    [AggKind::Sum, AggKind::Count].map(|kind| AggExpr {
-        kind,
-        column: Some(column),
-        offset: 0,
-    })
+    [AggKind::Sum, AggKind::Count].map(|kind| AggExpr::of(kind, column))
 }
 
 /// The column an aggregate reads, and the small integer it adds to each value (`MIN(x + 1)`,
@@ -544,7 +627,7 @@ fn sum_and_count(column: u32) -> [AggExpr; 2] {
 /// would not): a computed column, added if new, when it is any other expression.
 fn agg_arg(expr: &Expr, cols: &mut Columns<'_, '_>) -> Result<Option<(u32, i8)>, PlanError> {
     if let Some((column, offset)) = offset_arg(expr, cols.table) {
-        if offset == 0 || cols.print(column) == Print::Plain {
+        if offset == 0 || cols.print(column).is_stored() {
             return Ok(Some((column, offset)));
         }
     }

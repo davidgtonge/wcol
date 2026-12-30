@@ -298,7 +298,9 @@ impl Header {
         }
     }
 
-    /// Decompress the page's stored bytes `body`, all of them, into `page`.
+    /// Decompress the page's stored bytes `body`, all of them, into `page`: for tests, as a scan
+    /// feeds a page its bytes as they arrive.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn decompress(
         &self,
         body: &[u8],

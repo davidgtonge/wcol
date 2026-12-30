@@ -1,8 +1,8 @@
 use super::*;
 use wcol_data::catalog::TimeUnit;
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
-use wcol_parquet::footer_plan::Chunk;
+use wcol_parquet::footer_plan::{int_range, Chunk};
+use wcol_parquet::Physical;
 
 fn leaf(physical: Physical, logical: Logical) -> Leaf {
     Leaf {
@@ -125,7 +125,7 @@ fn a_step_types_what_its_file_leaves_plain() {
     };
     for (physical, printed) in columns {
         let typed = typed(physical, printed);
-        assert_eq!(print(typed.logical), printed);
+        assert_eq!(print(typed.logical, typed.physical), printed);
         assert_eq!(unread(&typed, || true), None, "{}", typed.logical);
     }
     // An average of a DECIMAL is a DOUBLE of its integers, which no Parquet type names.
@@ -179,7 +179,7 @@ fn each_type_read_prints_as_it_means() {
         (L::Uuid, Print::Uuid),
     ];
     for (logical, want) in cases {
-        assert_eq!(print(logical), want, "{logical}");
+        assert_eq!(print(logical, PhysicalType::Int64), want, "{logical}");
     }
 }
 
@@ -227,13 +227,12 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
     let chunks = chunks
         .iter()
         .zip(0..)
-        .map(|(&(min_i64, max_i64, null_count), row_group)| Chunk {
+        .map(|(&(min, max, null_count), row_group)| Chunk {
             leaf: 0,
             row_group,
             pages,
             has_page_index: false,
-            min_i64,
-            max_i64,
+            int_range: int_range(min, max),
             distinct_count: None,
             null_count,
         })
@@ -248,8 +247,7 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
         field_ids: Vec::new(),
         row_groups: vec![10; chunks.len()],
         chunks,
-        min_bytes: Vec::new(),
-        max_bytes: Vec::new(),
+        split_hints: Vec::new(),
         deleted: Vec::new(),
     }
 }
@@ -297,4 +295,85 @@ fn a_query_reading_an_unread_column_is_refused_naming_it() {
     );
     // Columns past the leaves are the scan's own: row ids and computed columns.
     assert!(check_read(&[1, 2], &both).is_ok());
+}
+
+/// A footer of `columns`, each a leaf and the bytes of its one chunk.
+fn sized(columns: Vec<(Leaf, u64)>) -> Plan {
+    let mut plan = unsigned(&[(None, None, Some(0))]);
+    let chunk = plan.chunks[0].clone();
+    plan.chunks = (0..)
+        .zip(&columns)
+        .map(|(leaf, (_, len))| Chunk {
+            leaf,
+            pages: footer::Chunk {
+                len: *len,
+                ..chunk.pages
+            },
+            ..chunk.clone()
+        })
+        .collect();
+    plan.leaves = columns.into_iter().map(|(leaf, _)| leaf).collect();
+    plan
+}
+
+#[test]
+fn the_narrowest_column_is_the_first_of_the_fewest_bytes_that_is_read() {
+    let plain = || Leaf::flat("p", Physical::Int64, false);
+    let nested = Leaf {
+        max_rep: 1,
+        ..plain()
+    };
+    let of = |bytes: [u64; 4]| {
+        let leaves = [plain(), nested.clone(), plain(), plain()];
+        sized(leaves.into_iter().zip(bytes).collect())
+    };
+    let (first, second) = (of([9, 1, 5, 5]), of([1, 1, 5, 6]));
+    let narrowest = |objects: Vec<(&'static str, &Plan)>| narrowest(&TableFiles::Parquet(objects));
+    assert_eq!(narrowest(vec![("a", &first)]), Ok(Some(2)));
+    // Of all the files' bytes, not the first's.
+    assert_eq!(narrowest(vec![("a", &second)]), Ok(Some(0)));
+    let three = vec![("a", &second), ("b", &first), ("c", &first)];
+    assert_eq!(narrowest(three), Ok(Some(2)));
+    let unread = sized(vec![(nested, 1)]);
+    assert_eq!(narrowest(vec![("a", &unread)]), Ok(None));
+    let refused = narrowest(vec![("a", &first), ("b", &unread)]).unwrap_err();
+    assert!(refused.as_str().contains("does not match its first"));
+}
+
+/// A set of one column's values is tested among another's only where both are of a kind whose
+/// equality the join and IN share.
+#[test]
+fn a_joins_key_is_of_a_kind_only_where_in_compares_it_as_the_join_does() {
+    use Physical as P;
+    let kind = |physical, logical| key_kind(&leaf(physical, logical));
+    let signed = Logical::Integer {
+        bits: 16,
+        signed: true,
+    };
+    assert_eq!(kind(P::Int32, signed), Some(KeyKind::Integer));
+    assert_eq!(kind(P::Int64, Logical::None), Some(KeyKind::Integer));
+    assert_eq!(kind(P::ByteArray, Logical::String), Some(KeyKind::Text));
+    assert_eq!(kind(P::Int32, Logical::Date), Some(KeyKind::Date));
+    let timestamp = Logical::Timestamp {
+        unit: TimeUnit::Micros,
+        utc: false,
+    };
+    let decimal = Logical::Decimal {
+        precision: 9,
+        scale: 2,
+    };
+    let unsigned = Logical::Integer {
+        bits: 64,
+        signed: false,
+    };
+    for (physical, logical) in [
+        (P::Int64, timestamp),
+        (P::Int32, decimal),
+        (P::Int64, unsigned),
+        (P::ByteArray, Logical::None),
+        (P::Double, Logical::None),
+    ] {
+        let kind = kind(physical, logical);
+        assert!(matches!(kind, None | Some(KeyKind::Other)), "{logical}");
+    }
 }

@@ -10,17 +10,19 @@ use mimalloc::MiMalloc;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::transport::spill::Grant;
+use wcol_exec::transport::spill::{Grant, RunBlock};
 
 use super::super::claims::Claims;
 use super::super::io::{RangeRead, Read};
+use super::super::memory::tests::budget;
 use super::super::memory::{Floor, Pool, ScanFloor, Turns};
 use super::super::run::Life;
 use super::super::spill::tests::grown;
 use super::super::spill::SpillOp;
-use super::super::table::Landed;
+use super::super::table::{Landed, ReadyPlace};
 use super::super::tests::{
     holding, numbering, parked, passing, scanning, unbounded, unopenable, unopened,
+    waiting_for_input,
 };
 use super::super::Wait;
 use super::state::IoThreads;
@@ -82,8 +84,7 @@ fn shared_within<'a>(
 }
 
 /// A task that fails to open, or to run, is back in its slot when its worker leaves it, so that
-/// it is dropped only once the I/O threads have stopped: a spill op of its own may still use
-/// its memory.
+/// it is dropped only once the run has stopped: a neighbour would else find its edge ends gone.
 #[test]
 fn a_task_that_failed_is_kept_in_the_table() {
     let going = AtomicBool::new(false);
@@ -109,7 +110,7 @@ fn a_task_that_failed_to_open_is_queued_again_and_never_run() {
     let going = AtomicBool::new(false);
     let shared = shared(unopenable(), &[], &going);
     // Another worker runs the consumer.
-    let started = shared.change(&mut shared.lock(), |state| state.table.start(1));
+    let started = shared.change(&mut shared.lock(), |state| state.table.start(ReadyPlace(1)));
     let started = started.unwrap().expect("there is room");
     let Taken::Open(consumer) = started.task else {
         panic!("the consumer is open");
@@ -117,7 +118,7 @@ fn a_task_that_failed_to_open_is_queued_again_and_never_run() {
     std::thread::scope(|scope| work(scope, &shared));
 
     let passed = shared.change(&mut shared.lock(), |state| {
-        state.table.passed(1, consumer, true)
+        state.table.passed(1, consumer, Ran::Finished)
     });
     let Passed::End(consumer) = passed.unwrap().0 else {
         panic!("it has finished");
@@ -140,6 +141,52 @@ fn a_task_that_failed_to_open_is_queued_again_and_never_run() {
     ));
 }
 
+/// A task woken as it ran makes no further pass once the run is over, by another task's failure or
+/// its caller's wish. That is so whether its pass saw it, as one that makes progress does, or
+/// ended before it would have asked, as one that finds nothing to do does.
+#[test]
+fn a_task_woken_as_it_ran_makes_no_pass_once_the_run_is_over() {
+    type Ends = fn(&Shared<'_, Vec<u8>>);
+    let goes_on: Ends = |_| {};
+    let failed: Ends = |shared| shared.fail(&mut shared.lock(), NativeError::Cancelled);
+    let stopped: Ends = |shared| shared.stop.store(true, Ordering::Relaxed);
+    let ran = |task: Task<Vec<u8>>, ends: Ends| {
+        let going = AtomicBool::new(false);
+        let before = task.session.pipeline_stats().reduce_wait_polls;
+        let shared = shared(vec![parked(task)], &[], &going);
+        let started = shared.change(&mut shared.lock(), |state| state.table.start(ReadyPlace(0)));
+        let Ok(Some(Started {
+            task: Taken::Open(task),
+            ..
+        })) = started
+        else {
+            panic!("the task, which is open, starts");
+        };
+        shared.change(&mut shared.lock(), |state| state.table.wake(0));
+        ends(&shared);
+        std::thread::scope(|scope| drop(run_task(scope, &shared, 0, task)));
+        let state = shared.lock();
+        let moved = shared.passes.load(Ordering::Relaxed);
+        match &state.table.slots()[0] {
+            Life::Parked {
+                task,
+                queued: false,
+            } => (
+                task.session.pipeline_stats().reduce_wait_polls - before,
+                moved,
+            ),
+            slot => panic!("the task is not in its slot: {:?}", slot.state()),
+        }
+    };
+    // It looks for input once a pass.
+    assert_eq!(ran(waiting_for_input(), goes_on), (2, 0));
+    for ends in [failed, stopped] {
+        assert_eq!(ran(waiting_for_input(), ends), (1, 0));
+        // It would write its rows in several rounds, and stops after one.
+        assert_eq!(ran(holding(0, numbering()), ends).1, 1);
+    }
+}
+
 /// A run stopped, or refused memory, while a task's spill op is out fails with that, and the
 /// task, whose memory the op uses, stays in its slot.
 #[test]
@@ -157,7 +204,7 @@ fn a_run_that_ends_with_a_spill_op_out_says_why_it_ended() {
             // It cannot spill, so a refusal fails it.
             tasks.push(parked(holding(2, sort.clone())));
         }
-        let pool = Pool::new(0, 0, vec![Floor::default(); tasks.len()]).unwrap();
+        let pool = Pool::new(budget(0), vec![Floor::default(); tasks.len()]).unwrap();
         let stop = AtomicBool::new(false);
         let shared = shared_within(pool, tasks, &[], &stop);
         // As if every I/O thread were busy, so the op stays out.
@@ -225,7 +272,7 @@ fn with_no_place(
     sources: &[Source<'_>],
     untaken: impl Fn(&Task<Vec<u8>>) -> bool,
 ) -> (Option<bool>, Option<NativeError>) {
-    let pool = Pool::new(0, 0, vec![Floor::default()]).unwrap();
+    let pool = Pool::new(budget(0), vec![Floor::default()]).unwrap();
     let going = AtomicBool::new(false);
     let shared = shared_within(pool, vec![task], sources, &going);
     let places = shared.threads.places();
@@ -258,11 +305,25 @@ fn with_no_place(
     (left, failed)
 }
 
+/// A transition the table refuses is a scheduler bug, and fails the run: a parked task is no
+/// worker's to give back.
+#[test]
+fn a_refused_transition_fails_the_run() {
+    let going = AtomicBool::new(false);
+    let shared = shared(vec![parked(passing(1, true))], &[], &going);
+    let mut state = shared.lock();
+    let given_back = Taken::Open(passing(1, true));
+    let refused = shared.transition(&mut state, |state| state.table.failed(0, given_back));
+    assert!(refused.is_none() && state.over());
+    assert!(matches!(state.failed, Some(NativeError::Scheduler(_))));
+}
+
 /// An answer to a spill op that its task does not wait for is a bug, and fails the run: the
 /// session would go on from an op it never offered.
 #[test]
 fn an_answer_no_spill_op_waits_for_fails_the_run() {
     let spilled = || Completion::Spilled {
+        block: RunBlock::new(Vec::new(), 0..0).unwrap(),
         waited: Duration::ZERO,
     };
     let grown = || Completion::Grown(Grant::Granted);
@@ -339,11 +400,13 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
                 at: 0,
                 task: Taken::Open(task),
                 ..
-            })) = shared.change(&mut state, |state| state.table.start(0))
+            })) = shared.change(&mut state, |state| state.table.start(ReadyPlace(0)))
             else {
                 panic!("the first task, which is open, starts");
             };
-            let passed = shared.change(&mut state, |state| state.table.passed(0, task, true));
+            let passed = shared.change(&mut state, |state| {
+                state.table.passed(0, task, Ran::Finished)
+            });
             let Ok((Passed::End(task), _)) = passed else {
                 panic!("a finished task is its worker's to end");
             };
@@ -414,7 +477,7 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
     for (name, let_it_run) in lets_it_run {
         let going = AtomicBool::new(false);
         let tasks = [1, 2].map(|id| parked(passing(id, true))).into();
-        let pool = Pool::new(10, 0, vec![scan; 2]).unwrap();
+        let pool = Pool::new(budget(10), vec![scan; 2]).unwrap();
         let shared = shared_within(pool, tasks, &[], &going);
         {
             let mut state = shared.lock();
@@ -423,14 +486,16 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
                 at: 1,
                 task: Taken::Open(task),
                 ..
-            })) = shared.change(&mut state, |state| state.table.start(1))
+            })) = shared.change(&mut state, |state| state.table.start(ReadyPlace(1)))
             else {
                 panic!("the second task, which is open, starts");
             };
-            let passed = shared.change(&mut state, |state| state.table.passed(1, task, false));
+            let passed = shared.change(&mut state, |state| {
+                state.table.passed(1, task, Ran::Blocked)
+            });
             assert!(matches!(passed, Ok((Passed::Parked, _))));
             // The first runs, on this thread.
-            let first = shared.change(&mut state, |state| state.table.start(0));
+            let first = shared.change(&mut state, |state| state.table.start(ReadyPlace(0)));
             assert!(matches!(first, Ok(Some(Started { at: 0, .. }))));
         }
         let taken = std::thread::scope(|scope| {
@@ -533,7 +598,7 @@ fn scans_a_tasks_end_makes_room_for_run_side_by_side() {
     };
     // 140 for turns: the first leaves too little for either other, which fit together.
     let floors = vec![scan(100), scan(50), scan(50)];
-    let pool = Pool::new(160, 0, floors).unwrap();
+    let pool = Pool::new(budget(160), floors).unwrap();
     let pair = Arc::default();
     let writes = |at: usize, writers, writing: &Arc<AtomicUsize>| {
         let sink = Together {

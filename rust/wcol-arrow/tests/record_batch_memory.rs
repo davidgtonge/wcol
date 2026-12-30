@@ -21,21 +21,9 @@ const MEMORY: usize = 192 * MIB;
 fn query(sql: &str, threads: usize, stop: &Arc<AtomicBool>) -> RecordBatches {
     let hits = "../../data/hits_subset_500k.parquet";
     let hits = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(hits);
-    let table = Table {
-        name: "hits".into(),
-        files: vec![hits; 2],
-        types: Vec::new(),
-        uncut: false,
-    };
-    let limits = Limits {
-        scans: 2,
-        memory: MEMORY as u64,
-    };
-    let query = Query {
-        tables: Arc::new(Tables::open(vec![table]).unwrap()),
-        sql: sql.into(),
-        limits,
-    };
+    let table = Table::new("hits", vec![hits; 2]);
+    let limits = Limits::new(2, MEMORY as u64);
+    let query = Query::new(Arc::new(Tables::open(vec![table]).unwrap()), sql, limits);
     record_batches(query, Threads::new(threads), Arc::clone(stop)).unwrap()
 }
 

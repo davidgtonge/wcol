@@ -26,7 +26,7 @@
 //! graph.
 
 use crate::plan::derived_keys::derive_keys;
-use crate::plan::late_rows::{fits_row_ids, read_back_graph, LateQuery, LATE_MAX_ROWS};
+use crate::plan::late_rows::{fits_row_ids, read_back_graph, ReadBack, LATE_MAX_ROWS};
 use crate::plan::logical::{Body, Having, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     few_valued_key, rows_read, ParquetMetadataCatalog, PhysicalPlannerConfig,
@@ -41,7 +41,6 @@ use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
-use wcol_parquet::Plan;
 
 use crate::plan::execution_graph::ExecutionPlan;
 
@@ -105,8 +104,7 @@ pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64, u32)> {
     let Body::Aggregate(agg) = &logical.body else {
         return None;
     };
-    let counts = (agg.aggregates.iter())
-        .all(|aggregate| matches!(aggregate.kind, AggKind::CountStar | AggKind::Count));
+    let counts = (agg.aggregates.iter()).all(|aggregate| aggregate.is_count());
     let computed = |key: u32| logical.computed.iter().any(|column| column.id == key);
     let mut read = agg.group_by.iter().filter(|&&key| !computed(key));
     let (Some(&key), None) = (read.next(), read.next()) else {
@@ -134,7 +132,7 @@ pub(crate) fn fingerprint_query(
     let text = top.2;
     // What the table's statistics settle comes before the plan is copied and its keys derived,
     // which copies those statistics too: the key's kind, then its rows, a pass over row groups.
-    let stored_text = (catalog.get(text as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
+    let stored_text = (catalog.get(text as usize)).is_some_and(|c| c.kind() == ColumnKind::Text);
     let many_valued = stored_text && !few_valued_key(text, metadata);
     // A table that cannot be read, or ties that cannot be broken, fail the query here as they
     // fail its one graph, which reads the same row groups and breaks the same ties.
@@ -182,7 +180,7 @@ fn by_fingerprint(
         .map(|item| match item.source {
             OutputSource::Key(0) => Some(Carried::Text),
             OutputSource::Aggregate(index) if index < aggregates => {
-                (item.print == Print::Plain).then_some(Carried::Aggregate(index))
+                item.print.is_stored().then_some(Carried::Aggregate(index))
             }
             OutputSource::Aggregate(index) => {
                 match agg.computed.get((index - aggregates) as usize)? {
@@ -208,11 +206,7 @@ fn by_fingerprint(
     });
     agg.group_by = vec![low, high];
     agg.computed.clear();
-    agg.aggregates.push(AggExpr {
-        kind: AggKind::Min,
-        column: Some(row_id),
-        offset: 0,
-    });
+    agg.aggregates.push(AggExpr::of(AggKind::Min, row_id));
     plan.columns.push(row_id);
     let sort = std::mem::take(&mut plan.sort);
     let by_print = [low, high].map(|part| SortKey {
@@ -230,7 +224,7 @@ fn by_fingerprint(
             name: format!("__picked{index}"),
             source: OutputSource::Aggregate(index),
             print: Print::Plain,
-            number: NumberKind::Integer,
+            number: Some(NumberKind::Integer),
         })
         .collect();
     Some(FingerprintQuery {
@@ -248,12 +242,10 @@ fn by_fingerprint(
 impl FingerprintQuery {
     /// The second graph and its result columns: the text read back for the groups in `picked`,
     /// the first graph's row frames, beside their values, in the query's order. The pick read
-    /// `objects` as the job's sources from `start` on, which its row ids name. None where
-    /// the cut falls between groups tied on the query's keys.
+    /// the same `table`. None where the cut falls between groups tied on the query's keys.
     pub(crate) fn read_back(
         &self,
-        objects: &[(&str, &Plan)],
-        start: usize,
+        table: &Table<'_>,
         picked: &[u8],
         batch_rows: u32,
         config: &PhysicalPlannerConfig,
@@ -326,9 +318,12 @@ impl FingerprintQuery {
             },
             CoordinatorStep::Project(columns.iter().map(|column| column.column).collect()),
         ]);
-        let text = LateQuery::of_columns(&self.pick.0.table, vec![self.text], self.row_id);
-        let sources = (objects, start);
-        let exec = read_back_graph(&text, sources, ids, beside, then, batch_rows, config)?;
+        let text = ReadBack {
+            table: self.pick.0.table.clone(),
+            columns: vec![self.text],
+            row_id: self.row_id,
+        };
+        let exec = read_back_graph(&text, table, ids, beside, then, batch_rows, config)?;
         Ok(Some((exec, columns)))
     }
 }
@@ -377,22 +372,22 @@ mod tests {
         last_rows: u64,
     ) -> WcolResult<Option<FingerprintQuery>> {
         let columns = [
-            ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
-            ("URL", ColumnKind::Text, PhysicalType::ByteArray),
+            ("ClientIP", PhysicalType::Int32),
+            ("URL", PhysicalType::ByteArray),
         ];
         let table: Vec<Column> = (columns.iter())
-            .map(|&(name, kind, _)| Column {
+            .map(|&(name, physical)| Column {
                 name,
-                kind,
-                numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
+                kind: physical.kind(),
+                numbers: (physical.kind() == ColumnKind::Number).then_some(Numbers::Int64),
                 print: Print::Plain,
                 side: None,
+                read: true,
             })
             .collect();
         let catalog: Vec<CatalogColumn> = (columns.iter())
-            .map(|&(name, kind, physical)| CatalogColumn {
+            .map(|&(name, physical)| CatalogColumn {
                 name: name.to_string(),
-                kind,
                 physical,
                 ..row_id_catalog_column()
             })
@@ -424,7 +419,7 @@ mod tests {
                 .zip([None, dictionary])
                 .map(|(column, dictionary_bytes)| LeafStats {
                     dictionary_bytes,
-                    ..LeafStats::of(column.2)
+                    ..LeafStats::of(column.1)
                 })
                 .collect(),
             ..ParquetMetadataCatalog::default()
@@ -470,10 +465,9 @@ mod tests {
         assert_eq!(exprs, vec![(3, low), (4, high)]);
         let agg = plan.aggregate().unwrap();
         assert_eq!(agg.group_by, vec![3, 4]);
-        let kinds: Vec<_> = agg.aggregates.iter().map(|a| (a.kind, a.column)).collect();
         assert_eq!(
-            kinds,
-            vec![(AggKind::CountStar, None), (AggKind::Min, Some(2))]
+            agg.aggregates,
+            [AggExpr::CountStar, AggExpr::of(AggKind::Min, 2)]
         );
         assert!(agg.computed.is_empty());
         let targets: Vec<_> = plan

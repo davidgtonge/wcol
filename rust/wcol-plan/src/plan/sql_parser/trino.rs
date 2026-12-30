@@ -6,13 +6,12 @@
 //! Sums and averages of doubles may differ in their last digits, as they do from run to run.
 
 use super::lexer::{Lexer, TokKind};
-use super::walk::{children, children_mut, exprs_mut, size, visit_queries};
+use super::walk::{children, children_mut, exprs_mut, has_query, size, visit_queries};
 use super::{
-    AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, Names as MadeUp, PlanError,
-    Query, SelectItem, Source, TableShape, Written,
+    AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, MadeRows, Names as MadeUp,
+    PlanError, Query, SelectItem, Source, TableShape, TruthsOf, Written,
 };
 use regex::Pattern;
-use std::mem::take;
 
 /// A column's type, as far as Trino differs in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +159,14 @@ impl<'c, 'a> Names<'c, 'a> {
             | Expr::Call {
                 name: Ident(name), ..
             } if kind == Alike::Date && name.eq_ignore_ascii_case("date") => true,
+            Expr::Case {
+                branches,
+                otherwise,
+            } if kind == Alike::Date => (branches.iter().map(|(_, value)| value))
+                .chain(otherwise.as_deref())
+                .any(|value| self.may_be(value, kind)),
+            Expr::Window(window) if kind == Alike::Date => self.may_be(&window.function, kind),
+            _ if kind == Alike::Date && is_no_date(expr) => false,
             _ => children(expr)
                 .into_iter()
                 .any(|child| self.may_be(child, kind)),
@@ -213,7 +220,7 @@ impl<'c, 'a> Names<'c, 'a> {
             }
             Expr::Cast { to, .. } => to.name.eq_ignore_ascii_case("date"),
             Expr::Agg {
-                func: AggFn::Min | AggFn::Max,
+                func: AggFn::Min | AggFn::Max | AggFn::AnyValue,
                 arg,
                 ..
             } => self.is_date(arg),
@@ -262,6 +269,8 @@ impl<'c, 'a> Names<'c, 'a> {
                 Source::Nested { columns, .. } if !columns.is_empty() => {
                     return Err("a list of column names");
                 }
+                Source::Made(MadeRows::Values(_)) => return Err("VALUES"),
+                Source::Made(MadeRows::Series(_)) => return Err("a generate_series or range"),
                 Source::Named(_) | Source::Nested { .. } | Source::SetOp(_) | Source::OneRow => {}
             }
         }
@@ -300,6 +309,19 @@ impl<'c, 'a> Names<'c, 'a> {
                     return Err("the least or greatest of doubles");
                 }
                 AggFn::Min | AggFn::Max => {}
+                // There a count of no row is 0.
+                AggFn::Truths(truths) if truths.of == TruthsOf::Count => {
+                    if truths.name != "count_if" || *distinct {
+                        return Err("a function that may differ");
+                    }
+                    let when = std::mem::replace(&mut **arg, Expr::Null);
+                    **arg = Expr::Case {
+                        branches: vec![(when, Expr::Int(1))],
+                        otherwise: None,
+                    };
+                    *func = AggFn::Count;
+                }
+                AggFn::Truths(_) | AggFn::AnyValue => {}
                 // Trino's name for it is another: see `read_call`.
                 AggFn::ApproxDistinct => return Err("a function that may differ"),
                 AggFn::Spread(_) | AggFn::Quantile(_) => {
@@ -307,7 +329,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 }
             },
             Expr::Compare { .. }
-            | Expr::NotDistinct { .. }
+            | Expr::Distinct { .. }
             | Expr::Between { .. }
             | Expr::In { .. } => return self.read_compared(children_mut(expr)),
             Expr::InQuery { left, query, .. } => {
@@ -329,11 +351,16 @@ impl<'c, 'a> Names<'c, 'a> {
             } => {
                 return self.read_compared(args.iter_mut().collect());
             }
+            // Trino has it after the call, where DuckDB does not.
+            Expr::Call {
+                function: Some(Function::FirstPresent | Function::LastPresent),
+                ..
+            } => return Err("IGNORE NULLS inside a call"),
             // No query as written has one.
             Expr::StarBut(_) | Expr::ColumnOr { .. } | Expr::Resolved { .. } => {
                 return Err("a rewritten query")
             }
-            Expr::StarOf(_) => return Err("a * of one table"),
+            Expr::StarOf { .. } => return Err("a * of one table, or with EXCLUDE"),
             Expr::Int(_)
             | Expr::Number(_)
             | Expr::Str(_)
@@ -375,7 +402,18 @@ impl<'c, 'a> Names<'c, 'a> {
             _ => false,
         };
         match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Concat => Ok(()),
+            // There the days between two are an INTERVAL, and a number is not added to one.
+            BinOp::Add | BinOp::Sub if self.is_date(left) || self.is_date(right) => {
+                Err("arithmetic of a DATE")
+            }
+            BinOp::Add | BinOp::Sub
+                if [left, right]
+                    .iter()
+                    .any(|side| self.may_be(side, Alike::Date)) =>
+            {
+                Err("arithmetic of what may be a DATE")
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Neg | BinOp::Mul | BinOp::Concat => Ok(()),
             // There of integers it is an integer, and by 0 an error or an infinity.
             BinOp::Div if by_a_number && (self.is_double(left) || self.is_double(right)) => Ok(()),
             BinOp::Div => Err("a division that may be of integers or by 0"),
@@ -416,6 +454,9 @@ impl<'c, 'a> Names<'c, 'a> {
             )
             | ("round", [_] | [_, Expr::Int(0..=15)])
             | ("concat_ws", [Expr::Str(_), _, ..]) => return Ok(None),
+            ("md5", _) => {
+                return Err("Trino's MD5, of binary data: in DuckDB's SQL MD5(text) runs")
+            }
             // From 0 there is no text there, and here from 1.
             ("substring" | "substr", [_, Expr::Int(1..)] | [_, Expr::Int(1..), Expr::Int(_)]) => {
                 return Ok(None)
@@ -437,18 +478,18 @@ impl<'c, 'a> Names<'c, 'a> {
                 if args.iter().any(|arg| self.may_be(arg, Alike::Double)) {
                     return Err("the least or greatest of doubles");
                 }
-                let found = if name == "greatest" {
-                    "greatest"
-                } else {
-                    "least"
+                let found = match name == "greatest" {
+                    true => Expr::greatest(args.clone()),
+                    false => Expr::least(args.clone()),
                 };
-                unless_null(found, take(args))?
+                unless_null(found, args)?
             }
             ("mod", [left, right]) => {
                 self.check_binary(BinOp::Rem, left, right)?;
                 Expr::binary(BinOp::Rem, taken(left), taken(right))
             }
             ("approx_distinct", [value]) => Expr::aggregate(AggFn::ApproxDistinct, taken(value)),
+            ("arbitrary", [value]) => Expr::aggregate(AggFn::AnyValue, taken(value)),
             ("trim" | "ltrim" | "rtrim", [_, Expr::Str(_)]) => return Ok(None),
             ("trim" | "ltrim" | "rtrim", [_]) => {
                 args.push(Expr::Str(SPACES.into()));
@@ -456,7 +497,7 @@ impl<'c, 'a> Names<'c, 'a> {
             }
             ("regexp_like", [text, Expr::Str(pattern)]) => {
                 let finds = Pattern::read(pattern)?.finds;
-                Expr::call("regexp_matches", [taken(text), Expr::Str(finds.into())])
+                Expr::regexp_matches(taken(text), finds)
             }
             ("regexp_replace", [text, Expr::Str(pattern)]) => {
                 let pattern = Pattern::read(pattern)?.each_match()?;
@@ -472,7 +513,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 let pattern = Pattern::read(pattern)?.each_match()?;
                 let text = repeatable(text)?;
                 let longer = replace_all(text.clone(), pattern.text, r"\0#".into());
-                let length = |text| Expr::call("length", [text]);
+                let length = |text| Expr::length(text);
                 Expr::binary(BinOp::Sub, length(longer), length(text))
             }
             ("regexp_extract", [text, Expr::Str(pattern)]) => extract(text, pattern, 0)?,
@@ -487,15 +528,12 @@ impl<'c, 'a> Names<'c, 'a> {
                 }
                 let [from, to] = [from, to].map(|time| match self.is_date(time) {
                     true => taken(time),
-                    false => {
-                        let unit = Expr::Str("millisecond".into());
-                        Expr::call("date_trunc", [unit, taken(time)])
-                    }
+                    false => Expr::date_trunc("millisecond", taken(time)),
                 });
-                Expr::call("date_sub", [Expr::Str(unit.into()), from, to])
+                Expr::date_sub(unit, from, to)
             }
             ("date", [time]) => Expr::cast(taken(time), "date"),
-            ("to_unixtime", [time]) => Expr::call("epoch", [taken(time)]),
+            ("to_unixtime", [time]) => Expr::epoch(taken(time)),
             ("date_trunc", [Expr::Str(unit), time]) => {
                 let unit = field(unit).ok_or(DIFFERS)?;
                 if !self.may_be(time, Alike::Date) {
@@ -505,16 +543,16 @@ impl<'c, 'a> Names<'c, 'a> {
                     return Err("a DATE_TRUNC of what may be a DATE");
                 }
                 // There it is a DATE, and here a TIMESTAMP.
-                let trunc = Expr::call("date_trunc", [Expr::Str(unit.into()), taken(time)]);
+                let trunc = Expr::date_trunc(unit, taken(time));
                 Expr::cast(trunc, "date")
             }
             ("extract", [Expr::Str(name), time]) => {
-                let field = Expr::Str(field(name).ok_or(DIFFERS)?.into());
-                Expr::call("extract", [field, taken(time)])
+                let field = field(name).ok_or(DIFFERS)?;
+                Expr::extract(field, taken(time))
             }
             (name, [time]) => {
-                let field = Expr::Str(field(name).ok_or(DIFFERS)?.into());
-                Expr::call("extract", [field, taken(time)])
+                let field = field(name).ok_or(DIFFERS)?;
+                Expr::extract(field, taken(time))
             }
             _ => return Err(DIFFERS),
         }))
@@ -526,6 +564,31 @@ impl<'c, 'a> Names<'c, 'a> {
 const SPACES: &str = "\t\n\u{B}\u{C}\r\u{1C}\u{1D}\u{1E}\u{1F} \u{1680}\u{2000}\u{2001}\u{2002}\
                       \u{2003}\u{2004}\u{2005}\u{2006}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\
                       \u{205F}\u{3000}";
+
+/// Whether `expr` is a number or a truth, whatever dates it is computed from.
+fn is_no_date(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Agg { func, .. } => matches!(func, AggFn::Sum | AggFn::Avg | AggFn::ApproxDistinct),
+        Expr::Call { name, .. } => {
+            const NUMBERS: [&str; 6] = [
+                "date_diff",
+                "date_sub",
+                "epoch",
+                "extract",
+                "length",
+                "to_unixtime",
+            ];
+            field(name.0).is_some() || (NUMBERS.iter()).any(|own| own.eq_ignore_ascii_case(name.0))
+        }
+        Expr::Binary { .. }
+        | Expr::Compare { .. }
+        | Expr::And(..)
+        | Expr::Or(..)
+        | Expr::Not(_)
+        | Expr::IsNull { .. } => true,
+        _ => false,
+    }
+}
 
 /// The units of Trino's DATE_DIFF.
 const UNITS: [&str; 9] = [
@@ -570,13 +633,22 @@ fn read_cast(expr: &mut Expr<'_>, to: &str) -> Check {
     match (to.to_ascii_lowercase().as_str(), &*expr) {
         // A tie goes away from zero there, and here to the even number. An integer stays itself.
         ("integer" | "int" | "bigint", _) => {
-            *expr = Expr::call("round", [taken(expr)]);
+            *expr = Expr::round(taken(expr));
             Ok(())
         }
-        ("varchar" | "date", _) => Ok(()),
+        // A date or time is refused as a part of a text: there a fraction of a second keeps its
+        // zeros, and a year BC is negative.
+        ("varchar", _) => {
+            *expr = Expr::binary(BinOp::Concat, taken(expr), Expr::Str("".into()));
+            Ok(())
+        }
+        ("date" | "boolean", _) => Ok(()),
         ("timestamp", Expr::Str(text)) if fraction_digits(text) <= 3 => Ok(()),
         ("timestamp", _) => Err("a cast to TIMESTAMP, there of milliseconds"),
-        _ => Err("a cast but to INTEGER, BIGINT, DOUBLE, VARCHAR, DATE or TIMESTAMP"),
+        ("timestamp with time zone", _) => {
+            Err("a TIMESTAMP with a time zone, there of milliseconds")
+        }
+        _ => Err("a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP"),
     }
 }
 
@@ -586,14 +658,13 @@ fn fraction_digits(time: &str) -> usize {
     time.split_once('.').map_or(0, digits)
 }
 
-/// `function`, a GREATEST or LEAST, of `args`, or NULL if one of them is.
-fn unless_null<'a>(function: &'static str, args: Vec<Expr<'a>>) -> Result<Expr<'a>, &'static str> {
+/// `found`, the greatest or least of `args`, or NULL if one of them is.
+fn unless_null<'a>(found: Expr<'a>, args: &[Expr<'a>]) -> Result<Expr<'a>, &'static str> {
     let known = |arg: &Expr<'_>| matches!(arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_));
     let mut tests: Vec<Expr<'a>> = Vec::new();
     for arg in args.iter().filter(|arg| !known(arg)) {
         tests.push(Expr::not_null(repeatable(arg)?));
     }
-    let found = Expr::call(function, args);
     let all = tests
         .into_iter()
         .reduce(|left, right| Expr::And(Box::new(left), Box::new(right)));
@@ -611,14 +682,8 @@ fn extract<'a>(text: &Expr<'a>, pattern: &str, group: i64) -> Result<Expr<'a>, &
     let pattern = Pattern::read(pattern)?;
     let (whole, group) = pattern.extract(group)?;
     let text = repeatable(text)?;
-    let found = Expr::call(
-        "regexp_matches",
-        vec![text.clone(), Expr::Str(pattern.text.into())],
-    );
-    let part = Expr::call(
-        "regexp_replace",
-        vec![text, Expr::Str(whole.into()), Expr::Str(group.into())],
-    );
+    let found = Expr::regexp_matches(text.clone(), pattern.text);
+    let part = Expr::regexp_replace([text, Expr::Str(whole.into()), Expr::Str(group.into())]);
     Ok(Expr::Case {
         branches: vec![(found, part)],
         otherwise: None,
@@ -628,7 +693,7 @@ fn extract<'a>(text: &Expr<'a>, pattern: &str, group: i64) -> Result<Expr<'a>, &
 fn replace_all(text: Expr<'_>, pattern: String, replacement: String) -> Expr<'_> {
     let written = [pattern, replacement, "g".into()].map(|text| Expr::Str(text.into()));
     let args: Vec<_> = std::iter::once(text).chain(written).collect();
-    Expr::call("regexp_replace", args)
+    Expr::regexp_replace(args)
 }
 
 /// A copy of `expr`, to stand beside it: one of a subquery would be another of the same number.
@@ -637,14 +702,6 @@ fn repeatable<'a>(expr: &Expr<'a>) -> Result<Expr<'a>, &'static str> {
         true => Err("a function read as one of its argument twice, of a subquery or a long one"),
         false => Ok(expr.clone()),
     }
-}
-
-fn has_query(expr: &Expr<'_>) -> bool {
-    let is_one = matches!(
-        expr,
-        Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
-    );
-    is_one || children(expr).into_iter().any(has_query)
 }
 
 fn taken<'a>(expr: &mut Expr<'a>) -> Expr<'a> {

@@ -10,9 +10,9 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use wcol_data::error::WcolResult;
+use wcol_data::float_key::float_key;
 use wcol_data::mask::is_set;
 use wcol_data::{emptied_views, Entry, OwnedWcolBatch, WcolBatch, WcolColumn};
-use wcol_predicate::float_key::float_key;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use crate::kernels::sort::{cmp_sort_presence, RowSortKey};
@@ -71,8 +71,7 @@ impl TopKOp {
         let mut op = Self::new(keys, n);
         for batch in batches {
             let mut col_view = Vec::new();
-            let selected = batch.selection_mask().and_then(|mask| mask.words());
-            op.push_batch(&batch.view_with(&mut col_view), selected, usize::MAX, 0)?;
+            op.push_batch(&batch.view_with(&mut col_view), None, usize::MAX, 0)?;
         }
         op.finish()?
             .ok_or_else(|| "top-k finished before any batch".into())

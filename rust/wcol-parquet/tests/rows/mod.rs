@@ -5,7 +5,7 @@ use crate::oracle::{Column as Rows, Values};
 use crate::support::Value;
 use wcol_data::Entries;
 use wcol_data::WcolColumn;
-use wcol_parquet::encoding::Physical;
+use wcol_parquet::Physical;
 
 pub fn is_bytes(physical: Physical) -> bool {
     matches!(
@@ -54,7 +54,7 @@ pub fn empty(physical: Physical) -> Rows {
 
 /// Append a batch's rows of a column, dictionary ids resolved.
 pub fn append(rows: &mut Rows, column: WcolColumn) {
-    let present = column.nulls();
+    let present = column.present();
     rows.present.extend(present.iter().map(|&p| p != 0));
     match (column, &mut rows.values) {
         (WcolColumn::I64 { values, .. }, Values::Int(o)) => o.extend(values.iter()),

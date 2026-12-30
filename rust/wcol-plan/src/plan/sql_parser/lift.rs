@@ -9,15 +9,14 @@
 use super::inline::{grouped, has_window};
 use super::split::{column, is_alias, nest};
 use super::walk::children_mut;
-use super::{Expr, Names, SelectItem, Written};
+use super::{Expr, Names, SelectItem, Stem, Written};
 
 /// `query`'s windows, named `#w0`, `#w1`... in `names`, and each column its expressions read,
 /// nested in the query that computes its SELECT list and ORDER BY, which read them by name.
 /// `None` where no window stands inside an expression, which the planner computes as written.
 pub(super) fn lift<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
-    let inside = |expr: &Expr<'_>| has_window(expr) && !matches!(expr, Expr::Window(_));
     let selected = |expr: &Expr<'_>| query.select.iter().any(|item| item.expr == *expr);
-    let in_select = query.select.iter().any(|item| inside(&item.expr));
+    let in_select = query.select.iter().any(|item| window_inside(&item.expr));
     let in_order =
         (query.order_by.iter()).any(|item| has_window(&item.expr) && !selected(&item.expr));
     if !(in_select || in_order) || grouped(query) {
@@ -41,6 +40,11 @@ pub(super) fn lift<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<
     Some(nest(query.clone(), inner, outer, order))
 }
 
+/// Whether `expr` computes with a window's value.
+pub(super) fn window_inside(expr: &Expr<'_>) -> bool {
+    has_window(expr) && !matches!(expr, Expr::Window(_))
+}
+
 /// `expr` over `inner`: each window and column it reads an item of `inner`, read by name.
 /// Identical windows share one item.
 fn lift_reads<'a>(
@@ -52,7 +56,7 @@ fn lift_reads<'a>(
         Expr::Ident(name) | Expr::Qualified { column: name, .. } => *name,
         Expr::Window(_) => {
             let lifted = inner.iter().filter(|item| has_window(&item.expr)).count();
-            names.made_up(format!("#w{lifted}"))
+            names.made_up(Stem::Window, lifted)
         }
         _ => {
             return (children_mut(expr).into_iter())

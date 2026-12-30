@@ -31,7 +31,7 @@ unchanged.
 | --- | --- | --- |
 | 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol-host/src/run_native/task.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
-| 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes a `Task` out of its slot in the table (`table.rs`, `Table::start`); the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
+| 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<Guarded>` (`threads/state.rs`), changed only by the call that tells the waiting threads (`Signals::change`), a worker takes a `Task` out of its slot in the table (`table.rs`, `Table::start`); the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_run_fails_with_reads_in_flight` |
@@ -116,14 +116,15 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
     `input_absent`.
   - **Output on Workers:** `output_len`, `output_ptr`, `output_release` and `output_done`.
   - **Native only** (`native` feature): `output_take`, `output_give`, `input_give` and
-    `input_take` (section 4), and `read_lend` and `read_give_back` (section 5).
+    `input_take` (section 4), and `read_lend`, `read_give_back`, `spill_run_lend` and
+    `spill_run_done` (section 5).
   - **Stepping:** `step(max_work)` returns `STEP_PROGRESS`, `STEP_RUNNABLE`, `STEP_FINISHED`,
     `STEP_FAILED`, `STEP_SPILL_EXEC` or `STEP_RESIDENT_READY`.
   - **Reads:** `read_at` and `take_read_at`. A scan's read lands in its own read buffer: lent
     natively (`read_lend`, `read_give_back`), written in place on Workers (`read_room`,
     `read_landed`). A claim's answer and a page copy's read go in with
     `complete_read_at(ticket, Vec<u8>)`. Claims are reads at `CLAIM_TICKETS`.
-  - **Spill:** `spill_op` and its buffers, then `complete_spill`.
+  - **Spill:** `host_op`, what the task waits on its host for, then `complete_spill`.
 - **The Workers loop** (`src/runtime/host/stream-pool.ts`, `run`):
   - up to `STEPS_PER_RUN` (64) steps of `wcs_sp_step(handle, 100)`;
   - a read the session offers is taken, started, and stepping goes on;
@@ -212,7 +213,8 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   not "can progress". A task parks only when its last pass did none of these:
   - a step reported `STEP_PROGRESS`;
   - the session offered a read and it was taken;
-  - a spill op was pending (`spill_op` not 0);
+  - the session offered a spill op and it was taken; while it is out, that alone keeps no task
+    from parking, and its completion wakes the task;
   - a buffer moved;
   - a completion was applied.
 
@@ -257,8 +259,7 @@ The transitions are pure functions on a slot: `wake`, `start`, `turned_away`, `t
 What each makes of each state is one table, at the top of `wcol-host/src/run_native/run.rs`,
 which `every_state_takes_the_events_the_table_allows_and_refuses_the_rest` checks whole. A pair
 it leaves empty is a `BadTransition`, a scheduler bug reported as `NativeError::Scheduler`,
-which fails the run and leaves the slot as it was. A task that its slot then does not take back
-is kept until every thread has stopped, as a spill op of its own may still use its memory.
+which fails the run and leaves the slot as it was.
 
 **Built** as `wcol-host/src/run_native/run.rs`, with the table both executors own in
 `table.rs`: the slots, the ready queue, each task's completions, the claim queues and the pool,
@@ -280,8 +281,10 @@ or I/O is out; with neither, refuse the growths that wait, as no memory comes ba
 and with none of those, stalled, unless a crossing end is held that may still wake a task.
 
 There is no `Failed` state: a failed task ends the whole run. The threaded executor records the
-first error (`State::failed`), sets `Shared::over` so a running task stops at its next
-pass, and joins every thread, with the I/O in flight, before any task or lent buffer drops. A
+first error (`State::failed`), sets `Signals::over` so that a running task stops after the
+step it is in, and joins every thread, with the I/O in flight, before it returns. A stopped task
+goes back in its slot whatever came for it as it ran, as its worker asks again, under the lock,
+whether the run is over (`a_task_woken_as_it_ran_makes_no_pass_once_the_run_is_over`). A
 task that fails, opening or running, goes back in its slot with its edge ends until then
 (`failed`), so the first error is its own: a neighbour cannot fail first at an end gone
 (`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`).
@@ -460,12 +463,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Completions go to a per-task queue and wake the task.** The worker that next runs the task
   applies them before stepping: `complete_read_at`, `complete_spill`. An I/O thread never
   touches a session.
-- **Memory lent to an I/O operation stays lent until the operation completes, or until its
-  cancellation is confirmed.**
-  - A failed or cancelled job waits for its outstanding I/O before dropping any session or
-    buffer.
-  - This is what lets reads land in a scan's own buffers, and spill go from and to a reducer's
-    own blocks, without any other part of the task being touched by another thread.
+- **An I/O operation owns the memory it uses.** The buffer moves out of the session with the
+  operation, and back with its completion, so nothing is copied and nothing is shared.
+  - This is what lets reads land in a scan's own buffers, and spill go from and to a task's
+    own blocks, without any part of the task being touched by another thread.
+  - A failed or cancelled job still waits for its outstanding I/O before it returns.
 - **Reads:** `pread` on the job's file (`Source::File`), on an I/O thread, or inline on the
   single-thread executor. The scanner's read window bounds how many are in flight, as on
   Workers.
@@ -481,7 +483,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Files elsewhere** (2026-12-24): a file in S3 or at a URL is a `Source::Remote`, whose bytes a
   `RangeRead` gets, `wcol-remote`'s `RemoteFile` for the `wcol` command. Its reads are the ones a
   local file would have, on the same I/O threads and into the same buffers, so they count in the
-  same floors and nothing is kept beside them. Two numbers differ, as such a read waits for a
+  same floors. Two numbers differ, as such a read waits for a
   server and not for this machine:
   - up to `REMOTE_READS` (64) I/O threads, started when a read finds none idle, and no more than
     `IO_PLACES`;
@@ -489,7 +491,14 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     has two reads of its window in flight, and more scans are how more are.
 
   Without a file elsewhere the command makes no client, reads no setting and starts no thread
-  for them. Every read of a file asks for the version that its footer came from, and a file with
+  for them.
+
+  A file is opened by its last 64 KiB, in one request. Where a whole column chunk lies in those, as
+  all of a small file does, the command and the library keep them, and a read inside them asks for
+  nothing. They count in the query's memory, and a query of over 64 files keeps none. The server
+  keeps none either: its cache has a small file whole from the first read of it.
+
+  Every request for a file's bytes asks for the version that its footer came from, and a file with
   neither a strong ETag nor a time is refused, as nothing could tell that it changed. Where it has
   both an ETag and a time, both must stay the same.
 
@@ -534,7 +543,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has
     its name, every file in it is whole. A sorted export has a range worker, and so a file, for
     each thread, as far as its rows and the workers' sinks fit the budget, the sinks in a quarter
-    of it (`range_sort::shared_partitions`).
+    of it (`range_sort::shared_partitions`). A key of few values has fewer: a value's rows are all
+    one worker's. A number without footer bounds, as a `DOUBLE` of a file WCOL wrote, splits no
+    rows. Sorted by an integer and then by one, the rows split by the integer, if the budget has
+    room for them all in one worker beside the others' sinks, as one range may have nearly all of
+    them, and the footer tells their bytes: not those of a computed text, nor of texts in a
+    dictionary (`range_exchange_for`). Else one worker sorts them all.
   - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
     other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
     one footer places every row group, by the plan of a bucket export's concat
@@ -543,16 +557,19 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **Dictionaries** (`wcol-parquet/src/writer/dictionary.rs`): rows that gather in a row group go
     to a dictionary a column, a run of held rows at a time, for as long as it and its ids take
     less than half the plain values, and it no more than a quarter of the row group's bytes. The
-    chunk then goes on in plain pages. A column that reaches the sink as ids keeps its own.
+    chunk then goes on in plain pages. A column that reaches the sink as ids keeps its own
+    dictionary; where the next rows come with another, as each batch of a join's does, a row group
+    of under 8,192 rows goes on with plain values, and a longer one ends.
   - **Memory:** a scan's sink holds at most a row group's encoded pages and dictionaries, 16 MiB,
     and a quarter as much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
-    export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the
+    export 16 MiB of rows. A task that writes a step's table holds a quarter as much of rows too
+    (`table_format`), so at most 4 MiB, and starts a row group each time. So an unordered export needs no more memory for more rows, but for the
     file's footer, which grows with each row group's columns and is held until the end, uncounted.
     Its scans take turns where they do not fit together, and wait for room for a large page or
     long text, which a small budget may still refuse
     (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
-- **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
-  same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
+- **Spill:** reducer v2's three spill ops (`HostOp::Put`, `Commit` and `Read`) go to files. The
+  R2 pool driver is told the same ones, as codes, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`wiring::Sizes`, which its floor
   is counted from too): each of the reducer's writes is a part, and there is no 5 MiB part
   buffer, which R2's equal parts need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers pass). Tested
@@ -561,15 +578,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - Each task that spills appends its runs to one temporary file under `TMPDIR`
     (`run_native/spill.rs`). A task writes one run at a time, so a run is one extent, read back
     by offset.
-  - A put writes the reducer's write where it lies in its spill block
-    (`Reducer::pending_write`), and a read lands in the reducer's read buffer: no copy.
+  - A put writes the task's part from where it lies in its spill block, and a read lands in the
+    task's read block: no copy.
   - Both run on an I/O thread, as buffered `pwrite` and `pread` with no `fsync`
     (`spill::SpillIo`), or inline on the single-thread executor. The worker plans the op, its
-    file and offset, under the task (`Spill::put`, `Spill::read`), and lends the I/O thread the
-    block the op names (`spill::Lent`). The reducer cannot reach the block until the
-    completion is applied: the session steps no reducer while its spill op is pending
-    (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
-    needs no I/O, and completes on the worker.
+    file and offset, under the task (`Spill::put`, `Spill::read`), and moves the block out of
+    the session into it (`StreamPoolSession::spill_run_lend`, `RunBlock`). The completion gives
+    the block back as the op is done (`spill_run_done`): until then the session steps nothing
+    that uses it, and a task has one spill op out at a time. A commit needs no I/O, and
+    completes on the worker.
   - Under a cgroup's memory limit each write to a file, a spill's or an export's, waits until the
     disk has that file's pages if the disk is far behind (`file_at::keep_pace`): if pages it has
     yet to take hold over an eighth of the limit. They count towards the limit and none can be
@@ -591,10 +608,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   `wcol --memory`). Grants are built, merge fan-in included (stage 6, below). Engine memory is measured as the
   allocator's peak above the run's start (`alloc_track`, `native_bench`'s `peak_bytes`), and a
   counted run checks every reservation against it (below). Process memory is reported apart
-  from it (`native_bench`'s `counted.process`, below). **Open point:** the
-  floors overstate what tasks open with, by up to ten times on 500k at four workers (Q8: 521
-  MiB of floors, a 56 MiB peak), because a reducer's floor counts its group table at its
-  planned target. Which floor each kind declares is decided with stage 6.
+  from it (`native_bench`'s `counted.process`, below). Until stage 6 the floors were up to ten
+  times what tasks opened with, on 500k at four workers (Q8: 521 MiB of floors, a 56 MiB peak),
+  as a reducer's counted its group table at its planned target. It counts the table at its
+  opening size now, as below.
 - **The host has one budget,** given or detected. Before opening any task, it sums each task's
   floor once, as the task's own sum gives it, with its session's own structures, a constant
   and an amount a port (`run_native/floors.rs`: `floor`, `SESSION_BYTES`, `PORT_BYTES`):
@@ -624,11 +641,24 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     width nor its producers' dictionaries, so the rows a sort or a late read's join holds past
     those, the two copies it makes of them and its order of them at the end, and twice the
     dictionaries its ports keep for rows to come (a table's room, `dictionary_bytes`), are
-    granted as they arrive (`Rows::held`): it reads on only once they fit.
+    granted as they arrive (`Rows::held`): it reads on only once they fit. A merging one that
+    sorts under a limit cannot spill the groups it keeps, so its floor holds room for all the
+    limit would keep (`values::sort_room`). The limit is often a cap on an answer's rows, which
+    few answers fill, so a graph that only this room puts over the budget still runs, with what
+    the budget has left as the room, and asks a grant for each group past it
+    (`floors::reserve_to_run`, `SortRoom`). The groups' tables are left no share then, as they
+    can spill. `check_budget`, which decides whether to plan fewer tasks, counts the whole room:
+    a graph is cut only where no plan has room for all of it. A merge into Parquet is never cut,
+    as its floor also holds a row group;
   Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
   hash of the columns every one of its windows partitions by, and once its producers have ended,
   each part is read back, its windows computed and its rows sent before the next. A part refused
-  room is split again by the hash's next digit. A join task's rows spill the same way by its
+  room is split again by the hash's next digit. Those rows ask for room for all of their copy too
+  (`Tail::copied`), though the task allocates one column of it at a time: gathered from thousands
+  of small batches, they stay resident until the last column has gone and mimalloc gives its pages
+  back. Uncounted, 7 million rows of a 1.5 GiB budget passed a 2 GiB cgroup, which stopped the
+  run. Gathering a few batches at a time and giving pages back after each holds the rows once,
+  but it takes both, and the engine does not know its host's allocator. A join task's rows spill the same way by its
   key's hash: refused room for its build rows or their table, it writes those, the build rows
   still to come and then all its probe rows to the same 16 parts, and joins a part at a time,
   build rows first. One that is granted its room spills nothing. Its blocks are in the task's
@@ -660,6 +690,35 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   the same checks, each at about the least budget that answers it, and to their answers with no
   budget: `cargo run --release -p wcol --example memory_fuzz --features
   native,alloc-track-native -- --seconds 60`, then `--seed N` to run a failure again.
+- **A graph whose floors leave too little room is planned again with fewer tasks** (`fewer` in
+  `rust/wcol/src/native_job.rs`). Before each of a job's graphs runs within a budget, `check_budget`
+  sums its floors, unless no stage but its scans has a second task: such a graph cannot shrink.
+  With two tasks a stage or more, they must leave an eighth of the budget for tasks to grow in
+  (`room_to_grow`), the part scans take turns to leave. Without that rule, a join ran as one task
+  within 156 MiB and as two within 160, whose floors left 4 for a page of long texts that needed 7:
+  it was refused with more memory than answered it. Refused, a graph is planned with at most half
+  as many joins, reducers and finalisers a stage as its widest had (`plan_next_within`), until one
+  has room, one task is refused, or fewer made the sum no lower. More rows then go to each task,
+  which spills what it has no memory for; a sorted export's range workers, or its root, spill
+  nothing, and one of more rows than fit is refused as it runs. A graph with room is checked once
+  and is the plan it always was. One that fits without it still runs where fewer tasks would need
+  as much. Where none fits, the last is run: with less room for a sort under a limit if that is all
+  it is over by (above), and else refused with its own sum. A count the job fixes (`hashReducers`)
+  stays, and so does the count of scans.
+  - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an
+    unordered `LIMIT` keeps, the last digits of a sum of floats, and how many files an export to a
+    folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.
+  - **Only this host does so.** Workers and the browser plan a graph once.
+  - **The eighth is no promise.** What cannot spill and needs more than is left when it asks can
+    still be refused, by a budget larger than one that answered: a page larger than the eighth,
+    the copy of a batch's texts an export makes (`RowOutput::offer_from`), or a sorted export's
+    rows.
+- **A join has tasks for the threads it runs on** (`join_task_count`). It needs one for each 8
+  million rows of the side it probes with, and gets one for each 256K, up to the threads: past
+  them, tasks only take turns. A budget that has no room for them takes fewer (above). **So a plan
+  depends on the threads too:** what the number of tasks may change (above) may differ between two
+  machines, or two `--threads`. The host says how many it has as it plans
+  (`PlannerHints::threads`), and Workers and the browser say nothing.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as
@@ -854,11 +913,10 @@ for more before it spills, and spills only if the host refuses. This is the firs
 proposal's redistribution (§12). Reviewed on 2026-12-06: the approach is approved, with the
 changes below folded in. **Built 2026-12-10** (stage 6), merge fan-in on 2026-12-11.
 
-**Decided, outstanding (2026-12-10):** stage 6 keeps the three terms, floor, grant and budget,
-and keeps permanent growth (`extra_bytes`) apart from the temporary peak while a table resizes
+**Decided (2026-12-10), and built:** stage 6 keeps the three terms, floor, grant and budget, and
+keeps permanent growth (`extra_bytes`) apart from the temporary peak while a table resizes
 (`temporary_bytes`). A reducer asks for more memory before it spills, including memory that
-finished scans have released. None of the pool, `Grow` or credits is built. Q32 (a group per
-row on the subsets, the worst spiller) is the case to measure first.
+finished scans have released.
 
 - **Three terms:**
   - **floor:** what a task needs to make progress, spilling included. Reserved at open, never
@@ -883,9 +941,9 @@ row on the subsets, the worst spiller) is the case to measure first.
   - `wcol-aggregate` computes both from the table and what ran out (`growth`): extra is what
     the table and its group order hold at the new size beyond the old, and temporary is the
     largest old buffer the doubling moves.
-  - It travels as one more reducer host op, `SPILL_OP_GROW` (`transport/spill.rs`), beside a
-    spill run's put, commit and read: no new channel, accessor or Wasm export. Its payload is
-    the two sizes. The host completes it ok, granted, or not, refused, which reaches the
+  - It is one more reducer host op, `HostOp::Grow` (`transport/spill.rs`), beside a spill
+    run's put, commit and read: no new channel, accessor or Wasm export. It holds the two
+    sizes. The host completes it ok, granted, or not, refused, which reaches the
     reducer as `Event::Refused`. Permanent and temporary bytes stay separate throughout.
     A top-k scan and a rows finaliser send the same op, with no temporary bytes, for the rows
     they keep (`spill::Room`), and the host grants it as it grants a reducer's.
@@ -1014,7 +1072,9 @@ row on the subsets, the worst spiller) is the case to measure first.
   - **Each allocation is credited back only when it is freed:** a task's floor, grants and any
     temporary bytes when it ends and its session is dropped, but for its output slots. Its
     consumers may still hold those, and give them back to be freed only later, so they stay
-    counted until the run ends. A read in flight is its scan's own buffer, in its floor.
+    counted until the run ends. A read in flight is its scan's own buffer, in its floor. One
+    that is still out when its scan ends early, with the rows its limit takes, is the exception:
+    the floor is credited, and no budget counts that buffer until the read lands (section 3).
 - **Limits:**
   - **A table much bigger than the CPU cache makes every lookup slower.** Growth is for
     avoiding a spill, not a goal of its own.
@@ -1106,8 +1166,8 @@ row on the subsets, the worst spiller) is the case to measure first.
   sums are the exception: they depend on the order they add in (one-host.md decision 6).
 - **Built:** `run_native(exec, sources, executor)` takes `Executor::Single(Order::Tiers)`,
   `Executor::Single(Order::Seeded(seed))` (reads and spill complete after a seeded delay of up
-  to `MAX_IO_DELAY` steps), or `Executor::Threads(Threads { workers, io, io_places,
-  io_jitter })`.
+  to `MAX_IO_DELAY` steps), or `Executor::Threads(threads)`, whose `Threads` has
+  `workers`, `io`, `io_places` and `io_jitter`.
 - **Tested:** `executors()` (`wcol/tests/common/jobs.rs`) is tier order, 20 seeds, and the
   threaded executor at 1, 2, 4 and 8 workers, with read jitter, and with a one-place
   submission queue. Row, aggregate, hash, export and failure jobs run on all of them
@@ -1183,7 +1243,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    - A place is reserved before a request is taken. A full submission queue parks the task;
      it never blocks the worker.
    - Completions are queued per task and applied between steps.
-   - Lent memory stays lent until its operation completes or its cancellation is confirmed.
+   - An operation owns the memory it uses, and gives it back with its completion.
    - Claims are answered inline from per-group queues.
 7. **Each task's floor is reserved at open, and each byte is counted once.** Floors over
    budget are a typed error. Engine memory is the budget; process memory is reported beside
@@ -1366,7 +1426,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    memory goes when it ends (section 5).
    - `assert_send::<StreamPoolSession>()` (done 2026-12-10);
    - per-task counters in place of the thread-local ones (done: none remain, and each task's
-     counters are `NativeRun::task_pipeline`);
+     counters are `TaskRun::pipeline`);
    - the worker pool, I/O threads, local reads, claim queues, spill to local files.
    - Tests, all in place (`thread_counts()` and `executors()` in `wcol/tests/common/jobs.rs`):
      - every query equal to the single-thread executor at 1, 2, 4 and N workers: the fixture

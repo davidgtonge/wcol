@@ -1,7 +1,7 @@
-//! Project: keep `SELECT` columns in list order. Rows stay dense; the selection mask is copied.
+//! Project: keep `SELECT` columns in list order. Every row stays.
 
 use wcol_data::error::WcolResult;
-use wcol_data::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
+use wcol_data::{OwnedWcolBatch, WcolBatch, WcolColumn};
 
 pub(crate) struct ProjectOp {
     output_ids: Vec<u32>,
@@ -30,23 +30,14 @@ impl ProjectOp {
                 .ok_or_else(|| format!("project column {id} was not decoded"))?;
             columns.push(*column);
         }
-        Ok(WcolBatch { columns, ..*view })
+        WcolBatch::new(view.row_count, view.dict_scope, columns)
     }
 
-    /// Copy the output columns of `view`, every row, and `selection` with them. It is the one
-    /// copy of a lent batch's rows: the partitioned sink reads its rows by their place in the
-    /// input.
-    pub(crate) fn project(
-        &self,
-        view: &WcolBatch<'_>,
-        selection: Option<&SelectionMask>,
-    ) -> WcolResult<OwnedWcolBatch> {
+    /// Copy the output columns of `view`, every row: the partitioned sink reads its rows by
+    /// their place in the input.
+    pub(crate) fn project(&self, view: &WcolBatch<'_>) -> WcolResult<OwnedWcolBatch> {
         let mut columns = Vec::with_capacity(self.output_ids.len());
-        let mut out = OwnedWcolBatch::from_view(&self.select(view, &mut columns)?, None)?;
-        if let Some(mask) = selection {
-            out.set_selection_mask(mask.clone());
-        }
-        Ok(out)
+        OwnedWcolBatch::from_view(&self.select(view, &mut columns)?, None)
     }
 }
 
@@ -56,7 +47,7 @@ mod tests {
     use wcol_data::OwnedColumn;
 
     #[test]
-    fn project_drops_unlisted_columns_and_keeps_the_mask() {
+    fn project_drops_unlisted_columns() {
         let project = ProjectOp::from_columns(vec![1, 2, 3]).unwrap();
         let batch = OwnedWcolBatch::of_columns(vec![
             OwnedColumn::i64(0, vec![0, 2, 0, 5], vec![1, 1, 1, 1]),
@@ -65,15 +56,9 @@ mod tests {
             OwnedColumn::i64(3, vec![1, 2, 3, 4], vec![1, 1, 1, 1]),
         ])
         .unwrap();
-        let mut mask = SelectionMask::with_rows(4);
-        mask.set_selected(1, true);
-        mask.set_selected(3, true);
         let mut view = Vec::new();
-        let out = project
-            .project(&batch.view_with(&mut view), Some(&mask))
-            .unwrap();
+        let out = project.project(&batch.view_with(&mut view)).unwrap();
         assert_eq!(out.row_count(), 4);
-        assert_eq!(out.effective_selection_mask().selected_count(), 2);
         let mut columns = Vec::new();
         let mut cols: Vec<_> = (out.view_with(&mut columns).columns.iter())
             .map(|col| match col {

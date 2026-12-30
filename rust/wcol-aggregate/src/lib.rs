@@ -65,6 +65,7 @@ pub mod table;
 mod testutil;
 pub mod text;
 
+#[cfg(feature = "test-support")]
 use core::num::NonZeroUsize;
 use core::ops::Range;
 
@@ -80,14 +81,16 @@ use grow::{opening, ORDER_BYTES};
 pub use key::{fingerprint, Fold, Layout};
 pub use machine::step;
 pub use receive::{input_carried, input_lend, input_reclaim};
+#[cfg(feature = "test-support")]
+pub use schema::canonical_key_hash;
+pub use schema::key_hash;
 use schema::Schema;
-pub use schema::{canonical_key_hash, key_hash};
 use spill::Decoded;
 pub use spill::{SpillStats, Volume};
 pub use state::Reducer;
 use state::{
-    Common, FoldScratch, Folded, Group, Input, OutputScratch, Phase, ReceiveWait, Resident,
-    Scratch, Setup, SpillScratch, SpillWait, TakeScratch,
+    Common, Dims, FoldScratch, Folded, Group, Input, OutputScratch, Phase, RebuildWait,
+    ReceiveWait, Resident, Scratch, Setup, SpillScratch, SpillWait, TakeScratch,
 };
 pub use stats::ReduceStats;
 use stream::{FrameKind, StreamError, StreamState};
@@ -248,22 +251,28 @@ fn oom<E>(_: E) -> Error {
 
 impl Reducer {
     pub fn new(config: Config) -> Result<Self, ConfigError> {
-        Self::with_slices(config, NonZeroUsize::MAX)
+        let dims = dims(&config)?;
+        Self::of_dims(config, dims)
     }
 
     /// [`Reducer::new`], decoding at most `rows` rows at a time, so that a test's small frames and
     /// blocks take several slices each, as large ones do.
-    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub fn with_slices(config: Config, rows: NonZeroUsize) -> Result<Self, ConfigError> {
         let mut dims = dims(&config)?;
+        dims.frame_rows = dims.frame_rows.min(rows.get());
+        Self::of_dims(config, dims)
+    }
+
+    /// A reducer of `config`, whose sizes are `dims`.
+    fn of_dims(config: Config, dims: Dims) -> Result<Self, ConfigError> {
         // Every size below is part of this checked total, so none overflows.
         let growth = growth_bytes(&config)?;
         bytes(&config, &dims, dims.most_held, growth)?;
-        dims.frame_rows = dims.frame_rows.min(rows.get());
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
-            streams.push(StreamState::new(Box::default()));
+            streams.push(StreamState::default());
         }
         let states = (s.columns(), Widths::Narrowest);
         let opening = opening(&config, s);
@@ -351,6 +360,43 @@ impl Reducer {
                 ..
             } => &self.common.spills.writing.bytes[..len],
             _ => &[],
+        }
+    }
+
+    /// Move out the block that holds the pending [`Action::Write`]'s bytes, or takes the pending
+    /// [`Action::Read`]'s, and where in it they lie: `None` with neither pending, or with the block
+    /// out already. For a host whose I/O runs on another thread, which then owns what it writes
+    /// from or reads into. The block comes back ([`Self::give_back_block`]) before the reducer is
+    /// stepped again.
+    pub fn lend_block(&mut self) -> Option<(Box<[u8]>, Range<usize>)> {
+        let (block, at) = self.io_block()?;
+        (at.end <= block.len()).then(|| (core::mem::take(block), at))
+    }
+
+    /// Put back the block [`Self::lend_block`] moved out.
+    pub fn give_back_block(&mut self, lent: Box<[u8]>) -> Result<(), Error> {
+        match self.io_block() {
+            Some((block, _)) if block.is_empty() => {
+                *block = lent;
+                Ok(())
+            }
+            _ => Err(Error::Internal("a block given back that was not lent")),
+        }
+    }
+
+    /// The block of the pending write or read, and where in it its bytes lie.
+    fn io_block(&mut self) -> Option<(&mut Box<[u8]>, Range<usize>)> {
+        let spills = &mut self.common.spills;
+        match &self.phase {
+            Phase::Spilling {
+                wait: SpillWait::Write { len, .. },
+                ..
+            } => Some((&mut spills.writing.bytes, 0..*len)),
+            Phase::Rebuilding {
+                wait: RebuildWait::Read(read),
+                ..
+            } => Some((&mut spills.reading.bytes, read.keep..read.keep + read.len)),
+            _ => None,
         }
     }
 }

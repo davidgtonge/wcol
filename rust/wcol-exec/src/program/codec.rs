@@ -218,24 +218,25 @@ fn decode_nested(cur: &mut Cursor<'_>, depth: usize) -> Result<Predicate, Malfor
     })
 }
 
-pub fn encode_agg_kind(kind: AggKind, out: &mut Vec<u8>) {
+/// `kind`, or `COUNT(*)`, which is of no column.
+fn encode_agg_kind(kind: Option<AggKind>, out: &mut Vec<u8>) {
     out.push(match kind {
-        AggKind::CountStar => 1,
-        AggKind::Count => 2,
-        AggKind::Sum => 3,
-        AggKind::Avg => 4,
-        AggKind::Min => 5,
-        AggKind::Max => 6,
-        AggKind::CountDistinct => 7,
-        AggKind::ApproxDistinct => 8,
-        AggKind::VarPop => 9,
-        AggKind::VarSamp => 10,
+        None => 1,
+        Some(AggKind::Count) => 2,
+        Some(AggKind::Sum) => 3,
+        Some(AggKind::Avg) => 4,
+        Some(AggKind::Min) => 5,
+        Some(AggKind::Max) => 6,
+        Some(AggKind::CountDistinct) => 7,
+        Some(AggKind::ApproxDistinct) => 8,
+        Some(AggKind::VarPop) => 9,
+        Some(AggKind::VarSamp) => 10,
     });
 }
 
-pub fn decode_agg_kind(cur: &mut Cursor<'_>) -> Result<AggKind, Malformed> {
-    Ok(match cur.u8()? {
-        1 => AggKind::CountStar,
+fn decode_agg_kind(cur: &mut Cursor<'_>) -> Result<Option<AggKind>, Malformed> {
+    Ok(Some(match cur.u8()? {
+        1 => return Ok(None),
         2 => AggKind::Count,
         3 => AggKind::Sum,
         4 => AggKind::Avg,
@@ -246,27 +247,37 @@ pub fn decode_agg_kind(cur: &mut Cursor<'_>) -> Result<AggKind, Malformed> {
         9 => AggKind::VarPop,
         10 => AggKind::VarSamp,
         tag => return unknown("aggregate", tag),
-    })
+    }))
 }
 
 pub fn encode_agg(agg: &AggExpr, out: &mut Vec<u8>) {
-    encode_agg_kind(agg.kind, out);
-    out.push(agg.column.is_some() as u8);
-    if let Some(column) = agg.column {
+    let offset = match *agg {
+        AggExpr::CountStar => 0,
+        AggExpr::Of { offset, .. } => offset,
+    };
+    encode_agg_kind(agg.kind(), out);
+    out.push(u8::from(agg.column().is_some()));
+    if let Some(column) = agg.column() {
         push_u32(out, column);
     }
-    out.push(agg.offset as u8);
+    out.push(offset as u8);
 }
 
 pub fn decode_agg(cur: &mut Cursor<'_>) -> Result<AggExpr, Malformed> {
     let kind = decode_agg_kind(cur)?;
     let column = cur.option("option's flag", Cursor::u32)?;
     let offset = cur.u8()? as i8;
-    Ok(AggExpr {
-        kind,
-        column,
-        offset,
-    })
+    match (kind, column) {
+        (None, None) if offset == 0 => Ok(AggExpr::CountStar),
+        (Some(kind), Some(column)) => Ok(AggExpr::Of {
+            kind,
+            column,
+            offset,
+        }),
+        _ => Err(Malformed::Invalid(
+            "COUNT(*) of a column or constant, or another aggregate of no column",
+        )),
+    }
 }
 
 pub fn encode_sort_key(key: &SortKey, out: &mut Vec<u8>) {
@@ -342,6 +353,8 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
                 Pick::Last => 2,
                 Pick::Least => 3,
                 Pick::Greatest => 4,
+                Pick::FirstPresent => 5,
+                Pick::LastPresent => 6,
             });
             encode_frame(frame, out);
         }
@@ -429,6 +442,8 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
                 2 => Pick::Last,
                 3 => Pick::Least,
                 4 => Pick::Greatest,
+                5 => Pick::FirstPresent,
+                6 => Pick::LastPresent,
                 tag => return unknown("row of a window's frame", tag),
             },
             frame: decode_frame(cur)?,

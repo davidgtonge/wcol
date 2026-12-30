@@ -22,7 +22,7 @@ use wcol_aggregate::agg::{write, Agg, State};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::CANONICAL;
-use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
+use wcol_aggregate::schema::{put_key, AggKind, AggSpec, KeyKind, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{Cut, Limit, ReduceStats};
@@ -30,7 +30,7 @@ use wcol_aggregate::{Cut, Limit, ReduceStats};
 const RUNS: usize = 3;
 
 #[derive(Clone, Copy)]
-enum KeyKind {
+enum Keys {
     Int1,
     Int2,
     StringInt,
@@ -39,7 +39,7 @@ enum KeyKind {
 #[derive(Clone, Copy)]
 struct Case {
     name: &'static str,
-    key: KeyKind,
+    key: Keys,
     /// Distinct keys. `rows / distinct` is the mean rows per group.
     distinct: usize,
     /// Rows packed into each Partial frame. 0 means as many as a payload holds.
@@ -48,21 +48,21 @@ struct Case {
     start_groups: usize,
 }
 
-fn schema(key: KeyKind) -> Schema {
+fn schema(key: Keys) -> Schema {
     let spec = |kind, agg| AggSpec {
         kind,
         column: 0,
         agg,
     };
     let aggs = vec![
-        spec(0, Agg::Count),
-        spec(2, Agg::SumInt),
-        spec(3, Agg::SumInt),
+        spec(AggKind::CountStar, Agg::Count),
+        spec(AggKind::Sum, Agg::SumInt),
+        spec(AggKind::Avg, Agg::SumInt),
     ];
     match key {
-        KeyKind::Int1 => Schema::new(1, 0, 0, aggs),
-        KeyKind::Int2 => Schema::new(2, 0, 0, aggs),
-        KeyKind::StringInt => Schema::new(2, 0, 0b01, aggs),
+        Keys::Int1 => Schema::new(&[KeyKind::Int], aggs),
+        Keys::Int2 => Schema::new(&[KeyKind::Int; 2], aggs),
+        Keys::StringInt => Schema::new(&[KeyKind::String, KeyKind::Int], aggs),
     }
     .unwrap()
 }
@@ -168,56 +168,56 @@ fn main() {
     let cases = [
         Case {
             name: "q32 unique tight",
-            key: KeyKind::Int2,
+            key: Keys::Int2,
             distinct: rows,
             rows_per_frame: 0,
             start_groups: rows,
         },
         Case {
             name: "q32 unique ~512/fr",
-            key: KeyKind::Int2,
+            key: Keys::Int2,
             distinct: rows,
             rows_per_frame: 512,
             start_groups: rows,
         },
         Case {
             name: "q32 unique leftover",
-            key: KeyKind::Int2,
+            key: Keys::Int2,
             distinct: rows,
             rows_per_frame: 8,
             start_groups: rows,
         },
         Case {
             name: "20 rows/group tight",
-            key: KeyKind::Int2,
+            key: Keys::Int2,
             distinct: (rows / 20).max(1),
             rows_per_frame: 0,
             start_groups: (rows / 20).max(1),
         },
         Case {
             name: "1 group tight",
-            key: KeyKind::Int2,
+            key: Keys::Int2,
             distinct: 1,
             rows_per_frame: 0,
             start_groups: 1,
         },
         Case {
             name: "q32 unique grow-4k",
-            key: KeyKind::Int2,
+            key: Keys::Int2,
             distinct: rows,
             rows_per_frame: 512,
             start_groups: 4096,
         },
         Case {
             name: "int1 unique ~512/fr",
-            key: KeyKind::Int1,
+            key: Keys::Int1,
             distinct: rows,
             rows_per_frame: 512,
             start_groups: rows,
         },
         Case {
             name: "string unique ~512/fr",
-            key: KeyKind::StringInt,
+            key: Keys::StringInt,
             distinct: rows,
             rows_per_frame: 512,
             start_groups: rows,
@@ -235,7 +235,7 @@ fn main() {
         print_stats(case.name, wall, stats);
     }
 
-    let s = schema(KeyKind::Int2);
+    let s = schema(Keys::Int2);
     let unique = pack(&s, rows, rows, 512);
     println!("--- start_groups (unique, ~512/fr, growth 2x) ---");
     for start in [4096, 8192, 16_384, 32_768, rows] {

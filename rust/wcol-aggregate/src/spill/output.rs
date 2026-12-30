@@ -23,7 +23,7 @@ use crate::{Error, ReduceStats};
 pub(crate) fn cut_groups(
     setup: &Setup,
     resident: &mut Resident,
-    owed: &mut Option<usize>,
+    owed: &mut Option<u64>,
     (top, key): (&mut [u64], &mut [u8]),
 ) {
     let config = &setup.config;
@@ -33,14 +33,14 @@ pub(crate) fn cut_groups(
         retain_counts(table, word, having.min..=having.max, order);
     }
     if let Some(owed) = owed {
-        if *owed < table.len() {
-            let first = &mut order[..*owed];
+        if *owed < table.len() as u64 {
+            let first = &mut order[..*owed as usize];
             for (id, slot) in first.iter_mut().enumerate() {
                 *slot = id as u32;
             }
             retain_ids(table, first);
         }
-        *owed -= table.len();
+        *owed -= table.len() as u64;
     }
     if let Some(rank) = setup.dims.rank {
         rank::cut_table(table, rank.word, config.ties(), top, order, key);

@@ -142,7 +142,7 @@ impl Sending {
 
 impl Sift<'_> {
     /// Which of the pairs the join keeps (mask words; all without): of those `passed`, which the
-    /// residual did (all without one), every one (INNER, LEFT, FULL), each probe row's first
+    /// residual did (all without one), every one (INNER, outer, FULL), each probe row's first
     /// (SEMI) or none (ANTI). Both rows of a pair it passed are matched.
     fn kept(self, passed: Option<&[u32]>) -> Option<Vec<u32>> {
         let Self {
@@ -159,7 +159,7 @@ impl Sift<'_> {
                 continue;
             }
             let keep = match kind {
-                JoinKind::Inner | JoinKind::Left | JoinKind::Full => true,
+                JoinKind::Inner | JoinKind::Outer(_) | JoinKind::Full => true,
                 JoinKind::Semi => !matched.probe[probe],
                 JoinKind::Anti => false,
             };

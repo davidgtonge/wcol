@@ -3,7 +3,7 @@
 
 use super::events::{answer, cases, end_frame, frame_of, Case, Host};
 use super::*;
-use crate::schema::COUNT_DISTINCT;
+use crate::schema::{AggKind, KeyKind};
 use crate::spill::{Segments, Writing};
 use crate::state::Then;
 
@@ -111,10 +111,14 @@ fn run(case: &Case, before: fn(&mut Reducer)) -> (Host, String, String) {
 /// scratch; output padded to another schema; an aggregate of no groups over no rows; and one
 /// whose sketch fills its table's arena, so is packed again.
 fn more_cases() -> Vec<Case> {
-    let sum = spec(2, Agg::SumInt);
-    let count = spec(0, Agg::Count);
-    let numeric = Schema::new(1, 0, 0, vec![count, sum]).unwrap();
-    let pairs = Schema::new(2, 0, 0, vec![spec(COUNT_DISTINCT, Agg::Count), sum]).unwrap();
+    let sum = spec(AggKind::Sum, Agg::SumInt);
+    let count = spec(AggKind::CountStar, Agg::Count);
+    let numeric = Schema::new(&[KeyKind::Int], vec![count, sum]).unwrap();
+    let pairs = Schema::new(
+        &[KeyKind::Int; 2],
+        vec![spec(AggKind::CountDistinct, Agg::Count), sum],
+    )
+    .unwrap();
     let ranked = |cut| Limit {
         fetch: Some(7),
         cut,
@@ -122,12 +126,12 @@ fn more_cases() -> Vec<Case> {
         ..Limit::default()
     };
     let emit = Emit {
-        schema: Schema::new(1, 0, 0, vec![sum, count, sum]).unwrap(),
+        schema: Schema::new(&[KeyKind::Int], vec![sum, count, sum]).unwrap(),
         at: vec![1, 2],
     };
-    let ungrouped = Schema::new(0, 0, 0, vec![count, sum]).unwrap();
-    let sketch = spec(schema::APPROX_DISTINCT, Agg::Sketch);
-    let sketched = Schema::new(0, 0, 0, vec![sketch]).unwrap();
+    let ungrouped = Schema::new(&[], vec![count, sum]).unwrap();
+    let sketch = spec(AggKind::ApproxDistinct, Agg::Sketch);
+    let sketched = Schema::new(&[], vec![sketch]).unwrap();
     let shapes = [
         (&ungrouped, Limit::default(), None),
         (&sketched, Limit::default(), None),

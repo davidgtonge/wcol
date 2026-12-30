@@ -87,6 +87,12 @@ impl ParquetSinkColumn {
 /// memory, an 8 MiB cap to 82 MiB, and this cap to 54 MiB (its ingest peak).
 const MAX_ROW_GROUP_VALUE_BYTES: usize = 2 << 20;
 
+/// The rows a row group has before a change of dictionary ends it. A join's batches each bring a
+/// dictionary of their own, and a group for each made files of thousands of groups of a few
+/// hundred rows. A shorter group goes on with plain values instead ([`ParquetEncode::go_on_plain`]).
+/// TPC-H's joins took a little less time at this than at 65,536, which keeps fewer dictionaries.
+const LEAST_CODED_ROWS: usize = 8_192;
+
 /// What a held byte array takes besides its bytes: its end, and its slice as it is encoded.
 const BYTE_ARRAY_OVERHEAD: usize = size_of::<usize>() + size_of::<&[u8]>();
 /// What a held cell counts as, its byte array apart: a value or a dictionary id, and its presence.
@@ -199,8 +205,25 @@ impl ParquetEncode {
         })
     }
 
-    /// Append the batch's selected rows, writing a row group when one fills.
+    /// Append the batch's rows, writing a row group when one fills.
     pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
+        self.push_selected(batch, &SelectionMask::all(batch.row_count()))
+    }
+
+    /// Append the batch's rows `selected`, writing a row group when one fills.
+    pub fn push_selected(
+        &mut self,
+        batch: &OwnedWcolBatch,
+        selected: &SelectionMask,
+    ) -> WcolResult<()> {
+        if selected.rows() != batch.row_count() {
+            return Err(format!(
+                "a selection of {} rows for a batch of {}",
+                selected.rows(),
+                batch.row_count()
+            )
+            .into());
+        }
         self.out.begin()?;
         if batch.row_count() == 0 {
             return Ok(());
@@ -215,17 +238,16 @@ impl ParquetEncode {
             )
             .into());
         }
-        // The row group goes on with these rows when each column is plain in both, or ids of one
-        // dictionary. Batches that share a dictionary are told so without reading it.
+        // The row group goes on with these rows as they are when each column is plain in both, or
+        // ids of one dictionary. Batches that share a dictionary are told so without reading it.
         let goes_on = (self.held.iter().zip(columns))
             .all(|(held, column)| held.dictionary() == shared_entries(column).as_ref());
         // One encoder for every page these rows fill: its room is reused, and freed with it.
         let mut encoder = PageEncoder::new(self.config.codec);
-        if !goes_on {
+        if !goes_on && !self.go_on_plain(columns)? {
             self.end_row_group(&mut encoder)?;
         }
-        let mask = batch.selection_mask().and_then(SelectionMask::words);
-        let mut rows = Selected::of(mask, batch.row_count());
+        let mut rows = Selected::of(selected);
         while rows.len() > 0 {
             if self.rows == 0 {
                 self.hold_dictionaries(columns);
@@ -252,19 +274,41 @@ impl ParquetEncode {
         Ok(())
     }
 
+    /// Hold plain values in each column whose dictionary is not that of `columns`, the next rows',
+    /// for one row group to have both. Whether it may: not once it has [`LEAST_CODED_ROWS`], nor
+    /// where the values are more than it holds at once, as a long text of many rows would be.
+    fn go_on_plain(&mut self, columns: &[WcolColumn<'_>]) -> WcolResult<bool> {
+        if self.rows >= LEAST_CODED_ROWS {
+            return Ok(false);
+        }
+        let plain = self.value_bytes();
+        let mut changed: Vec<_> = (self.held.iter_mut().zip(&self.schema).zip(columns))
+            .filter(|((held, _), column)| held.dictionary() != shared_entries(column).as_ref())
+            .map(|(held, _)| held)
+            .collect();
+        let coded: usize = changed.iter().map(|(held, _)| held.coded_bytes()).sum();
+        if plain.saturating_add(coded) >= MAX_ROW_GROUP_VALUE_BYTES {
+            return Ok(false);
+        }
+        for (held, schema) in &mut changed {
+            held.make_plain(schema)?;
+        }
+        Ok(true)
+    }
+
     /// How many of `rows` the row group takes: the rows left to it, or up to the one whose byte
     /// arrays fill it.
     fn rows_until_full(&self, columns: &[WcolColumn<'_>], rows: Selected<'_>) -> usize {
         let most = rows.len().min(self.config.max_row_group_rows - self.rows);
-        // Dictionary ids' values are their dictionary's, counted apart.
-        let text = |column: &&WcolColumn<'_>| matches!(column, WcolColumn::Utf8 { .. });
-        let texts = || self.byte_arrays.iter().map(|&at| &columns[at]).filter(text);
+        // The values of ids held as ids are their dictionary's, counted apart.
+        let plain = |&&at: &&usize| self.held[at].dictionary().is_none();
+        let texts = || (self.byte_arrays.iter().filter(plain)).map(|&at| &columns[at]);
         if texts().next().is_none() {
             return most;
         }
         let mut bytes = self.value_bytes();
         let filled = rows.first(most).position(|row| {
-            let valued = texts().filter(|column| has_value(column.nulls(), row));
+            let valued = texts().filter(|column| has_value(column.present(), row));
             bytes += valued
                 .map(|column| column.text(row).len() + BYTE_ARRAY_OVERHEAD)
                 .sum::<usize>();
@@ -327,20 +371,21 @@ impl ParquetEncode {
             if held.rows > 0 && which(held) {
                 let rows = std::mem::replace(held, Held::new(schema)).into_chunk(schema)?;
                 if gathers && rows.ids.is_none() {
-                    if pages.encoded.is_empty() && pages.dictionary.is_none() {
-                        pages.dictionary = Dictionary::new(schema);
-                    }
-                    if let Some(mut dictionary) = pages.dictionary.take() {
+                    let dictionary = match pages {
+                        Pages::None => Dictionary::new(schema),
+                        _ => pages.take_dictionary(),
+                    };
+                    if let Some(mut dictionary) = dictionary {
                         if dictionary.extend(&rows, most) {
-                            pages.dictionary = Some(dictionary);
+                            *pages = Pages::Gathering(dictionary);
                             continue;
                         }
                         if let Some(before) = dictionary.into_chunk() {
-                            pages.push(encoder.encode(schema, before)?);
+                            pages.push(encoder.encode(schema, before)?)?;
                         }
                     }
                 }
-                pages.push(encoder.encode(schema, rows)?);
+                pages.push(encoder.encode(schema, rows)?)?;
             }
         }
         Ok(())
@@ -349,9 +394,9 @@ impl ParquetEncode {
     /// Encode the rows that dictionaries hold, a column at a time.
     fn encode_dictionaries(&mut self, encoder: &mut PageEncoder) -> WcolResult<()> {
         for (schema, pages) in self.schema.iter().zip(&mut self.pages) {
-            let dictionary = pages.dictionary.take();
+            let dictionary = pages.take_dictionary();
             if let Some(chunk) = dictionary.and_then(Dictionary::into_chunk) {
-                pages.push(encoder.encode(schema, chunk)?);
+                pages.push(encoder.encode(schema, chunk)?)?;
             }
         }
         Ok(())
@@ -406,21 +451,14 @@ impl ParquetEncode {
 
     /// Bytes the row group occupies: its pages and dictionaries, and the rows held for more.
     fn row_group_bytes(&self) -> usize {
-        let pages: u64 = (self.pages.iter())
-            .map(|pages| pages.place.compressed_size)
-            .sum();
-        let dictionaries = self
-            .pages
-            .iter()
-            .filter_map(|pages| pages.dictionary.as_ref());
-        let dictionaries: usize = dictionaries.map(Dictionary::held_bytes).sum();
-        (self.held_bytes().saturating_add(pages as usize)).saturating_add(dictionaries)
+        let pages: usize = self.pages.iter().map(Pages::bytes).sum();
+        self.held_bytes().saturating_add(pages)
     }
 }
 
-/// Whether row `row` has a value, by its column's `nulls`.
-fn has_value(nulls: &[u8], row: usize) -> bool {
-    nulls.get(row).is_none_or(|&present| present != 0)
+/// Whether row `row` has a value, by its column's `present`.
+fn has_value(present: &[u8], row: usize) -> bool {
+    present.get(row).is_none_or(|&present| present != 0)
 }
 
 /// The dictionary `column`'s ids index, shared rather than copied; none if it is plain.

@@ -1,3 +1,4 @@
+//! An EXISTS that reads nothing of the query around it, as a value ([`exists_alone`]).
 //! EXISTS and IN in a WHERE, fused with the query that reads them or with the grouped query it
 //! reads ([`semi_join`]), or an EXISTS as IN of the keys its rows have ([`exists_to_in`]); and a
 //! nested query split on what its WHERE reads of the query around it ([`correlate`]).
@@ -5,14 +6,43 @@
 use super::fuse::{conjunction, conjuncts, fuse, of_keys, Branch, Keep, Nulls};
 use super::inline::grouped;
 use super::lower::same_name;
+use super::nest_join::names_outer;
 use super::unnest::{
     branch_read, branch_through, column_of, covers, derived, nests, output_expr, reads, resolve,
-    source_name, Ctes,
+    Ctes,
 };
+use super::walk::{exprs_mut, visit_mut, visit_queries};
 use super::{
     AggFn, Expr, Ident, PlanError, Query, SelectItem, Source, Subquery, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
+
+/// Each `EXISTS (inner)` in `query`, or in one nested in it, whose `inner` reads nothing of the
+/// queries around it, as `(SELECT 1 FROM (inner) LIMIT 1) IS NOT NULL`, one value for every row.
+pub(super) fn exists_alone(query: &mut Written<'_>) {
+    visit_queries(query, &mut |query| {
+        for expr in exprs_mut(query) {
+            visit_mut(expr, &mut |expr| {
+                if let Expr::Exists { query, negated } = expr {
+                    if !names_outer(&query.query, &[]) {
+                        *expr = is_there(&query.query, *negated);
+                    }
+                }
+                true
+            });
+        }
+    });
+}
+
+/// Whether `rows` has a row, or if `negated` whether it has none.
+fn is_there<'a>(rows: &Written<'a>, negated: bool) -> Expr<'a> {
+    let mut first = Written::plain(vec![Expr::Int(1)], derived(rows.clone()));
+    first.limit = Some(1);
+    Expr::IsNull {
+        left: Box::new(Expr::Subquery(Subquery::made(first))),
+        negated: !negated,
+    }
+}
 
 /// A conjunct of a WHERE that keeps the rows whose `columns` equal, in order, the `keys` of a
 /// grouped query of the outer query's source, or those whose do not: EXISTS correlated on
@@ -32,7 +62,7 @@ pub(super) fn semi_join<'a>(
     ctes: &Ctes<'a>,
     tables: &[TableShape<'_>],
 ) -> Result<(), PlanError> {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+    let Some(outer) = query.name() else {
         return Ok(());
     };
     let conjuncts = query.where_.clone().map_or_else(Vec::new, conjuncts);
@@ -113,8 +143,8 @@ fn may_join(
         .find(|table| same_name(Ident(table.name), source));
     let joins = |table: &TableShape<'_>| {
         let joins_on = |column| {
-            let mut named = table.columns.iter().zip(&table.joins_on);
-            named.any(|(&name, &joins)| joins && same_name(Ident(name), column))
+            let mut named = table.columns.iter().enumerate();
+            named.any(|(at, &name)| same_name(Ident(name), column) && (table.key)(at).is_some())
         };
         columns.iter().all(|&column| joins_on(column))
     };
@@ -273,7 +303,7 @@ pub(super) fn outer_column<'a>(
     outer: Ident<'a>,
     expr: &Expr<'a>,
 ) -> Option<Ident<'a>> {
-    let own = inner.alias.or(source_name(&inner.from.source));
+    let own = inner.name();
     match *expr {
         Expr::Qualified { table, column }
             if same_name(table, outer) && !own.is_some_and(|own| same_name(own, table)) =>
@@ -292,7 +322,7 @@ fn exists_on<'a>(inner: &Written<'a>, outer: Ident<'a>) -> Result<Correlated<'a>
             "an EXISTS of a query that groups or aggregates",
         ));
     }
-    if inner.offset.is_some_and(|rows| rows > 0) || inner.limit == Some(0) {
+    if inner.may_skip_all() {
         return Err(PlanError::Unsupported("an EXISTS with OFFSET or LIMIT 0"));
     }
     Ok(correlate(inner, outer))
@@ -310,7 +340,7 @@ fn exists_branch<'a>(
         return None;
     }
     if inner.where_.is_none() && resolve(&inner.from.source, ctes).is_some() {
-        let name = inner.alias.or(source_name(&inner.from.source))?;
+        let name = inner.name()?;
         let branch = branch_read(&inner.from.source, ctes)?;
         let keys = exprs
             .iter()
@@ -331,7 +361,7 @@ fn exists_branch<'a>(
 /// keys its rows have: where it and `query` read one table, only those `query`'s rows have too,
 /// fused ([`reduced`]). NOT EXISTS keeps a NULL key, which NOT IN would not.
 pub(super) fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+    let Some(outer) = query.name() else {
         return Ok(());
     };
     let all = query.where_.clone().map_or_else(Vec::new, conjuncts);

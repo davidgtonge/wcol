@@ -4,7 +4,7 @@
 
 import { WcolError } from "../../error-class.ts";
 
-/** One part of a sorted-run upload (`RunPutPlan` in `spill/r2/codec.rs`). */
+/** One part of a sorted-run upload (`HostOp::Put` in `ffi/pool/op.rs`). */
 export type RunPutPart = {
   objectKey: string;
   /** 1-based multipart part number. */

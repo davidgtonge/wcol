@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use protocol::{
     failure_code, route, status_line, take_port, PortState, Refused, Report, Route, StartError,
@@ -48,10 +49,11 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 /// One worker runs the reducer and one I/O thread its spill ops: a container has a fraction of
 /// a core, and a reducer has one spill op out at a time.
-const THREADS: Threads = Threads {
-    io: 1,
-    io_places: 1,
-    ..Threads::new(1)
+const THREADS: Threads = {
+    let mut threads = Threads::new(1);
+    threads.io = 1;
+    threads.io_places = 1;
+    threads
 };
 
 /// One for each input port a reducer may have and one for its output, and as many again for the
@@ -272,11 +274,12 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
 /// What the run and the process used, for `/status`.
 fn report(run: &NativeRun<io::Sink>) -> Report {
     let usage = wcol_host::usage::usage();
+    let run_time: Duration = run.tasks.iter().map(|task| task.run_time).sum();
     Report {
         spilled_bytes: run.spilled_bytes,
-        input_bytes: run.task_input_bytes.iter().sum(),
+        input_bytes: run.tasks.iter().map(|task| task.input_bytes).sum(),
         input_copied: run.pipeline.input_copy_bytes,
-        run_ms: run.run_time.iter().sum::<std::time::Duration>().as_millis(),
+        run_ms: run_time.as_millis(),
         cpu_ms: usage.cpu.as_millis(),
         peak_rss_kib: usage.resident_peak / 1024,
     }

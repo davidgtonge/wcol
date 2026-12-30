@@ -7,9 +7,10 @@ use super::exists::{correlate, outer_column, sided};
 use super::fuse::conjuncts;
 use super::inline::has_window;
 use super::scalar::{correlated, named};
-use super::unnest::{column_of, derived, nests, resolve, source_name, Ctes};
+use super::unnest::{column_of, derived, nests, resolve, Ctes};
 use super::walk::{visit_all, visit_mut};
-use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Window, Written};
+use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Stem, Window, Written};
+use wcol_exec::program::types::KeyOrder;
 use wcol_predicate::CmpOp;
 
 /// Each correlated subquery of `query` that counts the rows of a WITH query before one of the
@@ -19,7 +20,7 @@ pub(super) fn ranks<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Nam
         return;
     };
     let columns = own.iter().map(|item| item.name().map(Expr::Ident));
-    let outer = query.alias.or(source_name(&query.from.source));
+    let outer = query.name();
     let Some((outer, columns)) = outer.zip(columns.collect::<Option<Vec<_>>>()) else {
         return;
     };
@@ -63,12 +64,11 @@ fn rank<'a>(
     let ([item], [before]) = (&counted.select[..], &split.residual[..]) else {
         return None;
     };
-    let cut = counted.offset.is_some_and(|rows| rows > 0) || counted.limit == Some(0);
     let clauses = !counted.group_by.is_empty() || counted.having.is_some() || counted.distinct;
-    if cut || clauses || split.query.where_.is_some() {
+    if counted.may_skip_all() || clauses || split.query.where_.is_some() {
         return None;
     }
-    let inner = counted.alias.or(source_name(&counted.from.source))?;
+    let inner = counted.name()?;
     let same = |(of_outer, own): (&Expr<'a>, &Expr<'a>)| {
         column_of(own, inner).filter(|own| column_of(of_outer, outer) == Some(*own))
     };
@@ -80,14 +80,12 @@ fn rank<'a>(
             func: AggFn::Count,
             distinct: false,
             arg,
-        } => matches!(**arg, Expr::Star | Expr::Int(_)).then_some("rank"),
+        } => matches!(**arg, Expr::Star | Expr::Int(_)).then(Expr::rank),
         Expr::Agg {
             func: AggFn::Count,
             distinct: true,
             arg,
-        } => {
-            (order.len() == 1 && column_of(arg, inner) == Some(order[0].0)).then_some("dense_rank")
-        }
+        } => (order.len() == 1 && column_of(arg, inner) == Some(order[0].0)).then(Expr::dense_rank),
         _ => None,
     };
     let mut value = item.expr.clone();
@@ -110,10 +108,10 @@ fn rank<'a>(
 /// comparison holds of, it is the rank by the parts before it, and where the first is, or a key
 /// of the partition, 0.
 fn place<'a>(
-    function: &'static str,
+    function: Expr<'a>,
     outer: Ident<'a>,
     partition: &[Ident<'a>],
-    order: &[(Ident<'a>, bool)],
+    order: &[(Ident<'a>, KeyOrder)],
     ranked: &mut Vec<SelectItem<'a>>,
     names: &'a Names,
 ) -> Expr<'a> {
@@ -124,14 +122,13 @@ fn place<'a>(
         })
     };
     let mut by = |upto: usize| {
-        let name = names.made_up(format!("#r{}", ranked.len()));
-        let part = |&(own, desc): &(Ident<'a>, bool)| OrderItem {
+        let name = names.made_up(Stem::Row, ranked.len());
+        let part = |&(own, order): &(Ident<'a>, KeyOrder)| OrderItem {
             expr: Expr::Ident(own),
-            desc,
-            nulls_first: false,
+            order,
         };
         let window = Window::new(
-            Expr::call(function, []),
+            function.clone(),
             partition.iter().copied().map(Expr::Ident).collect(),
             order[..upto].iter().map(part).collect(),
         );
@@ -161,15 +158,15 @@ fn order_before<'a>(
     outer: Ident<'a>,
     inner: Ident<'a>,
     before: &Expr<'a>,
-) -> Option<Vec<(Ident<'a>, bool)>> {
+) -> Option<Vec<(Ident<'a>, KeyOrder)>> {
     let compared = |expr: &Expr<'a>| {
         let (op, own, other) = sided(counted, outer, expr)?;
         let column = column_of(own, inner)?;
         (column_of(other, outer) == Some(column)).then_some((op, column))
     };
     match compared(before) {
-        Some((CmpOp::Gt, column)) => return Some(vec![(column, true)]),
-        Some((CmpOp::Lt, column)) => return Some(vec![(column, false)]),
+        Some((CmpOp::Gt, column)) => return Some(vec![(column, KeyOrder::DESCENDING)]),
+        Some((CmpOp::Lt, column)) => return Some(vec![(column, KeyOrder::ASCENDING)]),
         _ => {}
     }
     let Expr::Or(left, right) = before else {

@@ -425,16 +425,16 @@ pub fn scan_output(
             let keep = rows_kept(windows, sort, *limit);
             rows(&read(project, sort, windows), keep, RowSend::Coordinator)
         }
-        // A window task holds whole partitions: no scan may cut them to a top-k.
         Shape::HashWindows {
             partitioning,
             windows,
             sort,
+            limit,
             project,
             ..
         } => rows(
             &read(project, sort, windows),
-            Keep::All,
+            rows_kept(windows, sort, *limit),
             partitioning.row_send(),
         ),
         Shape::RangeSort {
@@ -446,7 +446,8 @@ pub fn scan_output(
             &read(project, sort, &[]),
             Keep::All,
             RowSend::Ranges {
-                keys: sort.clone(),
+                // Those the splits have a value of: rows alike in them go to one worker.
+                keys: sort[..splits.first().map_or(0, Vec::len)].to_vec(),
                 splits: splits.clone(),
             },
         ),

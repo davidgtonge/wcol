@@ -11,8 +11,7 @@ use temp::TempPath;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, OwnedColumn, OwnedWcolBatch, WcolColumn};
-use wcol_parquet::codec::Codec;
-use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+use wcol_parquet::{open_plan, Codec, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
     let mut file = Vec::new();
@@ -129,7 +128,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
     let metadata = &bytes[range.start as usize..range.end as usize];
     let footer = footer::read(metadata, range.start).unwrap();
     let columns: Vec<usize> = (0..footer.leaves().len()).collect();
-    let row_groups: Vec<usize> = (0..footer.row_groups.len()).collect();
+    let row_groups: Vec<usize> = (0..footer.row_groups().len()).collect();
     let budgets = footer_budgets(&footer, &columns).unwrap();
     let config = Config {
         columns: columns.clone(),
@@ -176,7 +175,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
 /// Row `row` of a column the scanner gave, its dictionary ids resolved.
 fn cell(column: WcolColumn<'_>, row: usize) -> Cell {
     use wcol_data::Entries;
-    if column.nulls()[row] == 0 {
+    if column.present()[row] == 0 {
         return Cell::Null;
     }
     let word = |bytes: &[u8], at: usize, width: usize| -> [u8; 8] {
@@ -566,9 +565,7 @@ fn a_gathered_chunks_bounds_cover_all_its_pages() {
     fs::write(&path, encode_file(&mut enc, batches.into()).unwrap()).unwrap();
     let (_, plan) = open_plan(&path).unwrap();
     assert_eq!(plan.row_groups, [9]);
-    let said = |chunk: &wcol_parquet::footer_plan::Chunk| {
-        (chunk.null_count, chunk.min_i64.zip(chunk.max_i64))
-    };
+    let said = |chunk: &wcol_parquet::footer_plan::Chunk| (chunk.null_count, chunk.int_range);
     let said: Vec<_> = plan.chunks.iter().map(said).collect();
     let nulls = Some(4);
     assert_eq!(said[..2], [(nulls, Some((-3, 9))); 2]);
@@ -592,48 +589,39 @@ fn required_null_is_rejected() {
     assert!(err.as_str().contains("null in required column"), "{err}");
 }
 
+/// A row group of few rows goes on past a change of dictionary, and from ids to plain text, with
+/// each row's own value.
 #[test]
-fn a_changed_dictionary_starts_a_new_row_group() {
+fn a_changed_dictionary_leaves_a_short_row_group_plain() {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 100,
         max_row_groups: 4,
         ..ParquetEncodeConfig::default()
     };
     let mut enc =
-        ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();
-    let first = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
-        0,
-        vec![0],
-        vec![1],
-        dict_bytes(&[b"one"]),
-    )])
-    .unwrap();
-    let second = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
-        0,
-        vec![0],
-        vec![1],
-        dict_bytes(&[b"two"]),
-    )])
-    .unwrap();
-    let bytes = encode_file(&mut enc, vec![first, second]).unwrap();
-    let path = TempPath::new("typed-dict-flush.parquet");
+        ParquetEncode::open_typed(vec![col("s", true, 6, 0, Logical::None)], config).unwrap();
+    let coded = |ids: Vec<u32>, present, entries: &[&[u8]]| {
+        OwnedColumn::dict_id(0, ids, present, dict_bytes(entries))
+    };
+    let columns = [
+        coded(vec![1, 0, 0], vec![1, 0, 1], &[b"one", b"two"]),
+        coded(vec![0, 1], vec![1, 1], &[b"three", b"four"]),
+        OwnedColumn::utf8(0, vec![0, 4, 4], b"five".to_vec(), vec![1, 0]),
+    ];
+    let batches = columns.map(|column| OwnedWcolBatch::of_columns(vec![column]).unwrap());
+    let bytes = encode_file(&mut enc, batches.into()).unwrap();
+    let path = TempPath::new("typed-dict-change.parquet");
     fs::write(&path, &bytes).unwrap();
     let (_, plan) = open_plan(&path).unwrap();
-    assert_eq!(plan.rows, 2);
-    assert_eq!(plan.chunks.len(), 2);
-    assert_eq!(plan.row_groups, [1, 1]);
-    assert!(plan
-        .chunks
-        .iter()
-        .all(|chunk| chunk.pages.dictionary.is_some()));
-    let got = read_back(&path);
-    assert_eq!(
-        got,
-        vec![vec![
-            Cell::Bytes(b"one".to_vec()),
-            Cell::Bytes(b"two".to_vec())
-        ]]
-    );
+    assert_eq!(plan.row_groups, [7]);
+    assert!(plan.chunks[0].pages.dictionary.is_none());
+    let text = |value: &str| Cell::Bytes(value.into());
+    let values = ["two", "", "one", "three", "four", "five", ""];
+    let expected = values.map(|value| match value {
+        "" => Cell::Null,
+        value => text(value),
+    });
+    assert_eq!(read_back(&path), vec![Vec::from(expected)]);
 }
 
 /// Long strings end a row group by bytes before its row limit: encoding a group holds its

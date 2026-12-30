@@ -1,26 +1,26 @@
 //! A Parquet export's graphs: where its files go, how they are laid out and written.
 
+use std::borrow::Cow;
+
 use super::tables::job_tables;
 use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
-use crate::plan::execution_graph::{
-    attach_output_plan, parquet_export_shard_task_ids, ExecutionPlan, RootOutputKind,
-};
+use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan};
 use crate::plan::iceberg_append::AppendTarget;
-use crate::plan::job::{ExportTo, JobRequest};
+use crate::plan::job::{bind_partition_columns, ExportFiles, ExportTo, JobRequest, NamedObject};
 use crate::plan::output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, workers_for_target_file,
-    OutputDestination, OutputFinalizer, OutputLayout, OutputPlan,
+    default_layout_for_parquet_job, workers_for_target_file, OutputDestination, OutputLayout,
+    OutputPlan, TARGET_ROW_GROUP_ROWS,
 };
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
 };
-use crate::plan::refusal::refused;
+use crate::plan::refusal::{bad_input, refused};
 use crate::plan::result::check_exported;
 use crate::plan::sql_parser::OutputItem;
 use wcol_data::error::WcolResult;
-use wcol_exec::program::result_columns::{Print, ResultColumn};
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 
 /// The next graph of a Parquet export.
 pub(super) fn plan_export(
@@ -32,8 +32,7 @@ pub(super) fn plan_export(
     let JobRequest::Parquet {
         sql,
         to,
-        partition_by,
-        layout,
+        files,
         target_file_bytes,
         target_row_group_rows,
         ..
@@ -41,14 +40,18 @@ pub(super) fn plan_export(
     else {
         return Err("only a Parquet job plans an export".into());
     };
-    let destination = Destination::of(to, layout, host.append.as_ref())?;
+    let destination = Destination::of(to, files, host.append.as_ref())?;
     let batch_rows = host.batch_rows;
     let mut sources = job_tables(host)?;
-    let sql = export_sql(sql, &request.sources()[0].table);
+    let sql = export_sql(sql, request.sources())?;
+    let by = match files {
+        ExportFiles::By(columns) => Some(columns),
+        ExportFiles::Planned | ExportFiles::Single | ExportFiles::Partitioned => None,
+    };
+    let format = export_format(*target_row_group_rows, by.is_some(), &config);
     // A top-k a JSON answer reads late is exported from the same two graphs. A
     // partitioned export of a top-k is refused below, as one pass refuses it.
-    let format = export_format(*target_row_group_rows, !partition_by.is_empty(), &config);
-    let late = (partition_by.is_empty()).then_some(Sink::Parquet(format));
+    let late = by.is_none().then_some(Sink::Parquet(format));
     let planned = match next_graph(
         host.job.written(&sql),
         &mut sources,
@@ -90,9 +93,9 @@ pub(super) fn plan_export(
         sink: Sink::Parquet(format),
         // `partitionBy` names output columns, which the query planned says before it is
         // placed: each of its items is a result column, in order.
-        partition_columns: match partition_by.is_empty() {
-            true => Vec::new(),
-            false => partition_columns(request, planned.output())?,
+        partition_columns: match by {
+            Some(by) => partition_columns(by, planned.output())?,
+            None => Vec::new(),
         },
         ..config
     };
@@ -100,15 +103,10 @@ pub(super) fn plan_export(
     let WcolPhysicalPlan::Scans(plan) = &plan else {
         return Err("a Parquet export the footer answers".into());
     };
-    let layout = if partition_by.is_empty() {
-        destination.layout.clone().unwrap_or_else(|| {
-            default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
-        })
-    } else {
-        OutputLayout::Hive
-    };
-    let finalizer = finalizer_for_single_file_layout(&exec, &layout);
-    let mut exec = attach_output_plan(exec, destination.output(layout), finalizer)?;
+    let layout = destination.layout.clone().unwrap_or_else(|| {
+        default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
+    });
+    let mut exec = attach_output_plan(exec, destination.output(layout))?;
     destination.written_as(&mut exec)?;
     let last = destination.graph(exec, columns, plan.estimated_group_bytes);
     Ok(JobPlan::Parquet(Stage::Last, last))
@@ -125,14 +123,20 @@ struct Destination<'h> {
 
 impl<'h> Destination<'h> {
     /// A job's files go under its prefix, or where its host puts them, laid out as it asks with
-    /// `layout`. An append's go where the table says, which the host knows (`append`); its steps'
+    /// `files`. An append's go where the table says, which the host knows (`append`); its steps'
     /// tables go to the job's bucket, as every job's do. Iceberg takes any number of files, so
     /// they are not joined into one.
     fn of(
         to: &ExportTo,
-        layout: &Option<OutputLayout>,
+        files: &ExportFiles,
         append: Option<&'h AppendTarget>,
     ) -> WcolResult<Self> {
+        let layout = match files {
+            ExportFiles::Planned => None,
+            ExportFiles::Single => Some(OutputLayout::SingleFile),
+            ExportFiles::Partitioned => Some(OutputLayout::Partitioned),
+            ExportFiles::By(_) => Some(OutputLayout::Hive),
+        };
         match to {
             ExportTo::Prefix { bucket, prefix } => Ok(Self {
                 to: OutputDestination::Prefix {
@@ -140,12 +144,12 @@ impl<'h> Destination<'h> {
                     prefix: prefix.clone(),
                 },
                 append: None,
-                layout: layout.clone(),
+                layout,
             }),
             ExportTo::Host => Ok(Self {
                 to: OutputDestination::Host,
                 append: None,
-                layout: layout.clone(),
+                layout,
             }),
             ExportTo::Append(_) => Ok(Self {
                 to: OutputDestination::Prefix {
@@ -153,7 +157,7 @@ impl<'h> Destination<'h> {
                     prefix: String::new(),
                 },
                 append: Some(append.ok_or("an append without the table it appends to")?),
-                layout: Some(OutputLayout::Partitioned),
+                layout,
             }),
         }
     }
@@ -169,7 +173,7 @@ impl<'h> Destination<'h> {
     /// object laid out as the job asks, else as a single file, as an ordered export's is.
     fn late(&self, exec: ExecutionPlan) -> WcolResult<ExecutionPlan> {
         let layout = self.layout.clone().unwrap_or(OutputLayout::SingleFile);
-        attach_output_plan(exec, self.output(layout), OutputFinalizer::None)
+        attach_output_plan(exec, self.output(layout))
     }
 
     /// Make the files `exec` writes the table's, of an append.
@@ -196,14 +200,14 @@ impl<'h> Destination<'h> {
     }
 }
 
-/// Which of an export's output `columns` its `partitionBy` splits the files by.
-fn partition_columns(request: &JobRequest, columns: &[OutputItem]) -> WcolResult<Vec<u32>> {
+/// Which of an export's output `columns` its `partitionBy`, `by`, splits the files by.
+fn partition_columns(by: &[String], columns: &[OutputItem]) -> WcolResult<Vec<u32>> {
     let names: Vec<String> = columns.iter().map(|col| col.name.clone()).collect();
-    let split = request.bind_partition_by(&names)?;
+    let split = bind_partition_columns(by, &names)?;
     // A path holds a stored integer or text, not a typed column's printed value.
     let typed = (split.iter())
         .filter_map(|&index| columns.get(index as usize))
-        .find(|column| column.print != Print::Plain);
+        .find(|column| !column.print.is_stored());
     if let Some(typed) = typed {
         return Err(refused(format!(
                 "partitionBy {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID, which a path does not print",
@@ -214,31 +218,14 @@ fn partition_columns(request: &JobRequest, columns: &[OutputItem]) -> WcolResult
     Ok(split)
 }
 
-/// An export's SQL. No SQL is the identity transform: every column, every row. The table's name
-/// is quoted, as it may be a keyword or hold a hyphen.
-fn export_sql(sql: &Option<String>, table: &str) -> String {
-    sql.clone()
-        .unwrap_or_else(|| format!("SELECT * FROM \"{table}\""))
-}
-
-fn finalizer_for_single_file_layout(
-    exec: &ExecutionPlan,
-    layout: &OutputLayout,
-) -> OutputFinalizer {
-    if !matches!(layout, OutputLayout::SingleFile) {
-        return OutputFinalizer::None;
+/// An export's SQL. No SQL is the identity transform: every column, every row, of the first of
+/// `sources`. Its name is quoted, as it may be a keyword or hold a hyphen.
+fn export_sql<'j>(sql: &'j Option<String>, sources: &[NamedObject]) -> WcolResult<Cow<'j, str>> {
+    match (sql, sources) {
+        (Some(sql), _) => Ok(sql.into()),
+        (None, [first, ..]) => Ok(format!("SELECT * FROM \"{}\"", first.table).into()),
+        (None, []) => Err(bad_input("an export of no query and no table")),
     }
-    let ExecutionPlan::Graph(graph) = exec else {
-        return OutputFinalizer::None;
-    };
-    if graph.root_output != RootOutputKind::Parquet {
-        return OutputFinalizer::None;
-    }
-    let shard_ids = parquet_export_shard_task_ids(graph);
-    if shard_ids.len() > 1 {
-        return concat_finalizer_for_graph_tasks(&shard_ids);
-    }
-    OutputFinalizer::None
 }
 
 /// How a job writes its files. On Workers they stay as they were. The native host writes them to a
@@ -248,21 +235,40 @@ fn finalizer_for_single_file_layout(
 /// several files open, so theirs end with each write.
 fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -> ExportFormat {
     let plain = ExportFormat::plain(rows);
-    match config.cross_slot {
-        CrossSlot::DoRpcWcs => plain,
-        CrossSlot::Thread if partitioned => ExportFormat {
+    match gathered_bytes(config) {
+        None => plain,
+        Some(_) if partitioned => ExportFormat {
             codec: Codec::Snappy,
             ..plain
         },
+        Some(row_group_bytes) => ExportFormat {
+            row_group_rows: rows,
+            row_group_bytes,
+            held_bytes: row_group_bytes / 4,
+            codec: Codec::Snappy,
+        },
+    }
+}
+
+/// How a step writes the table the next one reads: uncompressed, a page a column, as it is read
+/// once. The native host opens each task that writes one with room for all it may hold, so there it
+/// holds no more rows than an export does.
+pub(crate) fn table_format(config: &PhysicalPlannerConfig) -> ExportFormat {
+    let plain = ExportFormat::plain(TARGET_ROW_GROUP_ROWS);
+    ExportFormat {
+        held_bytes: gathered_bytes(config).map_or(plain.held_bytes, |bytes| bytes / 4),
+        ..plain
+    }
+}
+
+/// The bytes a row group gathers on the native host: an eighth of the memory, within bounds.
+/// `None` on Workers, where none gathers.
+fn gathered_bytes(config: &PhysicalPlannerConfig) -> Option<u32> {
+    match config.cross_slot {
+        CrossSlot::DoRpcWcs => None,
         CrossSlot::Thread => {
             let share = config.memory.map_or(usize::MAX, |memory| memory.graph) / 8;
-            let row_group_bytes = share.clamp(2 << 20, 16 << 20) as u32;
-            ExportFormat {
-                row_group_rows: rows,
-                row_group_bytes,
-                held_bytes: row_group_bytes / 4,
-                codec: Codec::Snappy,
-            }
+            Some(share.clamp(2 << 20, 16 << 20) as u32)
         }
     }
 }
@@ -279,19 +285,42 @@ mod tests {
             bucket: "b".into(),
             prefix: "p/".into(),
         };
-        let layout = Some(OutputLayout::SingleFile);
-        let destination = Destination::of(&to, &layout, None).unwrap();
+        let files = ExportFiles::Single;
+        let destination = Destination::of(&to, &files, None).unwrap();
         assert_eq!(destination.to.prefix().unwrap(), ("b", "p/"));
         assert!(destination.append.is_none());
-        assert_eq!(destination.layout, layout);
+        assert_eq!(destination.layout, Some(OutputLayout::SingleFile));
 
         let table = crate::plan::job::IcebergName {
             catalog: "c".into(),
             namespace: vec!["n".into()],
             table: "t".into(),
         };
-        let unknown = Destination::of(&ExportTo::Append(table), &layout, None);
+        let unknown = Destination::of(&ExportTo::Append(table), &files, None);
         assert!(unknown.is_err(), "an append the host gave no table for");
+    }
+
+    /// A step's table is written within the memory its host has: what an export's sink holds
+    /// there, and what it always did on Workers.
+    #[test]
+    fn a_steps_table_holds_no_more_rows_than_an_export() {
+        let held = |body: &str| {
+            let mut config = PhysicalPlannerConfig::default();
+            hint(&mut config, body).unwrap();
+            let format = table_format(&config);
+            assert_eq!(
+                (format.row_group_bytes, format.codec),
+                (0, Codec::Uncompressed)
+            );
+            format.held_bytes
+        };
+        assert_eq!(held("{}"), 16 << 20);
+        assert_eq!(held(r#"{"host":"native"}"#), 4 << 20);
+        assert_eq!(held(r#"{"host":"native","memoryBytes":67108864}"#), 2 << 20);
+        assert_eq!(
+            held(r#"{"host":"native","memoryBytes":1048576}"#),
+            512 << 10
+        );
     }
 
     /// Workers' files stay as they are, uncompressed.

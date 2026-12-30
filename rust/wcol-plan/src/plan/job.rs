@@ -11,10 +11,12 @@ use serde_json::Value;
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 
-use crate::plan::output_plan::{OutputLayout, TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
-use crate::plan::sql_parser::{inline, parse_statement, unnest, KMeansOptions, Names, Statement};
+use crate::plan::output_plan::{TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
+use crate::plan::sql_parser::{
+    inline, parse_statement, sql_reads_clock, unnest, KMeansOptions, Names, Statement,
+};
 
-pub use crate::plan::sql_parser::{Dialect, Sql};
+pub use crate::plan::sql_parser::{at_home, Dialect, JobTime, Sql};
 
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,12 +90,23 @@ pub enum JobRequest {
         sources: Vec<NamedObject>,
         sql: Option<String>,
         to: ExportTo,
-        partition_by: Vec<String>,
-        /// The files the job asks for; `None` leaves them to the planner.
-        layout: Option<OutputLayout>,
+        files: ExportFiles,
         target_file_bytes: u64,
         target_row_group_rows: u32,
     },
+}
+
+/// The files an export asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportFiles {
+    /// As many as the planner chooses.
+    Planned,
+    /// One, whatever the query.
+    Single,
+    /// One for each task that writes.
+    Partitioned,
+    /// One or more for each value of the output columns so named (`partitionBy`), of each task.
+    By(Vec<String>),
 }
 
 /// A job: what it asks for, and its hints to the planner.
@@ -102,6 +115,13 @@ pub struct Job {
     pub request: JobRequest,
     /// Its SQL's.
     pub dialect: Dialect,
+    /// The catalog and schema that its SQL's tables are all in, each table listed by its name there
+    /// ([`at_home`]): the SQL may then say as much of that as it
+    /// likes. Empty where a table is named as it is listed. No request can ask for it.
+    pub home: Vec<String>,
+    /// When it was accepted, which is what its SQL reads the clock as in every graph of every
+    /// attempt. A query that does is refused without it.
+    pub now: Option<JobTime>,
     pub hints: PlannerHints,
 }
 
@@ -122,8 +142,18 @@ pub struct PlannerHints {
     pub group_spill: Option<bool>,
     pub target_group_bytes: Option<u64>,
     pub hash_reducers: Option<u32>,
+    /// The reducers the host would run where the job fixes none, or fewer where a scan has too few
+    /// output streams for as many. No field of a job's body: a host says it.
+    pub preferred_reducers: Option<u32>,
+    /// The most reducers the host runs for one aggregate, whoever counts them. A host's too.
+    pub host_reducers: Option<u32>,
     /// The memory the host runs each graph within, every task's floor reserved at once.
     pub memory_bytes: Option<u64>,
+    /// What waiting for one more graph is worth to the host, in rows sent to a join: unset, more
+    /// than any it would spare. A host says it where nothing its graphs read is over a network.
+    pub graph_rows: Option<u64>,
+    /// The threads the host runs a graph's tasks on together (none: it does not say).
+    pub threads: Option<u32>,
     /// The fewest rows a query reads for a text key to be grouped by its fingerprint.
     pub fingerprint_rows: Option<u64>,
 }
@@ -141,9 +171,21 @@ impl PlannerHints {
 
 impl Job {
     /// `text`, SQL of its request.
-    pub fn written<'a>(&self, text: &'a str) -> Sql<'a> {
-        let dialect = self.dialect;
-        Sql { text, dialect }
+    pub fn written<'a>(&'a self, text: &'a str) -> Sql<'a> {
+        Sql {
+            text,
+            dialect: self.dialect,
+            home: &self.home,
+            now: self.now,
+        }
+    }
+
+    /// Whether its SQL reads the clock, or may: a column too can have such a name.
+    pub fn reads_clock(&self) -> WcolResult<bool> {
+        Ok(match self.request.sql() {
+            Some(sql) => sql_reads_clock(sql)?,
+            None => false,
+        })
     }
 }
 
@@ -178,18 +220,6 @@ impl JobRequest {
             JobRequest::Json { sources, .. } | JobRequest::Parquet { sources, .. } => sources,
         }
     }
-
-    /// Output ordinals for a parquet `partitionBy`. Empty means one file per task.
-    pub fn bind_partition_by(&self, output_fields: &[String]) -> WcolResult<Vec<u32>> {
-        match self {
-            JobRequest::Parquet { partition_by, .. } => {
-                bind_partition_columns(partition_by, output_fields)
-            }
-            JobRequest::Json { .. } | JobRequest::CreateModel { .. } => {
-                Err(bad_input("partitionBy is only valid on a parquet sink"))
-            }
-        }
-    }
 }
 
 /// Parse a `POST /jobs` body.
@@ -199,7 +229,20 @@ pub fn parse_job(body: &str) -> WcolResult<Job> {
     Ok(Job {
         request: parse_request(&value)?,
         dialect: Dialect::default(),
+        home: Vec::new(),
+        now: parse_now(value.get("now"))?,
         hints: parse_hints(&value)?,
+    })
+}
+
+/// The instant in a job body's `"now"`.
+fn parse_now(now: Option<&Value>) -> WcolResult<Option<JobTime>> {
+    let now = match now {
+        None | Some(Value::Null) => return Ok(None),
+        Some(now) => now.as_i64().and_then(JobTime::of_micros),
+    };
+    now.map(Some).ok_or_else(|| {
+        bad_input("now must be whole microseconds from 1970-01-01 in UTC, of the years 1 to 9999")
     })
 }
 
@@ -230,7 +273,11 @@ pub fn parse_hints(value: &Value) -> WcolResult<PlannerHints> {
             .map(u32::try_from)
             .transpose()
             .map_err(|_| bad_input("hashReducers does not fit"))?,
+        preferred_reducers: None,
+        host_reducers: None,
         memory_bytes: count("memoryBytes")?,
+        graph_rows: None,
+        threads: None,
         fingerprint_rows: count("fingerprintRows")?,
     })
 }
@@ -305,7 +352,7 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
 }
 
 /// Bind `partitionBy` names to the final output schema. Names are exact, including aliases.
-pub fn bind_partition_columns(
+pub(crate) fn bind_partition_columns(
     requested: &[String],
     output_fields: &[String],
 ) -> WcolResult<Vec<u32>> {
@@ -396,26 +443,25 @@ fn parse_parquet(
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err(bad_input("partitionBy must be an array of column names")),
     };
-    let layout = match optional_string(output.get("layout"), "output.layout")?.as_deref() {
-        None => None,
-        Some("single-file" | "single_file") => Some(OutputLayout::SingleFile),
-        Some("partitioned") => Some(OutputLayout::Partitioned),
-        Some(_) => {
-            return Err(bad_input(
-                "output.layout must be single-file or partitioned",
-            ))
-        }
-    };
+    let layout = optional_string(output.get("layout"), "output.layout")?;
+    let files =
+        match (layout.as_deref(), partition_by.is_empty()) {
+            (None, true) => ExportFiles::Planned,
+            (Some("single-file" | "single_file"), true) => ExportFiles::Single,
+            (Some("single-file" | "single_file"), false) => return Err(bad_input(
+                "output.layout single-file writes one file, and partitionBy at least one for each \
+                 value: a job takes one of the two",
+            )),
+            (Some("partitioned"), true) => ExportFiles::Partitioned,
+            (None | Some("partitioned"), false) => ExportFiles::By(partition_by),
+            (Some(_), _) => {
+                return Err(bad_input(
+                    "output.layout must be single-file or partitioned",
+                ))
+            }
+        };
     let to = ExportTo::Prefix { bucket, prefix };
-    export_request(
-        idempotency_key,
-        sql,
-        sources,
-        output,
-        to,
-        partition_by,
-        layout,
-    )
+    export_request(idempotency_key, sql, sources, output, to, files)
 }
 
 /// `{"format": "iceberg", "iceberg": {"catalog", "namespace", "table"}, "mode": "append"}`: the
@@ -448,7 +494,14 @@ fn parse_append(
     }
     let name = parse_iceberg_name(&output["iceberg"], "output")?;
     let to = ExportTo::Append(name);
-    export_request(idempotency_key, sql, sources, output, to, Vec::new(), None)
+    export_request(
+        idempotency_key,
+        sql,
+        sources,
+        output,
+        to,
+        ExportFiles::Partitioned,
+    )
 }
 
 /// An export to `to`, of files sized as `output` asks.
@@ -458,8 +511,7 @@ fn export_request(
     sources: Vec<NamedObject>,
     output: &Value,
     to: ExportTo,
-    partition_by: Vec<String>,
-    layout: Option<OutputLayout>,
+    files: ExportFiles,
 ) -> WcolResult<JobRequest> {
     if sql.is_none() && sources.len() > 1 {
         return Err(bad_input("an export of several tables needs sql"));
@@ -479,8 +531,7 @@ fn export_request(
         sources,
         sql,
         to,
-        partition_by,
-        layout,
+        files,
         target_file_bytes,
         target_row_group_rows,
     })
@@ -616,13 +667,14 @@ fn parse_table_objects(value: &Value, what: &str) -> WcolResult<Vec<ObjectLocati
         .filter(|keys| !keys.is_empty())
         .ok_or_else(|| bad_input(format!("{what}.keys must be a non-empty list")))?;
     let mut locations = Vec::with_capacity(keys.len());
+    let mut listed = BTreeSet::new();
     for key in keys {
         let object = match value.get("bucket") {
             Some(bucket) => serde_json::json!({ "bucket": bucket, "key": key }),
             None => serde_json::json!({ "key": key }),
         };
         let location = parse_object(&object, &format!("{what}.keys"))?;
-        if locations.contains(&location) {
+        if !listed.insert(key.as_str()) {
             return Err(bad_input(format!("{what}.keys lists {key} twice")));
         }
         locations.push(location);

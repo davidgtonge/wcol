@@ -35,7 +35,7 @@ use ints::{Held, IntOf, Ints};
 use number::Number;
 use read_number::ReadNumber;
 pub use strftime::Format;
-use strftime::Strftime;
+use strftime::{Strftime, Writes};
 pub(crate) use text::REGEX_BYTES;
 pub use text::{parses, Growth, Regex, RegexError, Replace};
 use text::{seen_bytes, Text, TextView};
@@ -152,6 +152,10 @@ fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
                     .map_or(0, |format| limits.batch_rows.saturating_mul(format.width())),
                 dictionary: 0,
             },
+            ColumnExpr::Printed { print, .. } => Bound {
+                rows: limits.batch_rows.saturating_mul(print.width()),
+                dictionary: 0,
+            },
             _ => Bound::default(),
         };
         bounds.push(bound);
@@ -162,8 +166,8 @@ fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
 struct Column {
     id: u32,
     input: Input,
-    /// The last batch's nulls.
-    nulls: Vec<u8>,
+    /// The last batch's presence.
+    present: Vec<u8>,
     kind: Kind,
 }
 
@@ -264,7 +268,7 @@ impl Kind {
     ) -> WcolResult<Self> {
         let Computed { id, expr } = column;
         let of_text =
-            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
+            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind() == ColumnKind::Text);
         Ok(match expr {
             ColumnExpr::MapText { map, .. } => Self::Text(Box::new(Text::new(map, batch_rows)?)),
             ColumnExpr::Case {
@@ -290,6 +294,7 @@ impl Kind {
             | ColumnExpr::DatePart { .. }
             | ColumnExpr::DateTrunc { .. }
             | ColumnExpr::DateSub { .. }
+            | ColumnExpr::AddDays { .. }
             | ColumnExpr::AddInterval { .. } => {
                 let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
                     ColumnExpr::Constant(Value::Int(value)) => Some(value),
@@ -301,8 +306,11 @@ impl Kind {
                 Self::Concat(Box::new(Concat::new(parts, batch_rows, rows)))
             }
             ColumnExpr::Strftime { ticks, format, .. } => {
-                let format = format_of(*id, format)?;
-                Self::Strftime(Box::new(Strftime::new(format, ticks.per_day(), batch_rows)))
+                let writes = Writes::Format(format_of(*id, format)?, ticks.per_day());
+                Self::Strftime(Box::new(Strftime::new(writes, batch_rows)))
+            }
+            ColumnExpr::Printed { print, .. } => {
+                Self::Strftime(Box::new(Strftime::new(Writes::Print(*print), batch_rows)))
             }
             ColumnExpr::Fingerprint { .. } => {
                 Self::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
@@ -349,11 +357,12 @@ fn boxed_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
         | ColumnExpr::DateSub { .. }
+        | ColumnExpr::AddDays { .. }
         | ColumnExpr::AddInterval { .. } => size_of::<Number>(),
         ColumnExpr::MapText { .. } => size_of::<Text>(),
         ColumnExpr::Case { branches, .. } => Case::own_bytes(branches.len() + 1),
         ColumnExpr::Concat { parts } => size_of::<Concat>() + size_of_val(&parts[..]),
-        ColumnExpr::Strftime { .. } => size_of::<Strftime>(),
+        ColumnExpr::Strftime { .. } | ColumnExpr::Printed { .. } => size_of::<Strftime>(),
         ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
@@ -393,7 +402,7 @@ impl Computing {
             columns.push(Column {
                 id: column.id,
                 input,
-                nulls: vec![1; batch_rows],
+                present: vec![1; batch_rows],
                 kind,
             });
         }
@@ -444,7 +453,7 @@ impl Computing {
         let texts = (batch_rows + 1) * size_of::<u32>() + batch_rows;
         let ids = batch_rows * (size_of::<u32>() + 1);
         let of_text =
-            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
+            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind() == ColumnKind::Text);
         let tests = |branches: &[_]| {
             (branches.iter())
                 .map(|branch: &Branch| Case::when_bytes(&branch.when, batch_rows, entries))
@@ -474,6 +483,7 @@ impl Computing {
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::DateSub { .. }
+                | ColumnExpr::AddDays { .. }
                 | ColumnExpr::AddInterval { .. } => {
                     ints + column.expr.inputs().count() * batch_rows * size_of::<i64>()
                 }
@@ -492,7 +502,9 @@ impl Computing {
                     of: Type::Int | Type::Float,
                     ..
                 } => ints.saturating_add(tests(branches)),
-                ColumnExpr::Concat { .. } | ColumnExpr::Strftime { .. } => {
+                ColumnExpr::Concat { .. }
+                | ColumnExpr::Strftime { .. }
+                | ColumnExpr::Printed { .. } => {
                     (texts + mask_bytes(batch_rows)).saturating_add(bound.rows.max(1))
                 }
                 ColumnExpr::Case {
@@ -534,51 +546,51 @@ impl Computing {
                 Input::Read(id) => Some(read_column(batch, id)?),
                 Input::Computed(from) => Some(view(done, from, batch)?),
             };
-            if rows > column.nulls.len() {
+            if rows > column.present.len() {
                 return Err(format!("a batch of {rows} rows past the computed column's").into());
             }
-            let (id, nulls) = (column.id, &mut column.nulls[..]);
+            let (id, present) = (column.id, &mut column.present[..]);
             match (&mut column.kind, input) {
-                (Kind::Int(ints), input) => ints.compute(id, input, batch, nulls)?,
+                (Kind::Int(ints), input) => ints.compute(id, input, batch, present)?,
                 (Kind::Strftime(written), Some(input)) => {
-                    written.compute(id, input, rows, selected, nulls)?
+                    written.compute(id, input, rows, selected, present)?
                 }
                 (Kind::Strftime(_), None) => {
                     return Err(format!("STRFTIME column {id} has no input").into())
                 }
                 (Kind::Fingerprint(prints), Some(input)) => {
-                    prints.compute(id, input, batch, selected, nulls)?
+                    prints.compute(id, input, batch, selected, present)?
                 }
                 (Kind::Fingerprint(_), None) => {
                     return Err(format!("fingerprint column {id} has no input").into())
                 }
                 (Kind::FingerprintHigh, _) => {}
                 (Kind::Text(text), Some(input)) => {
-                    text.compute(id, input, batch, selected, nulls)?
+                    text.compute(id, input, batch, selected, present)?
                 }
                 (Kind::Text(_), None) => {
                     return Err(format!("text column {id} has no input").into())
                 }
                 // These may read any columns before them.
                 (Kind::Case(case), _) => with_lent(&mut self.room, done, batch, |lent| {
-                    case.compute(id, lent, selected, nulls)
+                    case.compute(id, lent, selected, present)
                 })?,
                 (Kind::Number(number), _) => with_lent(&mut self.room, done, batch, |lent| {
-                    number.compute(id, lent, selected, nulls)
+                    number.compute(id, lent, selected, present)
                 })?,
                 (Kind::ReadNumber(read), Some(input)) => {
-                    read.compute(id, input, batch, selected, nulls)?
+                    read.compute(id, input, batch, selected, present)?
                 }
                 (Kind::ReadNumber(_), None) => {
                     return Err(format!("cast column {id} has no input").into())
                 }
                 (Kind::TextCompare(compare), _) => {
                     with_lent(&mut self.room, done, batch, |lent| {
-                        compare.compute(id, lent, selected, nulls)
+                        compare.compute(id, lent, selected, present)
                     })?
                 }
                 (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
-                    concat.compute(id, lent, selected, nulls)
+                    concat.compute(id, lent, selected, present)
                 })?,
                 (Kind::Word { .. } | Kind::Float(_), _) => {}
             }
@@ -656,11 +668,7 @@ fn lend<'v, 'a>(
     for at in 0..columns.len() {
         room.push(view(columns, at, batch)?);
     }
-    Ok(WcolBatch {
-        row_count: batch.row_count,
-        dict_scope: batch.dict_scope,
-        columns: room,
-    })
+    WcolBatch::new(batch.row_count, batch.dict_scope, room)
 }
 
 fn read_column<'a>(batch: &WcolBatch<'a>, id: u32) -> WcolResult<WcolColumn<'a>> {
@@ -708,8 +716,8 @@ fn is_float(column: WcolColumn<'_>) -> bool {
 fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResult<WcolColumn<'a>> {
     let column = &columns[at];
     let (id, rows) = (column.id, batch.row_count);
-    let nulls = &column.nulls[..rows];
-    // A dictionary derived entry by entry has its input's ids and nulls.
+    let present = &column.present[..rows];
+    // A dictionary derived entry by entry has its input's ids and presence.
     let input = || -> WcolResult<(&'a [u32], &'a [u8])> {
         let input = match column.input {
             Input::Read(id) => read_column(batch, id)?,
@@ -717,14 +725,14 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
             Input::Nothing => return Err("a derived dictionary with no input".into()),
         };
         match input {
-            WcolColumn::DictId { ids, nulls, .. } => Ok((ids, nulls)),
+            WcolColumn::DictId { ids, present, .. } => Ok((ids, present)),
             _ => Err(format!("computed column {id}'s input lost its dictionary").into()),
         }
     };
-    let dict = |(ids, nulls), dictionary| WcolColumn::DictId {
+    let dict = |(ids, present), dictionary| WcolColumn::DictId {
         column: id,
         ids,
-        nulls,
+        present,
         dictionary: DictRef::Shared(dictionary),
     };
     Ok(match &column.kind {
@@ -732,7 +740,7 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
             Held::Plain => WcolColumn::I64 {
                 column: id,
                 values: IntValues::I64(&ints.values[..rows]),
-                nulls,
+                present,
             },
             Held::Derived { dictionary, .. } => dict(input()?, dictionary),
         },
@@ -742,41 +750,41 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
                 offsets,
                 lengths: None,
                 bytes,
-                nulls,
+                present,
             },
             TextView::Mapped { dictionary } => dict(input()?, dictionary),
         },
-        Kind::Case(case) => case.view(id, rows, nulls),
-        Kind::Number(number) => number.view(id, rows, nulls),
-        Kind::ReadNumber(read) => read.view(id, rows, nulls),
-        Kind::Strftime(written) => written.view(id, rows, nulls),
+        Kind::Case(case) => case.view(id, rows, present),
+        Kind::Number(number) => number.view(id, rows, present),
+        Kind::ReadNumber(read) => read.view(id, rows, present),
+        Kind::Strftime(written) => written.view(id, rows, present),
         Kind::Fingerprint(prints) => WcolColumn::I64 {
             column: id,
             values: IntValues::I64(&prints.low[..rows]),
-            nulls,
+            present,
         },
         Kind::FingerprintHigh => match column.input {
             Input::Computed(from) => match &columns[from] {
                 Column {
                     kind: Kind::Fingerprint(prints),
-                    nulls,
+                    present,
                     ..
                 } => WcolColumn::I64 {
                     column: id,
                     values: IntValues::I64(&prints.high[..rows]),
-                    nulls: &nulls[..rows],
+                    present: &present[..rows],
                 },
                 _ => return Err(format!("computed column {id} reads no fingerprint").into()),
             },
             _ => return Err(format!("computed column {id} reads no fingerprint").into()),
         },
-        Kind::TextCompare(compare) => compare.view(id, rows, nulls),
-        Kind::Concat(concat) => concat.view(id, rows, nulls),
-        Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),
+        Kind::TextCompare(compare) => compare.view(id, rows, present),
+        Kind::Concat(concat) => concat.view(id, rows, present),
+        Kind::Word { ids, dictionary } => dict((&ids[..rows], present), dictionary),
         Kind::Float(values) => WcolColumn::F64 {
             column: id,
             values: FloatValues::F64(&values[..rows]),
-            nulls,
+            present,
         },
     })
 }

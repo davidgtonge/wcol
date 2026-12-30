@@ -1,8 +1,5 @@
 use super::*;
-use crate::transport::spill::{
-    decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
-    SPILL_OP_RUN_READ,
-};
+use crate::transport::spill::Run;
 use std::collections::HashMap;
 use wcol_data::OwnedColumn;
 use wcol_data::WcolColumn;
@@ -29,14 +26,14 @@ fn cells(batches: &[OwnedWcolBatch]) -> Vec<(i64, i64)> {
         let view = batch.view_with(&mut columns);
         let [WcolColumn::I64 {
             values: keys,
-            nulls,
+            present,
             ..
         }, WcolColumn::I64 { values: places, .. }] = *view.columns
         else {
             panic!("two integer columns");
         };
         cells.extend((0..view.row_count).map(|row| {
-            let key = if nulls[row] == 0 { -1 } else { keys.get(row) };
+            let key = if present[row] == 0 { -1 } else { keys.get(row) };
             (key, places.get(row))
         }));
     }
@@ -44,33 +41,27 @@ fn cells(batches: &[OwnedWcolBatch]) -> Vec<(i64, i64)> {
 }
 
 /// Serve `spill`'s waiting operation, if any, from `runs`.
-fn serve(spill: &mut RowSpill, runs: &mut HashMap<String, Vec<u8>>) {
-    match spill.host().op_code() {
-        0 => return,
-        SPILL_OP_RUN_PUT => {
-            let put = decode_run_put_open(spill.host().plan()).unwrap();
+fn serve(spill: &mut RowSpill, runs: &mut HashMap<Run, Vec<u8>>) {
+    match spill.host().op() {
+        None => return,
+        Some(HostOp::Put(put)) => {
             assert_eq!(spill.upload().len() as u64, put.byte_length);
-            let run = runs.entry(put.object_key).or_default();
+            let run = runs.entry(put.run).or_default();
             run.extend_from_slice(spill.upload());
         }
-        SPILL_OP_RUN_READ => {
-            let read = decode_run_read_open(spill.host().plan()).unwrap();
-            let from = &runs[&read.object_key][read.offset as usize..];
+        Some(HostOp::Read(read)) => {
+            let from = &runs[&read.run][read.offset as usize..];
             let into = spill.read_into().unwrap();
             assert_eq!(into.len(), read.length as usize);
             into.copy_from_slice(&from[..into.len()]);
         }
-        op => assert_eq!(op, SPILL_OP_RUN_COMMIT),
+        op => assert_eq!(op, Some(HostOp::Commit)),
     }
     spill.complete(RunOutcome::Done).unwrap();
 }
 
 /// Spill `held` whole.
-fn spill_rows(
-    spill: &mut RowSpill,
-    held: Vec<OwnedWcolBatch>,
-    runs: &mut HashMap<String, Vec<u8>>,
-) {
+fn spill_rows(spill: &mut RowSpill, held: Vec<OwnedWcolBatch>, runs: &mut HashMap<Run, Vec<u8>>) {
     spill.start(held).unwrap();
     while spill.write().unwrap() {
         serve(spill, runs);
@@ -80,7 +71,7 @@ fn spill_rows(
 /// The next part, if one is left, all of its rows read back.
 fn next_part(
     spill: &mut RowSpill,
-    runs: &mut HashMap<String, Vec<u8>>,
+    runs: &mut HashMap<Run, Vec<u8>>,
 ) -> Option<Vec<OwnedWcolBatch>> {
     let mut rows = Vec::new();
     spill.next_part().unwrap().then(|| loop {
@@ -99,7 +90,7 @@ fn a_part_holds_its_keys_rows_in_the_order_they_came() {
     let key = |place: i64| place * 31 % 1000 - 1;
     for deep in [false, true] {
         let (mut spill, mut runs) = (
-            RowSpill::new(vec![vec![KEY]], RunParts::Any),
+            RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any),
             HashMap::new(),
         );
         assert!(matches!(spill.next_step().unwrap(), Step::Send));
@@ -142,7 +133,7 @@ fn a_part_holds_its_keys_rows_in_the_order_they_came() {
 #[test]
 fn a_part_of_one_key_does_not_split() {
     let (mut spill, mut runs) = (
-        RowSpill::new(vec![vec![KEY]], RunParts::Any),
+        RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any),
         HashMap::new(),
     );
     assert!(spill.splits());
@@ -152,22 +143,60 @@ fn a_part_of_one_key_does_not_split() {
     assert!(next_part(&mut spill, &mut runs).is_none());
 }
 
+/// The block of a put or a read moves out whole, once, and goes back once; nothing else has one.
+#[cfg(feature = "native")]
+#[test]
+fn an_operations_block_moves_out_and_back() {
+    let (mut spill, mut runs) = (
+        RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any),
+        HashMap::new(),
+    );
+    assert!(spill.lend_block().is_none());
+    let out_and_back = |spill: &mut RowSpill, len: usize| {
+        let block = spill.lend_block().unwrap();
+        assert_eq!(block.len(), len);
+        assert!(spill.lend_block().is_none());
+        spill.give_back_block(block.clone()).unwrap();
+        assert!(spill.give_back_block(block).is_err());
+    };
+    spill.start(vec![rows(0..100, |place| place)]).unwrap();
+    let mut puts = 0;
+    while spill.write().unwrap() {
+        if matches!(spill.host().op(), Some(HostOp::Put(_))) {
+            let written = spill.upload().to_vec();
+            out_and_back(&mut spill, written.len());
+            assert_eq!(spill.upload(), written);
+            puts += 1;
+        } else {
+            assert!(spill.lend_block().is_none());
+        }
+        serve(&mut spill, &mut runs);
+    }
+    assert!(puts > 0);
+    assert!(spill.next_part().unwrap());
+    assert!(matches!(spill.next_step().unwrap(), Step::Wait));
+    let Some(HostOp::Read(read)) = spill.host().op() else {
+        panic!("{:?}", spill.host().op());
+    };
+    out_and_back(&mut spill, read.length as usize);
+}
+
 /// A run the host fails to write, or to read, fails for a retry.
 #[test]
 fn a_failed_operation_may_be_retried() {
     let (mut spill, mut runs) = (
-        RowSpill::new(vec![vec![KEY]], RunParts::Any),
+        RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any),
         HashMap::new(),
     );
     spill.start(vec![rows(0..100, |place| place)]).unwrap();
     assert!(spill.write().unwrap());
     let failed = spill.complete(RunOutcome::Failed).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable);
-    let mut spill = RowSpill::new(vec![vec![KEY]], RunParts::Any);
+    let mut spill = RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any);
     spill_rows(&mut spill, vec![rows(0..100, |place| place)], &mut runs);
     assert!(spill.next_part().unwrap());
     assert!(matches!(spill.next_step().unwrap(), Step::Wait));
-    assert_eq!(spill.host().op_code(), SPILL_OP_RUN_READ);
+    assert!(matches!(spill.host().op(), Some(HostOp::Read(_))));
     let failed = spill.complete(RunOutcome::Failed).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable);
 }
@@ -208,19 +237,38 @@ fn a_parts_own_parts_are_read_back_before_the_rest() {
     assert_eq!(queue, [part(1, 2), part(1, 1), part(2, 6), part(2, 5)]);
 }
 
-/// Rows split while a digit is left that their hashes may differ by.
+/// Rows split while a digit is left that their hashes may differ by: those of the first side, or
+/// of either where either may come first.
 #[test]
 fn rows_split_until_one_hash_or_no_digit_is_left() {
-    let splits = |digit, hashes| {
-        let part = Part {
-            hashes,
-            ..Part::new(digit)
-        };
-        part.splits()
+    let part = |digit, hashes| Part {
+        hashes,
+        ..Part::new(digit)
     };
-    assert!(splits(DIGITS - 1, Hashes(1, 2)));
-    assert!(!splits(DIGITS, Hashes(1, 2)));
-    assert!(!splits(1, Hashes(2, 2)));
+    let (many, one) = (Hashes(1, 2), Hashes(2, 2));
+    for first in [First::Given, First::Smaller] {
+        assert!(part(DIGITS - 1, [many, one]).splits(first));
+        assert!(!part(DIGITS, [many, many]).splits(first));
+        assert!(!part(1, [one, one]).splits(first));
+    }
+    assert!(!part(1, [one, many]).splits(First::Given));
+    assert!(part(1, [one, many]).splits(First::Smaller));
+}
+
+/// The smaller side of a part comes first, the input's first of equals, unless that is given.
+#[test]
+fn a_parts_smaller_side_comes_first() {
+    let first = |bytes: [u64; SIDES], first| {
+        let part = Part {
+            extents: bytes.map(|end| vec![Extent { run: 0, at: 0, end }]),
+            ..Part::new(1)
+        };
+        part.first(first)
+    };
+    assert_eq!(first([9, 5], First::Smaller), 1);
+    assert_eq!(first([5, 9], First::Smaller), 0);
+    assert_eq!(first([5, 5], First::Smaller), 0);
+    assert_eq!(first([9, 5], First::Given), 0);
 }
 
 /// A task asks for room once what it holds passes what it has: for its rows, which it spills if

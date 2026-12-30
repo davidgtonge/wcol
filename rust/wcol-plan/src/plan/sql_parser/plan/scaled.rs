@@ -6,14 +6,15 @@
 //! 128, fails the query.
 
 use super::aggregate::group_operand;
-use super::exact::exact_number;
+use super::day::{takes_dates, DAYS};
+use super::exact::{self, exact_number, Exact};
 use super::{Columns, Numbers, OutputSource, PlanError, TYPED};
 use crate::plan::logical::{Aggregate, Having};
-use crate::plan::sql_parser::{Expr, Number};
+use crate::plan::sql_parser::{BinOp, Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
 use wcol_exec::program::result_columns::Print;
-use wcol_exec::program::types::{AggValue, Apply, GroupValue, Operand, ValueOp};
+use wcol_exec::program::types::{AggExpr, AggKind, AggValue, Apply, GroupValue, Operand, ValueOp};
 use wcol_predicate::CmpOp;
 
 pub(super) const PAST: PlanError =
@@ -24,10 +25,10 @@ pub(super) const ROUNDED: &str =
     "ROUND of a DECIMAL to fewer places than it has: write ROUND(CAST(x AS DOUBLE), 1)";
 
 /// The most digits after its point a DECIMAL of 64 bits has.
-const MAX_SCALE: u8 = 18;
+pub(super) const MAX_SCALE: u8 = 18;
 
 /// 10^`scale`.
-fn units(scale: u8) -> Result<i64, PlanError> {
+pub(super) fn units(scale: u8) -> Result<i64, PlanError> {
     10i64.checked_pow(scale.into()).ok_or(PAST)
 }
 
@@ -43,13 +44,35 @@ pub(in crate::plan::sql_parser) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)>
     Some((i64::try_from(exact.digits).ok()?, scale))
 }
 
-fn is_written(expr: &Expr<'_>) -> bool {
+/// Whether `expr` is a number the query writes, or arithmetic of them that keeps their digits: a
+/// quotient is a DOUBLE.
+pub(super) fn is_written(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Int(_) => true,
         Expr::Number(number) => matches!(number, Number::Written(_)) && !number.is_double(),
-        Expr::Binary { left, right, .. } => is_written(left) && is_written(right),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Neg | BinOp::Mul,
+            left,
+            right,
+        } => is_written(left) && is_written(right),
         _ => false,
     }
+}
+
+/// The units of `expr` and how they are held, where it is a subquery's DECIMAL, or a number past 64
+/// bits: a double would not tell it from a group's value beside it.
+pub(super) fn exact_constant(expr: &Expr<'_>) -> Option<(i128, Held)> {
+    let Exact { digits, frac } = exact::decimal(expr)?;
+    let scale = u8::try_from(frac)
+        .ok()
+        .filter(|&scale| scale <= MAX_SCALE)?;
+    let past = i64::try_from(digits).is_err();
+    let subquerys = matches!(expr, Expr::Number(Number::Scaled { .. }));
+    let held = match scale {
+        0 if past => Held::Int,
+        _ => Held::Decimal(scale),
+    };
+    (past || subquerys).then_some((digits, held))
 }
 
 /// The scale of a result of `op` on DECIMALs of `scales`, and the scale each is brought to first.
@@ -80,7 +103,7 @@ impl Columns<'_, '_> {
 
     /// The column of a number that arithmetic reads: an integer, a float or a DECIMAL.
     pub(super) fn operand(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        let id = self.resolve(expr)?;
+        let id = self.resolve_as(expr, ColumnKind::Number)?;
         self.as_operand(id)
     }
 
@@ -92,14 +115,25 @@ impl Columns<'_, '_> {
         }
     }
 
-    /// `left op right`.
+    /// `left op right`, of numbers, or the days from one DATE to another, or a DATE and so many days.
     pub(super) fn arithmetic(
         &mut self,
         op: ArithOp,
         left: &Expr<'_>,
         right: &Expr<'_>,
     ) -> Result<u32, PlanError> {
-        let ([left, right], scales) = self.pair(left, right, Self::operand)?;
+        let days = takes_dates(op, left, right);
+        let operand = |cols: &mut Self, expr: &Expr<'_>| {
+            let id = cols.resolve_as(expr, ColumnKind::Number)?;
+            match days && cols.print(id) == Print::Date {
+                true => Ok(id),
+                false => cols.as_operand(id),
+            }
+        };
+        let ([left, right], scales) = self.pair(left, right, operand)?;
+        if let Some(moved) = self.of_dates(op, left, right)? {
+            return Ok(moved);
+        }
         let Some(scales) = scales else {
             let float = [left, right]
                 .iter()
@@ -153,21 +187,33 @@ impl Columns<'_, '_> {
         resolve: &mut dyn FnMut(&mut Self, usize, &Expr<'_>) -> Result<u32, PlanError>,
     ) -> Result<Scaled<Vec<u32>, Vec<Option<u8>>>, PlanError> {
         // A literal is a column of what it is beside, so it is resolved last.
+        let late = |expr: &Expr<'_>| literal(expr).is_some() || matches!(expr, Expr::Str(_));
         let mut ids = Vec::with_capacity(exprs.len());
         for (nth, expr) in exprs.iter().enumerate() {
-            ids.push(match (literal(expr), expr) {
-                (Some(_), _) => None,
+            ids.push(match (late(expr), expr) {
+                (true, _) => None,
                 // A subquery's SUM past 64 bits: the double nearest it.
-                (None, Expr::Number(number @ Number::Scaled { .. }))
+                (false, Expr::Number(number @ Number::Scaled { .. }))
                     if number.scaled().is_none() =>
                 {
                     let value = number.double().ok_or(PAST)?;
                     Some(self.add(ColumnExpr::Constant(Value::Float(value.to_bits())))?)
                 }
-                (None, _) => Some(resolve(self, nth, expr)?),
+                (false, _) => Some(resolve(self, nth, expr)?),
             });
         }
+        let of_value =
+            |(expr, id): (&&Expr<'_>, &Option<u32>)| id.filter(|_| expr.written_null().is_none());
+        if let Some(value) = exprs.iter().zip(&ids).find_map(of_value) {
+            let beside = self.null_type(value);
+            for (expr, id) in exprs.iter().zip(&mut ids) {
+                if expr.written_null().is_some_and(|of| !of.widens(beside)) {
+                    *id = Some(self.null_like(value)?);
+                }
+            }
+        }
         let decimal = ids.iter().flatten().any(|&id| self.scale(id).is_some());
+        let time = ids.iter().flatten().find_map(|&id| self.time_type(id));
         let (mut columns, mut scales) = (Vec::new(), Vec::new());
         for (nth, (expr, id)) in exprs.iter().zip(ids).enumerate() {
             let (id, scale) = match (id, literal(expr)) {
@@ -176,7 +222,14 @@ impl Columns<'_, '_> {
                     Some(scale),
                 ),
                 (id, _) => {
-                    let id = id.map_or_else(|| resolve(self, nth, expr), Ok)?;
+                    let id = match (id, time, expr) {
+                        (Some(id), ..) => id,
+                        // DuckDB casts a text the query writes to the DATE or TIMESTAMP beside it.
+                        (None, Some(to), Expr::Str(_)) => {
+                            resolve(self, nth, &Expr::cast((*expr).clone(), to))?
+                        }
+                        (None, ..) => resolve(self, nth, expr)?,
+                    };
                     let integer = (self.ty(id) == Some(Type::Int)).then_some(0);
                     (id, self.scale(id).or(integer))
                 }
@@ -209,11 +262,11 @@ impl Columns<'_, '_> {
             right,
             of: Type::Int,
         };
-        self.add_scaled(expr, Some(scale))
+        self.add_printed(expr, Some(Print::Decimal { scale }))
     }
 
     /// Whether the scan computes column `id` in 32 bits: a table's INT32, or a constant it holds.
-    fn narrow(&self, id: u32) -> bool {
+    pub(super) fn narrow(&self, id: u32) -> bool {
         match self.table.get(id as usize) {
             Some(column) => column.numbers == Some(Numbers::Int32),
             None => self
@@ -286,6 +339,8 @@ impl Columns<'_, '_> {
     ) -> Result<(Vec<u32>, Type), PlanError> {
         let (mut ids, scales) = self.beside(exprs, resolve)?;
         let Some(scales) = scales else {
+            self.in_one_unit(&mut ids)?;
+            self.beside_truths(&mut ids)?;
             let of = self.common_type(&ids)?;
             for id in &mut ids {
                 *id = self.as_type(*id, of)?;
@@ -310,21 +365,29 @@ impl Columns<'_, '_> {
     }
 
     /// [`Self::rescaled`], a column that prints as the DECIMAL it is.
-    fn printed(&mut self, id: u32, from: u8, to: u8) -> Result<u32, PlanError> {
+    pub(super) fn printed(&mut self, id: u32, from: u8, to: u8) -> Result<u32, PlanError> {
         let id = self.rescaled(id, from, to)?;
+        let print = Some(Print::Decimal { scale: to });
         match (self.scale(id), self.constant(id)) {
             (Some(_), _) => Ok(id),
-            (None, Some(value)) => {
-                self.add_scaled(ColumnExpr::Constant(Value::Int(value)), Some(to))
-            }
+            (None, Some(value)) => self.add_printed(ColumnExpr::Constant(Value::Int(value)), print),
             (None, None) => {
                 let cast = ColumnExpr::Cast {
                     column: id,
                     to: CastTo::Int64,
                 };
-                self.add_scaled(cast, Some(to))
+                self.add_printed(cast, print)
             }
         }
+    }
+}
+
+/// The result column that `operand` is, a key or an aggregate.
+fn source(operand: Operand) -> Option<OutputSource> {
+    match operand {
+        Operand::Key(at) => Some(OutputSource::Key(at)),
+        Operand::Aggregate(at) => Some(OutputSource::Aggregate(at)),
+        Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => None,
     }
 }
 
@@ -335,14 +398,19 @@ pub(super) enum Held {
     Decimal(u8),
     Int,
     Float,
+    /// 1 or 0, which counts as that number beside another.
+    Truth,
+    /// A DATE, in days since 1970-01-01.
+    Date,
 }
 
 impl Held {
     /// What `op` gives of two numbers held so, neither a DECIMAL.
     fn result(op: ValueOp, [left, right]: [Self; 2]) -> Self {
         match op {
-            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Self::Int,
+            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Self::Truth,
             _ if op.floats(left == Self::Float, right == Self::Float) => Self::Float,
+            _ if left == Self::Truth => Self::Int,
             _ => left,
         }
     }
@@ -385,29 +453,68 @@ impl Groups {
         self.add(GroupValue::Apply(Apply { op, left, right }), held)
     }
 
-    /// How result column `source` prints: as the column it is, or the column a SUM, MIN or MAX
-    /// aggregates, or the DECIMAL computed; any other value, or a count, plain.
-    pub fn print(&self, source: OutputSource, cols: &Columns<'_, '_>) -> Print {
-        let column = match source {
+    /// The column that result column `source` is, or that a SUM, MIN or MAX aggregates.
+    pub fn column(&self, source: OutputSource) -> Option<u32> {
+        match source {
             OutputSource::Column(id) => Some(id),
             OutputSource::Key(at) => self.agg.group_by.get(at as usize).copied(),
-            OutputSource::Aggregate(at) => match self.agg.aggregates.get(at as usize) {
-                Some(of) if of.kind.value() == AggValue::OfColumn => of.column,
-                Some(_) => None,
-                None => match self.held.get(at as usize - self.agg.aggregates.len()) {
-                    Some(&Held::Decimal(scale)) => return Print::Decimal { scale },
-                    _ => None,
-                },
+            OutputSource::Aggregate(at) => match self.agg.aggregates.get(at as usize)?.value() {
+                AggValue::OfColumn(id) => Some(id),
+                AggValue::Count | AggValue::Float => None,
             },
+        }
+    }
+
+    /// How result column `source` prints: as its [`Self::column`], or the DECIMAL computed; any
+    /// other value, or a count, plain.
+    pub fn print(&self, source: OutputSource, cols: &Columns<'_, '_>) -> Print {
+        let computed = match source {
+            OutputSource::Aggregate(at) => (at as usize)
+                .checked_sub(self.agg.aggregates.len())
+                .and_then(|at| self.held.get(at)),
+            _ => None,
         };
-        column.map_or(Print::Plain, |id| cols.print(id))
+        match computed {
+            Some(&Held::Decimal(scale)) => Print::Decimal { scale },
+            Some(Held::Truth) => Print::Boolean,
+            Some(Held::Date) => Print::Date,
+            _ => match (self.column(source)).map_or(Print::Plain, |id| cols.print(id)) {
+                Print::Boolean if self.adds(source) => Print::Plain,
+                print => print,
+            },
+        }
+    }
+
+    /// Whether result column `source` is a sum, or a value and a number.
+    fn adds(&self, source: OutputSource) -> bool {
+        let aggregate = match source {
+            OutputSource::Aggregate(at) => self.agg.aggregates.get(at as usize),
+            OutputSource::Key(_) | OutputSource::Column(_) => None,
+        };
+        match aggregate {
+            Some(AggExpr::Of { kind, offset, .. }) => *kind == AggKind::Sum || *offset != 0,
+            _ => false,
+        }
+    }
+
+    /// The integer `value`, a number `held` so: past 64 bits, computed of two within them, as 128
+    /// hold it.
+    pub fn constant(&mut self, value: i128, held: Held) -> Operand {
+        const HIGH: i64 = 1 << 62;
+        if let Ok(value) = i64::try_from(value) {
+            return self.add(GroupValue::Constant(value), held);
+        }
+        let high = self.constant(value.div_euclid(HIGH.into()), Held::Int);
+        let high = self.apply(ValueOp::Mul, high, Operand::Int(HIGH), Held::Int);
+        let low = self.constant(value.rem_euclid(HIGH.into()), Held::Int);
+        self.apply(ValueOp::Add, high, low, held)
     }
 
     /// How `operand` is held. A date's or time's integer is not the value it prints, and a text
     /// is no number: either is refused.
     pub fn held(&self, operand: Operand, cols: &Columns<'_, '_>) -> Result<Held, PlanError> {
         let column = |id: Option<u32>| {
-            // Only COUNT(*) has no column, and a key is one of the keys.
+            // A key is one of the keys.
             let id = id.ok_or(PlanError::Bug("a group's operand has no column"))?;
             match (cols.kind(id), cols.print(id), cols.ty(id)) {
                 (_, Print::Decimal { scale }, _) => Ok(Held::Decimal(scale)),
@@ -415,7 +522,7 @@ impl Groups {
                     "text in an expression over aggregates, but under TRY_CAST",
                 )),
                 (_, Print::Plain, Some(Type::Float)) => Ok(Held::Float),
-                (_, Print::Plain, _) => Ok(Held::Int),
+                (_, Print::Plain | Print::Boolean, _) => Ok(Held::Int),
                 _ => Err(PlanError::Unsupported(TYPED)),
             }
         };
@@ -423,19 +530,59 @@ impl Groups {
             Operand::Int(_) => Ok(Held::Int),
             Operand::Float(_) => Ok(Held::Float),
             Operand::Key(at) => column(self.agg.group_by.get(at as usize).copied()),
-            Operand::Computed(at) => Ok(self.held[at as usize]),
-            Operand::Aggregate(at) => {
-                let aggregate = self.agg.aggregates[at as usize];
-                match aggregate.kind.value() {
-                    AggValue::OfColumn => column(aggregate.column),
-                    AggValue::Float => Ok(Held::Float),
-                    AggValue::Count => Ok(Held::Int),
-                }
-            }
+            Operand::Computed(at) => match self.held[at as usize] {
+                Held::Date => Err(PlanError::Unsupported(TYPED)),
+                held => Ok(held),
+            },
+            Operand::Aggregate(at) => match self.agg.aggregates[at as usize].value() {
+                AggValue::OfColumn(id) => column(Some(id)),
+                AggValue::Float => Ok(Held::Float),
+                AggValue::Count => Ok(Held::Int),
+            },
         }
     }
 
-    /// `left op right`, each a group's number.
+    /// Whether `operand` is a DATE: a key, the MIN, MAX or ANY_VALUE of a column, or so many days
+    /// from one.
+    fn is_date(&self, operand: Operand, cols: &Columns<'_, '_>) -> bool {
+        match operand {
+            Operand::Computed(at) => self.held[at as usize] == Held::Date,
+            operand => source(operand).is_some_and(|of| self.print(of, cols) == Print::Date),
+        }
+    }
+
+    /// Whether DuckDB has `operand` as an INTEGER or a narrower type: a whole number, a key, or the
+    /// MIN, MAX or ANY_VALUE of a column.
+    fn is_integer(&self, operand: Operand, cols: &Columns<'_, '_>) -> bool {
+        match operand {
+            Operand::Int(value) => i32::try_from(value).is_ok(),
+            operand => source(operand)
+                .filter(|&of| !self.adds(of))
+                .and_then(|of| self.column(of))
+                .is_some_and(|id| cols.is_integer(id)),
+        }
+    }
+
+    /// DATE `date` and so many `days`, `back` or on.
+    fn add_days(
+        &mut self,
+        date: Operand,
+        days: Operand,
+        back: bool,
+        cols: &Columns<'_, '_>,
+    ) -> Result<Operand, PlanError> {
+        if !self.is_integer(days, cols) {
+            return Err(PlanError::Unsupported(DAYS));
+        }
+        let days = match (back, days) {
+            (false, days) => days,
+            (true, Operand::Int(days)) => Operand::Int(-days),
+            (true, days) => self.apply(ValueOp::Sub, Operand::Int(0), days, Held::Int),
+        };
+        Ok(self.apply(ValueOp::AddDays, date, days, Held::Date))
+    }
+
+    /// `left op right`, each a group's number, or one or two of its DATEs.
     pub fn compute(
         &mut self,
         op: ValueOp,
@@ -447,7 +594,62 @@ impl Groups {
             group_operand(left, cols, self)?,
             group_operand(right, cols, self)?,
         ];
+        // A group holds a DATE as its number of days.
+        let [first, second] = operands;
+        match (op, operands.map(|operand| self.is_date(operand, cols))) {
+            (ValueOp::Sub, [true, true]) => return Ok(self.apply(op, first, second, Held::Int)),
+            (ValueOp::Add | ValueOp::Sub, [true, false]) => {
+                return self.add_days(first, second, op == ValueOp::Sub, cols)
+            }
+            (ValueOp::Add, [false, true]) => return self.add_days(second, first, false, cols),
+            _ => {}
+        }
+        if let Some(value) = self.beside_decimal(op, operands[0], right, cols)? {
+            return Ok(value);
+        }
+        if let ValueOp::Compare(op) = op {
+            let mirrored = ValueOp::Compare(op.mirror());
+            if let Some(value) = self.beside_decimal(mirrored, operands[1], left, cols)? {
+                return Ok(value);
+            }
+        }
         self.combine(op, operands, [literal(left), literal(right)], cols)
+    }
+
+    /// `left op right` of a whole number and a DECIMAL the query writes, by whole numbers alone, as
+    /// a double holds not all of either. `None` of any other two, of an `op` that does not compare
+    /// them, or of a DECIMAL past 64 bits.
+    fn beside_decimal(
+        &mut self,
+        op: ValueOp,
+        left: Operand,
+        right: &Expr<'_>,
+        cols: &Columns<'_, '_>,
+    ) -> Result<Option<Operand>, PlanError> {
+        let Some(value) = exact::decimal(right).map(|decimal| decimal.at(0)) else {
+            return Ok(None);
+        };
+        let (Held::Int, Ok(floor)) = (self.held(left, cols)?, i64::try_from(value.floor)) else {
+            return Ok(None);
+        };
+        let floor = Operand::Int(floor);
+        let (op, right) = match op {
+            ValueOp::Compare(_) | ValueOp::NullIf if value.exact => (op, floor),
+            // A DECIMAL between two whole numbers is equal to none.
+            ValueOp::NullIf => return Ok(Some(left)),
+            ValueOp::Compare(CmpOp::Lt | CmpOp::LtEq) => (ValueOp::Compare(CmpOp::LtEq), floor),
+            ValueOp::Compare(CmpOp::Gt | CmpOp::GtEq) => (ValueOp::Compare(CmpOp::Gt), floor),
+            // No, or yes, of each number, and NULL of NULL.
+            ValueOp::Compare(CmpOp::Eq) => (ValueOp::Compare(CmpOp::NotEq), left),
+            ValueOp::Compare(CmpOp::NotEq) => (ValueOp::Compare(CmpOp::Eq), left),
+            _ => return Ok(None),
+        };
+        Ok(Some(self.apply(
+            op,
+            left,
+            right,
+            Held::result(op, [Held::Int; 2]),
+        )))
     }
 
     /// `op` of `operands`, those a query writes as numbers `literals`.
@@ -469,8 +671,8 @@ impl Groups {
         }
         let scale = |held| match held {
             Held::Decimal(scale) => Some(scale),
-            Held::Int => Some(0),
-            Held::Float => None,
+            Held::Int | Held::Truth => Some(0),
+            Held::Float | Held::Date => None,
         };
         let (false, [Some(a), Some(b)]) = (op == ValueOp::Div, both.map(scale)) else {
             let first = self.float(left, both[0])?;
@@ -497,7 +699,10 @@ impl Groups {
         }
         let by = units(to - from)?;
         Ok(match operand {
-            Operand::Int(value) => Operand::Int(value.checked_mul(by).ok_or(PAST)?),
+            Operand::Int(value) => match value.checked_mul(by) {
+                Some(value) => Operand::Int(value),
+                None => self.constant(i128::from(value) * i128::from(by), Held::Decimal(to)),
+            },
             operand => self.apply(ValueOp::Mul, operand, Operand::Int(by), Held::Decimal(to)),
         })
     }
@@ -509,7 +714,7 @@ impl Groups {
                 let by = Operand::Int(units(scale)?);
                 self.apply(ValueOp::Div, operand, by, Held::Float)
             }
-            Held::Int | Held::Float => operand,
+            Held::Int | Held::Float | Held::Truth | Held::Date => operand,
         })
     }
 
@@ -522,7 +727,7 @@ impl Groups {
         match self.held(operand, cols)? {
             held @ Held::Decimal(_) => self.float(operand, held),
             // A number times 1.0 is the float it casts to.
-            Held::Int | Held::Float => {
+            Held::Int | Held::Float | Held::Truth | Held::Date => {
                 let one = Operand::Float(1f64.to_bits());
                 Ok(self.apply(ValueOp::Mul, operand, one, Held::Float))
             }

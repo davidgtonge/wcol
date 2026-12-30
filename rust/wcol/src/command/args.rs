@@ -28,10 +28,15 @@ pub(super) const USAGE: &str =
                      [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] \
                      [--target-file-bytes N]] [--target-row-group-rows N]
        wcol --help | --version";
-/// The release's tag, which its workflow gives the build: no file here holds a version.
-const VERSION: &str = match option_env!("WCOL_VERSION") {
-    Some(tag) => tag,
-    None => "development build",
+/// The release's tag, which its workflow gives the build, or else the package's version. The tree's
+/// own is no release's: no file here holds a version.
+const VERSION: &str = match (
+    option_env!("WCOL_VERSION"),
+    env!("CARGO_PKG_VERSION").as_bytes(),
+) {
+    (Some(tag), _) => tag,
+    (None, b"0.1.0") => "development build",
+    (None, _) => concat!("v", env!("CARGO_PKG_VERSION")),
 };
 
 pub(super) struct Args {
@@ -145,10 +150,7 @@ pub(super) fn takes(settings: &Settings) -> WcolResult<Takes> {
         None => {
             let why = "cannot read the machine's memory: give --memory";
             let unknown = || WcolError::new(ErrorClass::BadInput, why);
-            budget_of(
-                usable_memory().ok_or_else(unknown)?,
-                settings.share.get() as u64,
-            )
+            budget_of(usable_memory().ok_or_else(unknown)?, settings.share)
         }
     };
     Ok(Takes {
@@ -238,15 +240,15 @@ fn checked(given: Given) -> Result<Args, String> {
         _ => return Err(USAGE.to_string()),
     })?;
     let mut types = given.types;
-    let tables = sources.into_iter().map(|(name, files)| Table {
-        types: match name == table {
-            true => std::mem::take(&mut types).into_iter().collect(),
-            false => Vec::new(),
-        },
-        name,
-        files,
+    let tables = sources.into_iter().map(|(name, files)| {
+        let own = name == table;
+        let mut table = Table::new(name, files);
+        if own {
+            table.types = std::mem::take(&mut types).into_iter().collect();
+        }
         // One scan asks for it, and one thread does not.
-        uncut: given.settings.nodes == Some(NonZeroU32::MIN),
+        table.uncut = given.settings.nodes == Some(NonZeroU32::MIN);
+        table
     });
     let tables = tables.collect();
     // No table took them.

@@ -21,6 +21,15 @@ fn a_computed_column_is_exported_as_it_prints() {
             &[INT64, millis],
         ),
         (
+            "SELECT i, DATE_TRUNC('month', d) AS x, \
+             MAX(DATE_TRUNC('month', d)) OVER (PARTITION BY bo) AS y FROM t",
+            &[INT64, micros, micros],
+        ),
+        (
+            "SELECT DATE_TRUNC('month', d) AS x, COUNT(*) AS c FROM t GROUP BY 1",
+            &[micros, INT64],
+        ),
+        (
             "SELECT i, CAST(ts AS DATE) AS x, DATE_TRUNC('day', ts) AS y, \
              DATE_TRUNC('hour', tz) AS z, d, ts_ms FROM t",
             &[INT64, DATE, micros, instant, DATE, millis],
@@ -29,6 +38,10 @@ fn a_computed_column_is_exported_as_it_prints() {
             "SELECT i, DATE '2000-01-02' AS x, COALESCE(d, DATE '2000-01-01') AS y, \
              NULLIF(d, DATE '1969-12-25') AS z, GREATEST(d, DATE '1975-01-01') AS g FROM t",
             &[INT64, DATE, DATE, DATE, DATE],
+        ),
+        (
+            "SELECT i, d - 7 AS x, 1 + d AS y FROM t",
+            &[INT64, DATE, DATE],
         ),
         // Sorted by workers, and by one root that keeps the first rows: none is read late, as
         // a late read computes no column.
@@ -57,6 +70,10 @@ fn a_computed_column_is_exported_as_it_prints() {
             &[DATE, millis, DATE, INT64],
         ),
         (
+            "SELECT i, MAX(d) - 1 AS x, 30 + MIN(d) AS y FROM t GROUP BY i",
+            &[INT64, DATE, DATE],
+        ),
+        (
             "SELECT a.i, CAST(b.ts AS DATE) AS x, DATE_TRUNC('hour', a.tz) AS y FROM t AS a \
              JOIN t AS b ON a.i = b.i",
             &[INT64, DATE, instant],
@@ -68,8 +85,23 @@ fn a_computed_column_is_exported_as_it_prints() {
             &[INT64, DATE, millis],
         ),
         (
+            "WITH g AS (SELECT i, d - 7 AS x FROM t), h AS (SELECT i, MAX(d) - 1 AS y FROM t \
+             GROUP BY i) SELECT g.i, x, y, y - x AS days FROM g JOIN h ON g.i = h.i",
+            &[INT64, DATE, DATE, INT64],
+        ),
+        (
             "SELECT i, CAST(ts AS DATE) AS x FROM t UNION ALL SELECT i, d AS x FROM t",
             &[INT64, DATE],
+        ),
+        // Of no table.
+        (
+            "SELECT 1 AS a, DATE '2024-03-01' - DATE '2024-02-01' AS b, \
+             CAST(NULL AS DATE) AS c, TIMESTAMP '2024-01-01 00:00:00' AS d",
+            &[INT64, INT64, DATE, micros],
+        ),
+        (
+            "SELECT DATE '2024-01-01' AS x, 1 AS n UNION ALL SELECT NULL, 2",
+            &[DATE, INT64],
         ),
     ];
     let folder = Folder::new("computed");
@@ -118,6 +150,49 @@ fn file_columns(path: &Path) -> Vec<(String, i32, Logical)> {
     let leaves = &footer(&File::open(path).unwrap()).unwrap().leaves;
     let column = |leaf: &Leaf| (leaf.name.clone(), leaf.physical.code(), leaf.logical);
     leaves.iter().map(column).collect()
+}
+
+/// A file's columns are of one type whether a subquery has a value, has NULL or has no row, and
+/// beside the other queries of a UNION too. One no file can type is refused either way.
+#[test]
+fn a_files_types_do_not_depend_on_a_subquerys_rows() {
+    const ORDERS: &str = "features/orders.parquet";
+    const DECIMALS: &str = "features/decimals.parquet";
+    let folder = Folder::new("null_types");
+    let written = |source: &Path, sql: &str| {
+        let to = folder.join("t.parquet");
+        let (target, executor) = (Target::File(to.clone()), Executor::Single(Order::Tiers));
+        let ran = export(source, sql, target, None, executor, BUDGET);
+        ran.map(|_| {
+            let columns = file_columns(&to);
+            fs::remove_file(&to).unwrap();
+            columns
+        })
+        .map_err(|error| error.to_string())
+    };
+    let columns = "id customer status day created_at seen_at sent_ms gift amount";
+    let ordered = columns.split(' ').map(|value| (ORDERS, value));
+    let decimals = [(DECIMALS, "x"), (DECIMALS, "n * 2"), (DECIMALS, "m")];
+    for (file, value) in ordered.chain(decimals) {
+        let source = fixture_path(file);
+        let greatest = format!("(SELECT MAX({value}) FROM t WHERE id < BOUND)");
+        let one = format!("(SELECT {value} FROM t WHERE id = BOUND - 1)");
+        for sql in [
+            format!("SELECT id, {greatest} AS v, {one} AS w FROM t"),
+            format!("SELECT COUNT(*) AS n, {greatest} AS v FROM t"),
+            format!("SELECT {greatest} AS v FROM t UNION ALL SELECT (SELECT MIN({value}) FROM t) FROM t"),
+        ] {
+            let [some, none] =
+                [2, 0].map(|bound| written(&source, &sql.replace("BOUND", &bound.to_string())));
+            assert_eq!(some, none, "{sql}");
+            assert_eq!(some.is_err(), value == "m", "{sql}: {some:?}");
+            let boolean = |columns: Vec<(String, i32, Logical)>| {
+                let v = columns.iter().find(|(name, ..)| name == "v").unwrap();
+                v.1 == PhysicalType::Boolean.code()
+            };
+            assert_eq!(some.is_ok_and(boolean), value == "gift", "{sql}");
+        }
+    }
 }
 
 /// A few wide rows read late, by the row ids of the first, go to a file whose columns are the
@@ -197,7 +272,7 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
     );
 }
 
-/// A file cannot say what a DECIMAL, a TIME, a UUID or a TIMESTAMP in seconds is, so a query
+/// A file cannot say what a DECIMAL, a TIME or a UUID is, so a query
 /// whose answer prints one is refused before it writes anything, computed or not.
 #[test]
 fn a_column_a_file_cannot_type_is_refused() {
@@ -208,11 +283,7 @@ fn a_column_a_file_cannot_type_is_refused() {
         "i, dec4 AS x",
         "i, t AS x",
         "i, uuid AS x",
-        // A DATE's months begin at midnights, which WCOL counts in seconds.
-        "i, DATE_TRUNC('month', d) AS x",
-        "i, MAX(DATE_TRUNC('month', d)) OVER (PARTITION BY bo) AS x",
         "bo, MIN(dec4 * 2) AS x",
-        "DATE_TRUNC('month', d) AS x, COUNT(*) AS c",
     ] {
         let grouped = match select.starts_with("i,") {
             true => "",
@@ -429,7 +500,7 @@ fn a_window_sum_is_typed_over_whatever_its_scans_read() {
         let refused = answered(&[("t", none.clone())], &over("b", "t"), reducers).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
         assert!(
-            refused.as_str().contains("not a plain number"),
+            refused.as_str().ends_with("needs numbers, and b is text"),
             "{refused:?}"
         );
     }

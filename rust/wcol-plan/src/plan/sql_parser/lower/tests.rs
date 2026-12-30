@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::sql_parser::{inline, parse_query};
+use crate::plan::sql_parser::{inline, parse_query, CastKind};
 
 fn lowered(sql: &str) -> Result<Query<'_>, PlanError> {
     inline(&parse_query(sql).unwrap(), &[]).map(|(query, _)| query)
@@ -31,12 +31,14 @@ fn a_subquery_answered_is_its_literals() {
     }
     let answered = inline(&written, &answers).map(|(query, _)| query);
     assert_eq!(answered, Ok(literals));
-    let answers = answers_of([vec![Value::Null], vec![]]);
+    let answers = answers_of([vec![Value::Null(CastKind::Int64)], vec![]]);
     let (query, _) = inline(&written, &answers).unwrap();
     let Some(Expr::And(listed, value)) = query.where_ else {
         panic!("{query:?}");
     };
-    assert!(matches!(*listed, Expr::In { ref values, .. } if values == &[Expr::Null]));
+    assert!(
+        matches!(*listed, Expr::In { ref values, .. } if values == &[Expr::null_of(CastKind::Int64)])
+    );
     assert!(matches!(*value, Expr::Compare { ref right, .. } if **right == Expr::Null));
     let answers = answers_of([vec![], vec![Value::Int(1), Value::Int(2)]]);
     assert_eq!(
@@ -45,6 +47,27 @@ fn a_subquery_answered_is_its_literals() {
             "a subquery used as a value has more than one row"
         ))
     );
+}
+
+/// To the microsecond, before 1970 too.
+#[test]
+fn a_subquerys_timestamp_is_its_literal() {
+    use crate::plan::sql_parser::{Answer, Value};
+    let written = parse_query("SELECT a FROM t WHERE b > (SELECT MAX(b) FROM t)").unwrap();
+    for (micros, utc, literal) in [
+        (0, false, "timestamp '1970-01-01 00:00:00.000000'"),
+        (-1, false, "timestamp '1969-12-31 23:59:59.999999'"),
+        (
+            1_767_259_805_000_042,
+            true,
+            "timestamptz '2026-01-01 09:30:05.000042'",
+        ),
+    ] {
+        let answers = [Answer::Values(vec![Value::Timestamp { micros, utc }])];
+        let answered = inline(&written, &answers).map(|(query, _)| query);
+        let expected = format!("SELECT a FROM t WHERE b > {literal}");
+        assert_eq!(answered, lowered(&expected), "{literal}");
+    }
 }
 
 /// A column named with the table, or with its alias once it has one, in any case, is the

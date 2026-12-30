@@ -8,7 +8,9 @@ use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::plan::output_name;
 use super::unnest::Ctes;
-use super::{AggFn, Expr, Ident, Names, PlanError, SelectItem, SetOp, SetOpKind, Source, Written};
+use super::{
+    AggFn, Expr, Ident, Names, PlanError, SelectItem, SetOp, SetOpKind, Source, Stem, Written,
+};
 use wcol_predicate::CmpOp;
 
 /// `SELECT * FROM (operand UNION operand ...)` reading its columns by name, which an ORDER BY's
@@ -61,7 +63,7 @@ pub(super) fn sides<'a>(
     let columns = column_names(&operands[0].query, ctes, names).ok_or(PlanError::Unsupported(
         "an INTERSECT or EXCEPT whose columns only its table names, or two of one name",
     ))?;
-    let side = names.made_up("#side".to_string());
+    let side = Stem::Side.name();
     for (at, operand) in (0i64..).zip(operands) {
         let operand = &mut *operand.query;
         // Fewer rows to write, each of which counts once.
@@ -169,6 +171,10 @@ fn source_names<'a>(
             Some(own)
         }
         Source::SetOp(set_op) => column_names(&set_op.operands[0].query, ctes, names),
+        Source::Made(made) => {
+            let own = made.names().into_iter();
+            Some(own.map(|name| names.add(name)).collect())
+        }
         Source::Join(_) | Source::OneRow => None,
     }
 }

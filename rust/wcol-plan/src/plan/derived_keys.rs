@@ -79,7 +79,7 @@ pub fn derive_keys(
         }
     }
     plan.sort = sort_by_kept(std::mem::take(&mut plan.sort), &keys, &agg.group_by);
-    let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column))
+    let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column()))
         .chain(plan.filter.iter().flat_map(Predicate::columns))
         .chain(kept.iter().copied())
         .collect();
@@ -134,7 +134,7 @@ fn decided(
                 _ => return None,
             };
             let column = uncast(column);
-            let proven = ranged.leaf(id).and_then(|leaf| leaf.min_i64);
+            let proven = ranged.leaf(id).and_then(|leaf| leaf.int_range);
             let derived = matches!(
                 expr(column),
                 Some(ColumnExpr::Constant(_) | ColumnExpr::Arith { .. })
@@ -197,14 +197,14 @@ mod tests {
                 numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
                 print: wcol_exec::program::result_columns::Print::Plain,
                 side: None,
+                read: true,
             })
             .collect();
         let metadata = ParquetMetadataCatalog {
             leaves: (columns.iter())
                 .zip([ip, None])
                 .map(|(column, range)| LeafStats {
-                    min_i64: range.map(|r| r.0),
-                    max_i64: range.map(|r| r.1),
+                    int_range: range,
                     ..LeafStats::of(column.2)
                 })
                 .collect(),

@@ -115,7 +115,7 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
 fn a_parquet_sink_keeps_the_writers_class() {
     use crate::tasks::finalise::coordinator::ExportColumn;
     use wcol_data::error::ErrorClass;
-    use wcol_parquet::codec::Codec;
+    use wcol_parquet::Codec;
     let send = |codec| RowSend::Parquet {
         format: ExportFormat {
             codec,
@@ -151,15 +151,13 @@ fn a_parquet_sink_keeps_the_writers_class() {
     );
 }
 
-/// A hash split sends each selected row to the partition its key hashes to, every row of a key
-/// to one partition, and drops the rows the selection drops.
+/// A hash split sends each row to the partition its key hashes to, every row of a key to one
+/// partition.
 #[test]
 fn a_hash_split_sends_each_key_to_one_partition() {
-    use wcol_data::catalog::ColumnKind;
-    use wcol_data::{IntValues, SelectionMask, WcolColumn};
+    use wcol_data::{IntValues, WcolColumn};
     let catalog = vec![CatalogColumn {
         name: "k".into(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
@@ -168,13 +166,8 @@ fn a_hash_split_sends_each_key_to_one_partition() {
         null_free: false,
     }];
     let keys: Vec<i64> = (0..200).map(|row| row % 37).collect();
-    let mut batch =
+    let batch =
         OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, keys.clone(), vec![1; 200])]).unwrap();
-    let mut mask = SelectionMask::all(200);
-    (0..200)
-        .step_by(5)
-        .for_each(|row| mask.set_selected(row, false));
-    batch.set_selection_mask(mask);
     let mut hashes = RowHashes::new(&[0], &catalog).unwrap();
     let parts = split_by_hash(&mut hashes, 4, &batch).unwrap();
     assert_eq!(parts.iter().filter(|rows| rows.row_count() > 0).count(), 4);
@@ -198,8 +191,7 @@ fn a_hash_split_sends_each_key_to_one_partition() {
         }
         seen.extend(values.iter().map(|&key| (key, part)));
     }
-    let kept = (0..200).filter(|row| row % 5 != 0).count();
-    assert_eq!(seen.len(), kept);
+    assert_eq!(seen.len(), 200);
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(seen.len(), 37, "each key in one partition: {seen:?}");
@@ -209,10 +201,8 @@ fn a_hash_split_sends_each_key_to_one_partition() {
 /// partition for its source.
 #[test]
 fn every_frame_of_a_part_names_it() {
-    use wcol_data::catalog::ColumnKind;
     let catalog = [CatalogColumn {
         name: "k".into(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,

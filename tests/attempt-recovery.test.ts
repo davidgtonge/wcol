@@ -398,7 +398,7 @@ describe("a stall", () => {
     edges: [{ from: 0, to: 1, transport: "do_rpc_wcs" }],
     rootTaskId: 1,
     rootOutput: "rows",
-    finalizer: { kind: "none" },
+    joinedShards: [],
     resultColumns: new Uint8Array(),
   };
   /** A graph of one scan to a root; the scan waits for `scanned`. */

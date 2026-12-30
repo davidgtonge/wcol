@@ -6,12 +6,13 @@
 use std::borrow::Cow;
 
 use super::lower::{lower, same_name, Nested, Read};
-use super::plan::has_aggregate;
+use super::plan::{has_aggregate, MICROS_PER_DAY};
 use super::walk::{children, exprs, nested};
 use super::{
-    Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, SelectItem, SetOp, Source,
-    Subquery, Written,
+    CastKind, Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, Reads, SelectItem,
+    SetOp, Source, Subquery, Written,
 };
+use wcol_data::date::civil_from_days;
 
 /// What a nested query gave, by its id, once the steps before it ran.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,17 +30,26 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
+    Truth(bool),
     /// A DECIMAL, `units` of 10^-`scale`.
     Decimal {
         units: i128,
         scale: u8,
     },
+    /// An integer SUM past 64 bits.
+    Sum(i128),
     /// A finite double, and what DuckDB computes it as.
     Float(f64, NumberKind),
     Text(String),
     /// A day, as `YYYY-MM-DD`.
     Date(String),
-    Null,
+    /// A TIMESTAMP, or a TIMESTAMPTZ if `utc`: microseconds from 1970-01-01, UTC.
+    Timestamp {
+        micros: i64,
+        utc: bool,
+    },
+    /// NULL, and its column's type.
+    Null(CastKind),
 }
 
 impl Value {
@@ -56,13 +66,43 @@ impl Value {
     pub(super) fn expr(&self) -> Expr<'_> {
         match self {
             Self::Int(value) => Expr::Int(*value),
+            &Self::Truth(truth) => Expr::truth(truth),
             &Self::Decimal { units, scale } => Expr::Number(Number::Scaled { units, scale }),
+            &Self::Sum(units) => Expr::Number(Number::Scaled { units, scale: 0 }),
             &Self::Float(value, kind) => Expr::Number(Number::Double(value, kind)),
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
             Self::Date(day) => Expr::cast(Expr::Str(Cow::Borrowed(day)), "date"),
-            Self::Null => Expr::Null,
+            &Self::Timestamp { micros, utc } => timestamp(micros, utc),
+            &Self::Null(kind) => Expr::null_of(kind),
         }
     }
+}
+
+/// The DATE literal of the day `micros` is in.
+pub(super) fn date<'a>(micros: i64) -> Expr<'a> {
+    let day = day_text(micros.div_euclid(MICROS_PER_DAY));
+    Expr::cast(Expr::Str(Cow::Owned(day)), "date")
+}
+
+/// The TIMESTAMP literal, or the TIMESTAMPTZ one if `utc`, of `micros` ([`time_text`]).
+pub(super) fn timestamp<'a>(micros: i64, utc: bool) -> Expr<'a> {
+    let ty = if utc { "timestamptz" } else { "timestamp" };
+    Expr::cast(Expr::Str(Cow::Owned(time_text(micros))), ty)
+}
+
+/// `micros` from 1970-01-01, of the years 1 to 9999, as `YYYY-MM-DD HH:MM:SS.ffffff`.
+fn time_text(micros: i64) -> String {
+    let day = day_text(micros.div_euclid(MICROS_PER_DAY));
+    let of_day = micros.rem_euclid(MICROS_PER_DAY);
+    let (seconds, fraction) = (of_day / 1_000_000, of_day % 1_000_000);
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    format!("{day} {hours:02}:{minutes:02}:{seconds:02}.{fraction:06}")
+}
+
+/// `days` from 1970-01-01, of the years 1 to 9999, as `YYYY-MM-DD`.
+fn day_text(days: i64) -> String {
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// `query` as a query of one table, each query it reads merged into it ([`lower`]), and its
@@ -137,13 +177,15 @@ pub fn subquery<'a>(
             let (first, count) = (operands[0].id, operands.len());
             (Nesting::Operand { first, count }, written)
         }
-        Found::Table { name, .. } if merges(&query) && !apart(name) => (Nesting::Merged, written),
+        Found::Table { name, .. } if merges_table(&query) && !apart(name) => {
+            (Nesting::Merged, written)
+        }
         Found::Table { columns, .. } => (Nesting::Table, renamed(&query, written, columns)?),
     };
     // IN reads a set: a query of one column's rows, none grouped or cut, gives each value once,
     // grouped by it as `lower` groups a DISTINCT.
     let one_column = matches!(query.select.as_slice(), [item] if !item.expr.is_star());
-    if nesting == Nesting::Listed && one_column && merges(&query) {
+    if nesting == Nesting::Listed && one_column && merges_table(&query) {
         query.group_by = vec![query.select[0].expr.clone()];
         query.order_by.clear();
     }
@@ -298,6 +340,13 @@ fn inline_in<'s, 'a>(
             return Err(PlanError::Invalid("a WITH names two queries alike"));
         }
     }
+    if let Source::Made(made) = &query.from.source {
+        // Their step names their columns.
+        let columns = vec![Expr::Null; made.names().len()];
+        let query = Query::of(columns, Reads::Made(made.clone()));
+        let written = query.select.clone();
+        return Ok((query, written));
+    }
     let scope: Vec<&Cte<'a>> = outer.iter().copied().chain(with).collect();
     let Source::Join(join) = &query.from.source else {
         let side = side(&query.from.source, query.alias, &scope, answers)?;
@@ -357,11 +406,13 @@ fn side<'s, 'a>(
                 ))
             }
         },
-        Source::OneRow => {
+        // Always nested in its reader, whose [`inline_in`] is its step's.
+        Source::Made(_) => {
             return Err(PlanError::Unsupported(
-                "a SELECT without FROM, but of subqueries' values in the query a job answers",
+                "rows of no table outside a query job",
             ))
         }
+        Source::OneRow => return Err(PlanError::Bug("a SELECT without FROM has no row to read")),
     };
     if let Some(Answer::Table(table)) = answers.get(id) {
         let table = Ident(table);
@@ -414,10 +465,16 @@ impl<'a> Side<'a> {
 /// keeps some of them or computes windows over them, which would not be what the reader asked:
 /// its filter would run first. A step writes such a query's rows as a table first
 /// ([`Nesting::Table`]).
-fn merges(query: &Query<'_>) -> bool {
+pub(super) fn merges<From>(query: &Query<'_, From>) -> bool {
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
     let cut = query.limit.is_some() || query.offset.is_some();
     !grouped(query) && !windowed && !cut
+}
+
+/// Whether `query` [`merges`] and reads tables that its reader can read in its place: rows of no
+/// table have none until their step writes one.
+fn merges_table(query: &Query<'_>) -> bool {
+    merges(query) && !matches!(query.from, Reads::Made(_))
 }
 
 /// Whether `query` selects anything but plain columns. A JOIN that pads it gives such a value as
@@ -447,7 +504,7 @@ fn merged<'a>(
     written: Vec<SelectItem<'a>>,
     columns: &[Ident<'a>],
 ) -> Result<Nested<'a>, PlanError> {
-    if !merges(&query) {
+    if !merges_table(&query) {
         return Err(PlanError::Unsupported(
             "a CTE or derived table that groups, cuts or windows its rows, outside a query job",
         ));

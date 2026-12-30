@@ -379,7 +379,6 @@ fn parse_case_when() {
         "SELECT CASE ELSE 1 END FROM t",
         "SELECT CASE END FROM t",
         "SELECT CASE WHEN a = 1 THEN b FROM t",
-        "SELECT CASE WHEN 'a' THEN b END FROM t",
         "SELECT CASE WHEN a = 1 b END FROM t",
     ] {
         assert!(parse_query(sql).is_err(), "accepted {sql}");
@@ -403,13 +402,13 @@ fn parenthesised_predicates_and_expressions() {
         "SELECT COUNT(*) FROM t WHERE (a) = 2",
         "SELECT COUNT(*) FROM t WHERE ((a + 1)) = 2",
         "SELECT COUNT(*) FROM t WHERE (length(a)) = 2",
+        "SELECT COUNT(*) FROM t WHERE (a = 1) = 2",
     ] {
         let q = parse_query(sql).unwrap();
         assert!(matches!(q.where_, Some(Expr::Compare { .. })), "{sql}");
     }
     for sql in [
         "SELECT COUNT(*) FROM t WHERE (a = 1",
-        "SELECT COUNT(*) FROM t WHERE (a = 1) = 2",
         "SELECT COUNT(*) FROM t WHERE (a + 1) b",
     ] {
         assert!(parse_query(sql).is_err(), "accepted {sql}");
@@ -446,7 +445,7 @@ fn casts_bind_tighter_than_arithmetic() {
     assert_eq!(
         item("SELECT -a::bigint % 3 FROM t"),
         binary(
-            BinOp::Sub,
+            BinOp::Neg,
             Expr::Int(0),
             binary(BinOp::Rem, cast(a(), "bigint"), Expr::Int(3))
         )
@@ -478,7 +477,7 @@ fn concat_binds_looser_than_arithmetic() {
         Expr::Str("a".into()),
         binary(BinOp::Add, b, Expr::Int(1)),
     );
-    let negated = binary(BinOp::Sub, Expr::Int(0), c);
+    let negated = binary(BinOp::Neg, Expr::Int(0), c);
     assert_eq!(q.select[0].expr, binary(BinOp::Concat, joined, negated));
     assert!(parse_query("SELECT a | b FROM t").is_err());
 }
@@ -709,17 +708,102 @@ fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
     }
 }
 
-/// `IS NOT DISTINCT FROM` parses as its own comparison; `IS DISTINCT FROM` does not parse.
+/// `DISTINCT ON` keeps the first row, in the query's order, of those alike in its keys.
 #[test]
-fn is_not_distinct_from_parses() {
-    let query = parse_query("SELECT x FROM t WHERE a IS NOT DISTINCT FROM b + 1").unwrap();
+fn distinct_on_is_a_qualify() {
+    let parsed = |sql: &str| format!("{:?}", parse_query(sql).unwrap());
+    for (sql, same) in [
+        (
+            "SELECT DISTINCT ON (g, x + 1) g, y FROM t WHERE x > 1 ORDER BY g, y DESC LIMIT 2",
+            "SELECT g, y FROM t WHERE x > 1
+             QUALIFY row_number() OVER (PARTITION BY g, x + 1 ORDER BY g, y DESC) = 1
+             ORDER BY g, y DESC LIMIT 2",
+        ),
+        // A place and a name are the SELECT item's.
+        (
+            "SELECT DISTINCT ON (1) a % 2 AS b, c FROM t ORDER BY b, 2",
+            "SELECT a % 2 AS b, c FROM t
+             QUALIFY row_number() OVER (PARTITION BY a % 2 ORDER BY a % 2, c) = 1 ORDER BY b, 2",
+        ),
+        (
+            "SELECT x FROM (SELECT DISTINCT ON (g) x FROM t) UNION (SELECT DISTINCT ON (g) x FROM u ORDER BY x)",
+            "SELECT x FROM (SELECT x FROM t QUALIFY row_number() OVER (PARTITION BY g) = 1)
+             UNION (SELECT x FROM u QUALIFY row_number() OVER (PARTITION BY g ORDER BY x) = 1 ORDER BY x)",
+        ),
+    ] {
+        assert_eq!(parsed(sql), parsed(same), "{sql}");
+    }
+    for sql in [
+        "SELECT DISTINCT ON (g) x FROM t UNION SELECT x FROM u",
+        "SELECT x FROM t UNION SELECT DISTINCT ON (g) x FROM u ORDER BY x",
+        "SELECT DISTINCT ON (g) x FROM t UNION SELECT x FROM (SELECT x FROM u)",
+        "SELECT DISTINCT ON (g) x FROM t QUALIFY RANK() OVER (ORDER BY x) = 1",
+        "SELECT DISTINCT ON (3) x, y FROM t",
+        "SELECT DISTINCT ON (1) * FROM t",
+        "SELECT DISTINCT ON (y + 1) x AS y FROM t",
+        "SELECT DISTINCT ON ((SELECT 1)) x FROM t",
+    ] {
+        assert!(parse_query(sql).is_err(), "{sql}");
+    }
+}
+
+/// `OVER name` is the window that its query's own WINDOW clause names, as if written out.
+#[test]
+fn a_named_window_is_the_one_written() {
+    let parsed = |sql: &str| format!("{:?}", parse_query(sql).unwrap());
+    let over = "(PARTITION BY g ORDER BY x DESC)";
+    let sql = |a: &str, b: &str, clause: &str| {
+        format!(
+            "SELECT SUM(x) OVER {a} AS s, COUNT(*) OVER {b} AS c FROM t WHERE x > 1 {clause}
+             QUALIFY RANK() OVER {a} < 3 ORDER BY x"
+        )
+    };
+    let clause = format!("WINDOW w AS {over}, \"V\" AS (ROWS 1 PRECEDING)");
+    assert_eq!(
+        parsed(&sql("w", "v", &clause)),
+        parsed(&sql(over, "(ROWS 1 PRECEDING)", ""))
+    );
+    // A nested query has its own, and a name is still a column's.
+    parsed("SELECT RANK() OVER w FROM (SELECT x, COUNT(*) OVER w AS c FROM t WINDOW w AS (PARTITION BY y)) WINDOW w AS (ORDER BY c)");
+    parsed("SELECT window, x FROM t ORDER BY window");
+    for sql in [
+        "SELECT RANK() OVER w FROM t",
+        "SELECT RANK() OVER w FROM (SELECT x FROM t WINDOW w AS (ORDER BY x))",
+        "SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY x), w AS (ORDER BY y)",
+        "SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY (SELECT 1))",
+        "SELECT x FROM t WINDOW w AS (ORDER BY x) ORDER BY RANK() OVER w",
+        "SELECT RANK() OVER w FROM t UNION SELECT 1 WINDOW w AS (ORDER BY x)",
+    ] {
+        assert!(parse_query(sql).is_err(), "{sql}");
+    }
+}
+
+/// `IS [NOT] DISTINCT FROM` parses as its own comparison, and `IS TRUE` as one of it.
+#[test]
+fn is_distinct_from_parses() {
+    let where_ = |sql: &str| {
+        let query = format!("SELECT x FROM t WHERE {sql}");
+        format!("{:?}", parse_query(&query).unwrap().where_.unwrap())
+    };
+    let distinct = "a IS DISTINCT FROM b + 1";
+    let query = format!("SELECT x FROM t WHERE {distinct}");
+    let query = parse_query(&query).unwrap();
     assert!(
-        matches!(query.where_, Some(Expr::NotDistinct { ref right, .. })
+        matches!(query.where_, Some(Expr::Distinct { ref right, negated: false, .. })
             if matches!(**right, Expr::Binary { .. })),
         "{:?}",
         query.where_
     );
-    assert!(parse_query("SELECT x FROM t WHERE a IS DISTINCT FROM b").is_err());
+    for (sql, same) in [
+        ("a IS TRUE", "CAST(a AS BOOLEAN) IS NOT DISTINCT FROM TRUE"),
+        (
+            "a IS NOT FALSE",
+            "CAST(a AS BOOLEAN) IS DISTINCT FROM FALSE",
+        ),
+    ] {
+        assert_eq!(where_(sql), where_(same), "{sql}");
+    }
+    assert!(parse_query("SELECT x FROM t WHERE a IS DISTINCT b").is_err());
 }
 
 #[test]
@@ -956,6 +1040,45 @@ fn select_distinct() {
             .distinct
     );
     assert!(parse_query("SELECT DISTINCT FROM t").is_err());
+}
+
+/// A `_` between two digits is no part of the number, in the whole, the fraction or the exponent.
+/// What else follows a number at once is the next token, an alias here, as in DuckDB.
+#[test]
+fn a_numbers_digits_are_grouped_by_underscores() {
+    let double = |expr: &Expr<'_>| match expr {
+        Expr::Int(value) => Some(*value as f64),
+        Expr::Number(number) => number.double(),
+        _ => None,
+    };
+    for (number, value, alias) in [
+        ("1_000", 1000.0, None),
+        ("1_0.5", 10.5, None),
+        ("1.2_5", 1.25, None),
+        ("1e1_0", 1e10, None),
+        ("1_0.5e+0_1", 105.0, None),
+        ("1__0", 1.0, Some("__0")),
+        ("1_", 1.0, Some("_")),
+        ("1.5_", 1.5, Some("_")),
+        ("1e1_", 10.0, Some("_")),
+        ("1_000a", 1000.0, Some("a")),
+        ("1 _000", 1.0, Some("_000")),
+    ] {
+        let sql = format!("SELECT {number} FROM t");
+        let item = &parse_query(&sql).unwrap().select[0];
+        let named = item.alias.map(|alias| alias.0);
+        assert_eq!((double(&item.expr), named), (Some(value), alias), "{sql}");
+    }
+    let least = parse_query("SELECT -9_223_372_036_854_775_808 FROM t").unwrap();
+    assert_eq!(least.select[0].expr, Expr::Int(i64::MIN));
+    for sql in ["1_.5", "1._5", "1e-_1", "1.5.5"] {
+        assert!(
+            parse_query(&format!("SELECT {sql} FROM t")).is_err(),
+            "{sql}"
+        );
+    }
+    let query = parse_query("SELECT a FROM t LIMIT 1_0 OFFSET 2_0").unwrap();
+    assert_eq!((query.limit, query.offset), (Some(10), Some(20)));
 }
 
 /// WITH names queries, each with its columns' names or none; a FROM nests a query, its alias
@@ -1349,6 +1472,17 @@ fn parse_exists_and_one_row() {
     assert_eq!(q.select[0].alias, Some(Ident("n")));
 }
 
+/// After an expression, NOT takes only what is spelt in words: `~` and `=` have negations of their
+/// own.
+#[test]
+fn a_not_before_an_operator_is_refused() {
+    for operator in ["=", "<", "~", "!~", "IS NULL"] {
+        let error = parse_query(&format!("SELECT a FROM t WHERE a NOT {operator} b")).unwrap_err();
+        let msg = "expected LIKE, ILIKE, GLOB, SIMILAR TO, IN or BETWEEN after NOT";
+        assert_eq!((error.msg, error.at), (msg, 28), "{operator}");
+    }
+}
+
 /// `CASE x WHEN v` and `FILTER (WHERE p)` are other spellings of `CASE WHEN`.
 #[test]
 fn simple_case_and_filter_read_as_case_when() {
@@ -1422,7 +1556,7 @@ fn nulls_sort_last_unless_said() {
     let order: Vec<_> = q
         .order_by
         .iter()
-        .map(|item| (item.desc, item.nulls_first))
+        .map(|item| (item.order.descending, item.order.nulls_first))
         .collect();
     let [last, first] = [false, true];
     assert_eq!(
@@ -1442,9 +1576,7 @@ fn nulls_sort_last_unless_said() {
 #[cfg(feature = "iceberg")]
 fn names_every_table_a_query_reads() {
     let named = |sql| {
-        let mut names: Vec<_> = (super::names_read(sql).unwrap().iter())
-            .map(|name| name.0)
-            .collect();
+        let mut names = super::names_read(sql, &[]).unwrap();
         names.sort_unstable();
         names.dedup();
         names.join(" ")
@@ -1459,44 +1591,77 @@ fn names_every_table_a_query_reads() {
     assert_eq!(named(sql), "a b w");
 }
 
+/// Each once, however it is written, and one quoted name with a point in it apart from both.
 #[test]
 #[cfg(feature = "iceberg")]
-fn a_table_may_be_named_with_its_database() {
-    let within = ["awsdatacatalog", "sales"];
-    let alone = |sql| super::tables_alone(sql, &within);
-    let cases = [
-        ("SELECT a FROM orders", "SELECT a FROM orders"),
-        (
-            r#"SELECT "sales"."orders"."a" FROM "AwsDataCatalog"."sales"."orders" LIMIT 1"#,
-            r#"SELECT         "orders"."a" FROM                          "orders" LIMIT 1"#,
-        ),
-        (
-            "SELECT o.a FROM Sales . orders o JOIN sales.lines AS l ON o.k = l.k",
-            "SELECT o.a FROM         orders o JOIN       lines AS l ON o.k = l.k",
-        ),
-        (
-            "WITH w AS (SELECT a FROM sales.orders) SELECT a FROM w WHERE a > (SELECT 1 FROM sales.lines)",
-            "WITH w AS (SELECT a FROM       orders) SELECT a FROM w WHERE a > (SELECT 1 FROM       lines)",
-        ),
-        // A text is none.
-        ("SELECT a FROM t WHERE b = 'sales.orders'", "SELECT a FROM t WHERE b = 'sales.orders'"),
-    ];
-    for (sql, expected) in cases {
-        assert_eq!(alone(sql).unwrap(), expected);
+fn names_every_table_with_its_schema() {
+    let read = |sql| {
+        let read = super::tables_read(sql).unwrap().into_iter();
+        let mut read: Vec<_> = read
+            .map(|parts| parts.join("|").to_ascii_lowercase())
+            .collect();
+        read.sort_unstable();
+        read
+    };
+    let sql = r#"WITH orders AS (SELECT staging.orders.a FROM staging.orders)
+                 SELECT * FROM orders JOIN "Staging"."Orders" AS s ON s.a = orders.a
+                 JOIN cat . marts . b ON b.a > (SELECT MIN(a) FROM "staging.orders")"#;
+    assert_eq!(
+        read(sql),
+        ["cat|marts|b", "staging.orders", "staging|orders"]
+    );
+    // A WITH query is seen by those after it and by what it is the WITH of, and by no other.
+    let sql = "WITH a AS (SELECT k FROM a), b AS (SELECT k FROM a JOIN c ON true)
+               SELECT k FROM b WHERE k IN (WITH d AS (SELECT 1 AS k) SELECT k FROM d JOIN a ON true)
+               UNION ALL SELECT k FROM d";
+    assert_eq!(read(sql), ["a", "c", "d"]);
+    assert_eq!(
+        read("WITH a AS (SELECT 1 AS k), b AS (SELECT k FROM a) SELECT k FROM b"),
+        [""; 0]
+    );
+    assert_eq!(read("SELECT 'a.b', c.d FROM c"), ["c"]);
+    assert!(super::tables_read("SELECT a FROM b.").is_err());
+}
+
+/// Each is called by its whole name, however much of it is said, and a WITH query by its own.
+#[test]
+fn a_table_may_be_named_with_as_much_of_its_home_as_a_query_likes() {
+    let home = ["cat", "sales"].map(String::from);
+    let parsed = |sql: &str| {
+        let names = Names::default();
+        let mut query = parse_at(sql, &home, &names)?;
+        let mut read = Vec::new();
+        unnest::names_read(&mut query, &mut read);
+        let mut read: Vec<_> = read.iter().map(|name| name.0.to_owned()).collect();
+        read.sort_unstable();
+        Ok::<_, ParseError>(read.join(" "))
+    };
+    let orders = r#""cat"."sales"."orders""#;
+    for from in ["orders", "sales.orders", r#"CAT . "Sales"."orders" AS o"#] {
+        assert_eq!(parsed(&format!("SELECT a FROM {from}")).unwrap(), orders);
     }
-    for sql in [
-        "SELECT a FROM hr.orders",
-        "SELECT a FROM other.sales.orders",
-        "SELECT a FROM x.awsdatacatalog.sales.orders",
-        "SELECT hr.orders.a FROM orders",
-        "SELECT a FROM orders JOIN hr.orders AS o ON orders.a = o.a",
-        // It is the table, where `orders` alone would be the query.
-        "WITH orders AS (SELECT 1 AS a) SELECT a FROM sales.orders",
-        "WITH Orders AS (SELECT a FROM sales.orders) SELECT a FROM orders",
+    let sql =
+        "WITH orders AS (SELECT a FROM orders) SELECT a FROM orders JOIN sales.orders ON true";
+    assert_eq!(parsed(sql).unwrap(), format!("{orders} {orders} orders"));
+    for (sql, at) in [
+        ("SELECT a FROM hr.orders", 14),
+        ("SELECT a FROM other.sales.orders", 14),
+        ("SELECT a FROM x.cat.sales.orders", 14),
+        ("SELECT a FROM cat.orders", 14),
+        ("SELECT hr.orders.a FROM orders", 7),
+        (
+            "SELECT a FROM orders JOIN hr.orders AS o ON orders.a = o.a",
+            26,
+        ),
     ] {
-        assert!(alone(sql).is_err(), "{sql}");
+        let why = parsed(sql).unwrap_err();
+        assert_eq!(
+            (why.msg, why.at),
+            ("a table of another database is not supported", at),
+            "{sql}"
+        );
     }
-    // Without a database that is known, none is taken for another.
+    // Without a home that is known, none is taken for another.
     let why = parse_query("SELECT a FROM sales.orders").unwrap_err();
     assert_eq!(why.at, 14);
 }

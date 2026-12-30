@@ -1,10 +1,9 @@
-use super::wire::SCAN_WIRE_VERSION;
 use super::*;
 use crate::program::compute::MathFn;
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::stream_program::OP_SCAN;
 use crate::program::stream_program::{decode_catalog, plan_operator};
-use crate::program::types::{AggKind, KeyOrder, SortTarget};
+use crate::program::types::{AggKind, KeyOrder, Rank, SortTarget, WindowFunction};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::footer::PageRanges;
@@ -64,18 +63,10 @@ fn gt(column: u32, value: i64) -> Predicate {
     }
 }
 
-fn count_star() -> AggExpr {
-    AggExpr {
-        kind: AggKind::CountStar,
-        column: None,
-        offset: 0,
-    }
-}
-
 fn count_by(column: u32, partitions: u32) -> ScanOutput {
     ScanOutput::Combine(vec![Combine {
         group_by: vec![column],
-        aggregates: vec![count_star()],
+        aggregates: vec![AggExpr::CountStar],
         partitions,
         route: Route::Key,
         table_bytes: 4 << 20,
@@ -136,39 +127,40 @@ fn a_scan_lends_its_chunks_columns_then_those_it_computes() {
 
 #[test]
 fn mixed_grouped_distinct_is_two_computations() {
-    let distinct = AggExpr {
-        kind: AggKind::CountDistinct,
-        column: Some(2),
-        offset: 0,
-    };
-    let parts = scan_computations(&[0], &[count_star(), distinct]);
+    let distinct = AggExpr::of(AggKind::CountDistinct, 2);
+    let parts = scan_computations(&[0], &[AggExpr::CountStar, distinct]);
     assert_eq!(
         parts,
-        vec![(vec![0], vec![count_star()]), (vec![0], vec![distinct])]
+        vec![
+            (vec![0], vec![AggExpr::CountStar]),
+            (vec![0], vec![distinct])
+        ]
     );
     // Ungrouped, or all distinct, it stays one.
-    assert_eq!(scan_computations(&[], &[count_star(), distinct]).len(), 1);
+    assert_eq!(
+        scan_computations(&[], &[AggExpr::CountStar, distinct]).len(),
+        1
+    );
     assert_eq!(scan_computations(&[0], &[distinct]).len(), 1);
 }
 
 #[test]
 fn distincts_of_several_columns_are_a_computation_each_after_the_rest() {
-    let distinct = |column| AggExpr {
-        kind: AggKind::CountDistinct,
-        column: Some(column),
-        offset: 0,
-    };
-    let count = AggExpr {
-        kind: AggKind::Count,
-        ..distinct(2)
-    };
+    let distinct = |column| AggExpr::of(AggKind::CountDistinct, column);
+    let count = AggExpr::of(AggKind::Count, 2);
     // Two of column 2 count it once; a COUNT of it is among the rest.
-    let aggs = [distinct(2), count_star(), distinct(5), count, distinct(2)];
+    let aggs = [
+        distinct(2),
+        AggExpr::CountStar,
+        distinct(5),
+        count,
+        distinct(2),
+    ];
     for group_by in [vec![], vec![0]] {
         assert_eq!(
             scan_computations(&group_by, &aggs),
             vec![
-                (group_by.clone(), vec![count_star(), count]),
+                (group_by.clone(), vec![AggExpr::CountStar, count]),
                 (group_by.clone(), vec![distinct(2), distinct(2)]),
                 (group_by.clone(), vec![distinct(5)]),
             ]
@@ -185,14 +177,7 @@ fn every_output_round_trips() {
     let two = ScanOutput::Combine(
         scan_computations(
             &[0],
-            &[
-                count_star(),
-                AggExpr {
-                    kind: AggKind::CountDistinct,
-                    column: Some(2),
-                    offset: 0,
-                },
-            ],
+            &[AggExpr::CountStar, AggExpr::of(AggKind::CountDistinct, 2)],
         )
         .into_iter()
         .map(|(group_by, aggregates)| Combine {
@@ -208,6 +193,15 @@ fn every_output_round_trips() {
     let top = TopK {
         keys: vec![key(0)],
         n: 10,
+    };
+    let first = Window {
+        column: 9,
+        function: WindowFunction::Rank {
+            rank: Rank::Rank,
+            at_most: Some(3),
+        },
+        partition: vec![2],
+        order: vec![key(0)],
     };
     let ranges = RowSend::Ranges {
         keys: vec![key(0)],
@@ -231,6 +225,10 @@ fn every_output_round_trips() {
             Vec::new(),
             rows(vec![0, 2, 3], Keep::Any(10), RowSend::Coordinator),
         ),
+        program(
+            Vec::new(),
+            rows(vec![0, 2, 3], Keep::First(first), RowSend::Coordinator),
+        ),
         program(vec![gt(1, 3)], rows(vec![0, 2, 3], Keep::All, ranges)),
         program(Vec::new(), rows(vec![2, 0], Keep::All, parquet)),
         program(
@@ -247,9 +245,10 @@ fn every_output_round_trips() {
     ];
     for program in &programs {
         assert_eq!(&round_trip(program), program);
-        assert_refuses_damage("scan program", &encode_scan_program(program), |bytes| {
-            Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?)
-        });
+        let bytes = encode_scan_program(program);
+        let decode = |bytes: &[u8]| Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?);
+        assert_refuses_damage("scan program", &bytes, decode);
+        assert_refuses_version("scan program", &bytes, decode);
     }
 }
 
@@ -338,12 +337,8 @@ fn a_damaged_program_is_refused() {
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(decode(&trailing).is_err());
-    // The body's first byte is its version, after the catalog and the body's length.
-    let body = bytes.len() - encode_body_len(&program);
-    let mut version = bytes.clone();
-    version[body] = SCAN_WIRE_VERSION + 1;
-    assert!(decode(&version).is_err());
     // A byte past the output, inside the body's length.
+    let body = bytes.len() - encode_body_len(&program);
     let mut padded = bytes[..body - 4].to_vec();
     padded.extend_from_slice(&(encode_body_len(&program) as u32 + 1).to_le_bytes());
     padded.extend_from_slice(&bytes[body..]);
@@ -360,6 +355,8 @@ fn a_damaged_program_is_refused() {
 fn encode_body_len(program: &ScanProgram) -> usize {
     let bytes = encode_scan_program(program);
     let (_, mut cur) = plan_operator(&bytes).unwrap();
+    // Its version and its batch's rows.
+    cur.u8().unwrap();
     cur.u32().unwrap();
     decode_catalog(&mut cur).unwrap();
     cur.bytes().unwrap().len()

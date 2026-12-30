@@ -62,22 +62,22 @@ pub fn describe(columns: &[Column]) -> String {
 /// row's part begins and the last one ends, in UTF-16 units.
 pub fn column(column: OwnedColumn, ty: ResultType, form: Form) -> WcolResult<[Js; 3]> {
     match (ty.print(), form) {
-        (Print::Plain, _) => {}
+        (Print::Plain | Print::Boolean, _) => {}
         (print, Form::Rows) | (print @ Print::Uuid, Form::Columns) => {
             return printed(column, print)
         }
         (_, Form::Columns) => {}
     }
-    let nulls = column.nulls;
+    let present = column.present;
     match column.data {
-        OwnedData::I64(values) => integers(values, nulls, ty),
+        OwnedData::I64(values) => integers(values, present, ty),
         OwnedData::F64(values) => {
             let values = doubles(values, ty)?;
-            Ok([Js::from(nulls), Js::from(values), Js::Undefined])
+            Ok([Js::from(present), Js::from(values), Js::Undefined])
         }
         OwnedData::Utf8 { offsets, bytes } => match (ty, form) {
             (ResultType::Text | ResultType::Bytes, _) | (ResultType::IntegerSum, Form::Rows) => {
-                Ok(text(offsets, bytes, nulls))
+                Ok(text(offsets, bytes, present))
             }
             (ResultType::IntegerSum | ResultType::Decimal { .. }, _) => Err(WcolError::new(
                 ErrorClass::Refused,
@@ -91,10 +91,10 @@ pub fn column(column: OwnedColumn, ty: ResultType, form: Form) -> WcolResult<[Js
 
 /// Integers as `ty` has them in JavaScript, 64-bit ones in the vector they came in. A type of
 /// other values comes as integers only where every row is NULL.
-fn integers(values: IntVec, nulls: Vec<u8>, ty: ResultType) -> WcolResult<[Js; 3]> {
+fn integers(values: IntVec, present: Vec<u8>, ty: ResultType) -> WcolResult<[Js; 3]> {
     let view = values.view();
     let fits = |least: i64, most: i64| {
-        let mut held = nulls.iter().zip(view.iter());
+        let mut held = present.iter().zip(view.iter());
         match held.all(|(valid, value)| *valid == 0 || (least..=most).contains(&value)) {
             true => Ok(()),
             false => Err(WcolError::from(format!("a value that is not of {ty:?}"))),
@@ -126,14 +126,14 @@ fn integers(values: IntVec, nulls: Vec<u8>, ty: ResultType) -> WcolResult<[Js; 3
         },
         ResultType::Float32 | ResultType::Float64 => {
             fits(1, 0)?;
-            Js::from(vec![0f64; nulls.len()])
+            Js::from(vec![0f64; present.len()])
         }
         ResultType::Text | ResultType::Bytes | ResultType::Uuid => {
             fits(1, 0)?;
-            return Ok(text(vec![0; nulls.len() + 1], Vec::new(), nulls));
+            return Ok(text(vec![0; present.len() + 1], Vec::new(), present));
         }
     };
-    Ok([Js::from(nulls), values, Js::Undefined])
+    Ok([Js::from(present), values, Js::Undefined])
 }
 
 fn doubles(values: FloatVec, ty: ResultType) -> WcolResult<Vec<f64>> {
@@ -148,14 +148,14 @@ fn doubles(values: FloatVec, ty: ResultType) -> WcolResult<Vec<f64>> {
 
 /// The values of `bytes` between each two of `offsets` as one text. A value that is not UTF-8
 /// reads as it does in the JSON.
-fn text(offsets: Vec<u32>, bytes: Vec<u8>, nulls: Vec<u8>) -> [Js; 3] {
+fn text(offsets: Vec<u32>, bytes: Vec<u8>, present: Vec<u8>) -> [Js; 3] {
     let (text, offsets) = match String::from_utf8(bytes) {
         // A byte is a UTF-16 unit.
         Ok(text) if text.is_ascii() => (text, offsets),
         Ok(text) => utf16(text.as_bytes(), &offsets),
         Err(err) => utf16(err.as_bytes(), &offsets),
     };
-    [Js::from(nulls), Js::Text(text), Js::from(offsets)]
+    [Js::from(present), Js::Text(text), Js::from(offsets)]
 }
 
 /// The values of `bytes` between each two of `offsets`, and where they lie in UTF-16 units.
@@ -184,15 +184,15 @@ fn printed(column: OwnedColumn, print: Print) -> WcolResult<[Js; 3]> {
         ends.push(text.len() as u32);
         Ok::<_, WcolError>(())
     };
-    let nulls = column.nulls;
+    let present = column.present;
     match column.data {
         OwnedData::I64(values) => {
-            for (value, valid) in values.view().iter().zip(&nulls) {
+            for (value, valid) in values.view().iter().zip(&present) {
                 row((*valid != 0).then_some(Entry::Int(value)))?;
             }
         }
         OwnedData::Utf8 { offsets, bytes } => {
-            for (span, valid) in offsets.windows(2).zip(&nulls) {
+            for (span, valid) in offsets.windows(2).zip(&present) {
                 let value = &bytes[span[0] as usize..span[1] as usize];
                 row((*valid != 0).then_some(Entry::Bytes(value)))?;
             }
@@ -201,7 +201,7 @@ fn printed(column: OwnedColumn, print: Print) -> WcolResult<[Js; 3]> {
             return Err(format!("floats or ids where {print:?} is").into())
         }
     }
-    Ok([Js::from(nulls), Js::Text(text), Js::from(ends)])
+    Ok([Js::from(present), Js::Text(text), Js::from(ends)])
 }
 
 #[cfg(test)]

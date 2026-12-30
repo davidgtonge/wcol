@@ -13,14 +13,17 @@ use std::time::Duration;
 use wcol_data::catalog;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::stream_pool::{PoolPorts, StreamPoolSession};
+use wcol_exec::tasks::reduce::encode_program;
+use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::scan;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::RunParts;
 use wcol_plan::plan::execution_graph::TaskProgram;
 
-use super::edge::Stream;
+use super::edge::Sent;
 use super::measure::Measured;
+use super::memory::tests::{budget, reducer};
 use super::memory::Floor;
 use super::task::Task;
 use super::wiring::Sizes;
@@ -129,6 +132,24 @@ pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
     }
 }
 
+/// A reducer, which no producer sends anything.
+pub(super) fn waiting_for_input() -> Task<Vec<u8>> {
+    let program = encode_program(&reducer(2, SpillTarget::Bytes(1 << 16)));
+    let ports = PoolPorts {
+        inputs: 2,
+        outputs: 1,
+        slots: Slots {
+            input: 64 << 10,
+            output: 64 << 10,
+        },
+    };
+    let session = StreamPoolSession::open_graph(&program, ports, 1 << 20, RunParts::Any).unwrap();
+    Task {
+        session,
+        ..passing(0, true)
+    }
+}
+
 /// A passing task whose own input, fed by no edge, held `bytes`, a whole stream, and has
 /// ended: it writes them.
 fn fed(id: u32, bytes: &[u8]) -> Task<Vec<u8>> {
@@ -184,7 +205,7 @@ fn prepared<W, E>(tasks: Vec<Slot<W>>, executor: E) -> Prepared<W, E> {
 
 /// A pool for `tasks` tasks that grants every growth.
 pub(super) fn unbounded(tasks: usize) -> Pool {
-    Pool::new(u64::MAX, 0, vec![Floor::default(); tasks]).unwrap()
+    Pool::new(budget(u64::MAX), vec![Floor::default(); tasks]).unwrap()
 }
 
 /// A graph that cannot finish fails with what each task waits on, rather than hanging, on
@@ -211,6 +232,26 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
             }),
             "{name}"
         );
+    }
+}
+
+/// A task waits on an output whose buffers are with its consumer, but not once it has sent the end.
+#[test]
+fn a_task_waits_on_no_output_that_has_ended() {
+    let (mut going, mut done) = (passing(1, false), fed(2, &one_row()));
+    feed(&mut going.session, &row_stream(0..2)[0]);
+    let mut consumers = Vec::new();
+    for (task, sent, wait) in [
+        (&mut going, Sent::All, Wait::Output),
+        (&mut done, Sent::Ended, Wait::Nothing),
+    ] {
+        let (mut out, into) = edge::edge(0, 0, 1, 0);
+        task.session.step(100);
+        out.moves(&mut task.session).unwrap();
+        assert_eq!(out.sent, sent);
+        task.outs = Outs::new(vec![out]);
+        assert_eq!(task.wait(), wait, "{sent:?}");
+        consumers.push(into);
     }
 }
 
@@ -288,7 +329,7 @@ pub(super) fn numbering() -> CoordinatorStep {
 #[test]
 fn a_task_refused_room_spills_and_answers_alike() {
     let numbered = || vec![parked(holding(1, numbering()))];
-    let pool = |room| Pool::new(room, 0, vec![Floor::default()]).unwrap();
+    let pool = |room| Pool::new(budget(room), vec![Floor::default()]).unwrap();
     let going = AtomicBool::new(false);
     let on_one = |room| {
         let mut run = prepared(numbered(), Order::Tiers);
@@ -348,7 +389,7 @@ pub(super) fn unopened<W>(id: u32, at: usize, sink: W) -> Slot<W> {
     let mut producer = fed(0, &one_row()).session;
     producer.step(100);
     out.moves(&mut producer).unwrap();
-    assert_eq!(out.stream, Stream::Ended);
+    assert_eq!(out.sent, Sent::Ended);
     let task = Unopened {
         id,
         program: rows_program(Vec::new()),
@@ -381,7 +422,6 @@ pub(super) fn scanning(id: u32) -> Slot<Vec<u8>> {
 pub(super) fn scan_of_a_chunk(offset: u64) -> TaskProgram {
     let id = catalog::CatalogColumn {
         name: "id".into(),
-        kind: catalog::ColumnKind::Number,
         physical: catalog::PhysicalType::Int64,
         type_length: 0,
         logical: catalog::Logical::None,
@@ -520,7 +560,7 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
         at: 0,
         task: run::Taken::Open(task),
         ..
-    })) = table.start(0)
+    })) = table.start(table::ReadyPlace(0))
     else {
         panic!("the one ready task, which is open, starts");
     };
@@ -528,7 +568,7 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
     assert!(!is_late(table.landed(0, read(1))));
     assert_eq!(table.completions(0).len(), 1);
     assert!(!is_late(table.landed(0, read(2))));
-    let Ok((run::Passed::End(task), late)) = table.passed(0, task, true) else {
+    let Ok((run::Passed::End(task), late)) = table.passed(0, task, run::Ran::Finished) else {
         panic!("a finished task is its worker's to end");
     };
     assert_eq!(late.len(), 1);

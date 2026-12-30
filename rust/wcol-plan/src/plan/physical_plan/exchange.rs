@@ -4,6 +4,7 @@ use super::*;
 use crate::plan::{range_sample, range_sort};
 use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
+use wcol_parquet::Encoding;
 
 /// How a hash exchange lays rows out over the tasks after it: each key of columns `keys` in
 /// one of `partitions`. The hash is the aggregate's: `wcol_aggregate`'s key hash of the key
@@ -23,7 +24,7 @@ impl Partitioning {
     }
 
     /// What a producer sends its rows by to land laid out this way ([`RowSend::Hash`]).
-    pub fn row_send(&self) -> RowSend {
+    pub(crate) fn row_send(&self) -> RowSend {
         RowSend::Hash {
             keys: self.keys.clone(),
             partitions: self.partitions,
@@ -36,9 +37,16 @@ impl Partitioning {
 /// OFFSET, which counts rows from the start of the whole answer, which no range worker sees:
 /// such an export sorts at one root, as a row top-k does. So does one by a number without footer
 /// bounds, which has no split points: on the native host, whose tasks share its memory, and
-/// elsewhere where its rows fit one worker.
+/// elsewhere where its rows fit one worker. And so does one by a key of one value, and one on a
+/// host with no room for a second worker's floor.
 ///
-/// A range worker holds all its rows, for a sort does not spill.
+/// A number without bounds after a key with them leaves the split points to that key. Such an
+/// export sorts at one root too, unless the host has room for the rows, whose bytes the footer
+/// tells, and for the other workers: one range may have nearly all the rows, and what one root had
+/// the memory for is not to be refused.
+///
+/// A range worker holds all its rows, as that root does, for a sort does not spill: past what memory
+/// it is granted for them, the export is refused.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
     project: Option<&[u32]>,
@@ -50,13 +58,24 @@ pub(super) fn range_exchange_for(
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
-    let bytes = sorted_bytes(&held_columns(plan, project), rows.source, metadata);
+    let columns = held_columns(plan, project);
+    let bytes = sorted_bytes(&columns, rows.source, metadata);
     // On Workers, whose range workers each have an isolate's memory.
     let isolated = (config.cross_slot == CrossSlot::DoRpcWcs).then_some(bytes);
-    let Some(samples) = range_sample::samples_from_catalog(&plan.sort, metadata)? else {
-        return match isolated.is_none_or(range_sort::fits_one) {
-            true => Ok(None),
-            false => Err(PlaceError::Unsupported(
+    let samples = range_sample::samples_from_catalog(&plan.sort, metadata)?;
+    let of_every_key = |samples: &Vec<Vec<Literal>>| samples[0].len() == plan.sort.len();
+    let bounded = samples.as_ref().is_some_and(of_every_key);
+    let one_root = || match isolated {
+        None => !text_bytes_known(&columns, metadata),
+        Some(bytes) => range_sort::fits_one(bytes),
+    };
+    if !bounded && one_root() {
+        return Ok(None);
+    }
+    let Some(samples) = samples else {
+        return match isolated {
+            None => Ok(None),
+            Some(_) => Err(PlaceError::Unsupported(
                 "a sorted export of more rows than one worker holds, by a number whose least and \
                  greatest values the footer does not give: sort by another column, or add a LIMIT",
             )),
@@ -64,10 +83,21 @@ pub(super) fn range_exchange_for(
     };
     let by_count = range_sort::sort_partitions(rows.source.saturating_mul(16));
     let partitions = match isolated {
-        None => by_count.max(shared_workers(bytes, config, metadata)),
+        None => {
+            let shared = shared_workers(bytes, config, metadata);
+            let workers = match bounded {
+                true => by_count.max(shared),
+                false => shared,
+            };
+            workers.min(config.max_range_workers)
+        }
         Some(bytes) => isolated_partitions(plan, by_count, bytes, metadata)?,
     };
-    range_sample::boundaries_from_samples(&plan.sort, partitions, samples).map(Some)
+    if partitions < 2 {
+        return Ok(None);
+    }
+    let splits = range_sample::boundaries_from_samples(&plan.sort, partitions, samples)?;
+    Ok((!splits.is_empty()).then_some(splits))
 }
 
 /// The most range workers that share their host's memory ([`range_sort::shared_partitions`]): none
@@ -141,12 +171,29 @@ fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -
     )
 }
 
+/// Whether the footer tells the bytes of every text of `columns`, as [`sorted_bytes`] counts them:
+/// none is computed, and none lies in pages that hold what texts share once, as a dictionary does.
+fn text_bytes_known(columns: &[u32], metadata: &ParquetMetadataCatalog) -> bool {
+    let shared = Encoding::Dictionary.codes() | Encoding::DeltaByteArray.codes();
+    let whole = |chunk: &ChunkMeta| {
+        chunk.uncompressed.is_some()
+            && chunk.dictionary_bytes.is_none()
+            && chunk.encodings.is_some_and(|used| used & shared == 0)
+    };
+    columns.iter().all(|&column| {
+        let number = metadata.physical(column).is_some_and(|p| !p.is_bytes());
+        let chunks = metadata.objects.iter().flat_map(|object| &object.chunks);
+        let mut own = chunks.filter(|chunk| chunk.column == column).peekable();
+        number || (own.peek().is_some() && own.all(whole))
+    })
+}
+
 /// The hash exchange of a row query's windows: the columns every one partitions by, at least
 /// one, and its window tasks, at least two; `None` keeps them at one root, as a window with no
 /// PARTITION BY, windows partitioned by no column in common, and a host other than the native
-/// one do. A window task holds its rows until they have all come, with no spill: its tasks are
-/// counted as an aggregate's reducers are ([`window_task_count`]), or fixed by the job's
-/// reducer count. `row_bytes`: what a row held takes ([`window_row_bytes`]).
+/// one do. A window task holds its rows until they have all come, or spills them by partition: its
+/// tasks are counted as an aggregate's reducers are ([`window_task_count`]), or given by the job's
+/// reducer count or its host's. `row_bytes`: what a row held takes ([`window_row_bytes`]).
 pub(super) fn window_exchange_for(
     windows: &[Window],
     source_rows: u64,
@@ -162,8 +209,8 @@ pub(super) fn window_exchange_for(
     }
     let hash = &config.hash_aggregate;
     let partitions = match hash.reducers {
-        Some(fixed) => fixed.get(),
-        None => window_task_count(source_rows, row_bytes, hash),
+        Reducers::Fixed(count) | Reducers::Preferred(count) => count.get(),
+        Reducers::Planned => window_task_count(source_rows, row_bytes, hash),
     };
     Ok((partitions > 1).then(|| Partitioning::by(keys, partitions)))
 }
@@ -183,7 +230,7 @@ pub(super) fn window_row_bytes(columns: usize, windows: &[Window]) -> u64 {
 /// ([`ROWS_PER_REDUCER`]) and, where the plan sizes each task's memory, to hold a reducer's
 /// target; a power of two, within the reducers the plan may have. Tasks that share their host's
 /// memory, as the native host's do, need no more to fit it: more cost floors, not peak.
-pub fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) -> u32 {
+pub(crate) fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) -> u32 {
     let bytes = rows.saturating_mul(row_bytes);
     if bytes <= GATHER_GROUP_BYTES {
         return 1;
@@ -205,26 +252,30 @@ pub fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) 
 /// a large group on one reducer. `COUNT(DISTINCT)`s of several columns are a computation each
 /// ([`scan_computations`]), partitioned on its own value: the first past the group stands for
 /// them here.
-pub fn exchange_keys(group_by: &[u32], aggregates: &[AggExpr]) -> Vec<u32> {
+pub(crate) fn exchange_keys(group_by: &[u32], aggregates: &[AggExpr]) -> Vec<u32> {
     let value = distinct_columns(aggregates)
         .into_iter()
         .find(|column| !group_by.contains(column));
     group_by.iter().copied().chain(value).collect()
 }
 
-/// The most keys any computation of an aggregate groups by, as the footer bounds them: a
-/// `COUNT(DISTINCT)`'s are its (group, value) pairs. 0 without keys.
-pub(super) fn estimated_keys(
+/// What the groups of `aggregate` take, as the footers bound them: those of its computation that
+/// needs most, as each has tables of its own. A `COUNT(DISTINCT)`'s groups are its (group, value)
+/// pairs. Nothing without keys.
+pub(super) fn group_bytes(
     aggregate: &Aggregate,
     metadata: &ParquetMetadataCatalog,
     source_rows: u64,
-) -> u64 {
+) -> GroupBytes {
     scan_computations(&aggregate.group_by, &aggregate.aggregates)
         .iter()
-        .map(|(group_by, aggregates)| exchange_keys(group_by, aggregates))
-        .map(|keys| estimated_distinct_groups(&keys, metadata, source_rows))
-        .max()
-        .unwrap_or(0)
+        .map(|(group_by, aggregates)| {
+            let keys = exchange_keys(group_by, aggregates);
+            let groups = estimated_distinct_groups(&keys, metadata, source_rows);
+            GroupBytes::of(groups, source_rows, group_state_bytes(aggregates))
+        })
+        .max_by_key(|need| need.bytes())
+        .unwrap_or(GroupBytes::NONE)
 }
 
 /// Groups a reducer must own on average before a `COUNT(DISTINCT)` partitions on the group
@@ -248,10 +299,10 @@ pub(crate) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> 
 
 /// Planned state of one group: the fixed estimate, plus a dense sketch's registers for each
 /// approximate distinct. On the gather plan every scan holds every group's sketches.
-pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
+fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
     let sketches = aggregates
         .iter()
-        .filter(|agg| agg.kind == AggKind::ApproxDistinct)
+        .filter(|agg| agg.kind() == Some(AggKind::ApproxDistinct))
         .count() as u64;
     ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::agg::REGISTERS as u64
 }
@@ -298,7 +349,10 @@ pub(super) fn hash_exchange_for(
     let families = scan_computations(&agg.group_by, &agg.aggregates)
         .len()
         .max(1) as u32;
+    // Each family has reducers of its own: a scan's streams, and the host's reducers, are shared
+    // between them.
     let port_cap = (wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32 / families).max(1);
+    let most = port_cap.min(hash.host_reducers / families).max(1);
     // COUNT(DISTINCT) beside SUM/COUNT/AVG is summable once each (group, value) is on one
     // reducer. The estimate then includes the distinct column, so a value with no footer
     // bound cannot stay on the gather plan. Every aggregate partitions: an approximate
@@ -311,18 +365,19 @@ pub(super) fn hash_exchange_for(
             return gather();
         }
     }
-    let reducers = match hash.reducers.map(FixedReducers::get) {
-        Some(fixed) if fixed <= 1 && !several => return Ok(None),
+    let reducers = match hash.reducers {
+        Reducers::Fixed(count) if count.get() <= 1 && !several => return Ok(None),
         // An explicit count is the caller's choice: only the stream limit bounds it, not
         // the ceiling the planner keeps for its own choice. Each family takes that many of a
         // scan's streams, which a count valid alone may so pass.
-        Some(fixed) if fixed > port_cap => {
+        Reducers::Fixed(count) if count.get() > port_cap => {
             return Err(PlaceError::Unsupported(
                 "hash reducer count exceeds the per-node output stream limit",
             ));
         }
-        Some(fixed) => fixed,
-        None => {
+        Reducers::Fixed(count) => count.get(),
+        Reducers::Preferred(count) => preferred_reducers(count, most),
+        Reducers::Planned => {
             // Each family has its own reducers: the most in all are shared between them. A
             // partition written as a shard is one shard whatever its families.
             let mut hash = hash.clone();
@@ -330,15 +385,8 @@ pub(super) fn hash_exchange_for(
                 Writers::EachPartition => hash.max_shards,
                 Writers::One => u32::MAX,
             };
-            hash.max_reducers = (hash.max_reducers / families)
-                .min(shards)
-                .clamp(1, port_cap);
-            auto_reducer_count(
-                rows.groups,
-                rows.source,
-                group_state_bytes(&agg.aggregates),
-                &hash,
-            )?
+            hash.max_reducers = (hash.max_reducers / families).min(shards).clamp(1, most);
+            auto_reducer_count(rows.groups, rows.source, &hash)
         }
     };
     let reducers = match several {
@@ -347,6 +395,13 @@ pub(super) fn hash_exchange_for(
     };
     if reducers <= 1 {
         return Ok(None);
+    }
+    if reducers.saturating_mul(families) > hash.host_reducers {
+        return Err(PlaceError::ReducersPastHost {
+            reducers,
+            families,
+            most: hash.host_reducers,
+        });
     }
     // Few-valued keys (Q10/Q11 by MobilePhoneModel) keep the value in the keys: grouping
     // alone would put each large model's users on one reducer.

@@ -6,24 +6,24 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_exec::tasks::scan::held::HeldTable;
-use wcol_exec::transport::spill::{GrowPlan, HostAnswer, RunOutcome};
+use wcol_exec::transport::spill::{GrowPlan, HostAnswer, HostOp, RunOutcome};
 
-use super::edge::{In, Outs, Port, Stream};
+use super::edge::{In, Outs, Port, Sent};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
 use super::memory::{Freed, Room};
-use super::run::{Asked, BadTransition, Life};
-use super::spill::{spill_step, Grown, Spill, SpillOp, SpillStep};
+use super::run::{Asked, BadTransition, Life, Ran};
+use super::spill::{Grown, Spill, SpillOp};
 use super::wiring::{Sizes, TaskPorts};
 use super::{NativeError, Wait};
 use crate::alloc_track;
@@ -104,7 +104,7 @@ pub(super) trait Host {
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion>;
     /// Task `at` has grown: its growth's temporary bytes go back to the pool.
     fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition>;
-    /// Another task failed, and the run stops.
+    /// The run is over, or its caller wants no answer: the task stops.
     fn cancelled(&self) -> bool;
 }
 
@@ -268,8 +268,8 @@ impl<W: Write> Task<W> {
         Ok((freed, end))
     }
 
-    /// Run while the task makes progress: whether it finished, every output taken and every
-    /// stream's end sent ([`Self::check_done`]).
+    /// Run while the task makes progress and the run goes on. It has finished once every output is
+    /// taken and every stream's end sent ([`Self::check_done`]).
     // On its own: inlined in the executor's loop it shares a frame of 9 KiB with every place a task
     // is moved through, and Q13 takes 0.3% more instructions.
     #[inline(never)]
@@ -277,12 +277,12 @@ impl<W: Write> Task<W> {
         &mut self,
         at: usize,
         host: &mut impl Host,
-    ) -> Result<bool, NativeError> {
+    ) -> Result<Ran, NativeError> {
         // The clock is read as a pass begins and ends, not at each step: Q13 makes about ninety steps
         // a pass on 500k rows of hits, and six reads at each took 2.6% of its instructions.
         let began = Instant::now();
         let mut wakes = Vec::new();
-        let finished = loop {
+        let ran = loop {
             let mut progress = self.apply(host.completions(at))?;
             progress |= self.move_edges(&mut wakes)?;
             let step = || self.spill.step(&mut self.session, STEP_WORK);
@@ -307,14 +307,17 @@ impl<W: Write> Task<W> {
             }
             if status & STEP_FINISHED != 0 {
                 self.check_done()?;
-                break true;
+                break Ran::Finished;
             }
-            if !progress || host.cancelled() {
-                break false;
+            if !progress {
+                break Ran::Blocked;
+            }
+            if host.cancelled() {
+                break Ran::Stopped;
             }
         };
         self.measured.run_time += began.elapsed();
-        Ok(finished)
+        Ok(ran)
     }
 
     /// Apply what has come for the task since its last pass: whether anything had. Most passes find
@@ -352,11 +355,10 @@ impl<W: Write> Task<W> {
             Completion::Read { ticket, buf, len } => self
                 .measured
                 .heap(|| session.read_give_back(ticket, buf, len)),
-            Completion::Spilled { waited } => {
+            Completion::Spilled { block, waited } => {
                 self.measured.spill_wait += waited;
-                let done = HostAnswer::Run(RunOutcome::Done);
                 (self.spill.answered(SpillOp::Out, SpillOp::None))
-                    .and_then(|()| self.measured.heap(|| session.complete_spill(done)))
+                    .and_then(|()| self.measured.heap(|| session.spill_run_done(block)))
             }
             Completion::Grown(grant) => {
                 let answer = HostAnswer::Growth(grant);
@@ -453,33 +455,36 @@ impl<W: Write> Task<W> {
         self.submitted(submitted)
     }
 
-    /// Take the spill op the task offers ([`spill_step`]): a growth is answered from the pool and
-    /// a commit at once, and a put or read goes to the I/O pool, into a place reserved first.
+    /// Take the op the task waits on its host for: a growth is answered from the pool and a commit
+    /// at once, and a put or read goes to the I/O pool, into a place reserved first.
     fn take_spill(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
         if self.spill.op.pending() {
             return Ok(false);
         }
-        let id = self.id;
-        let fail = |error: WcolError| task_error(id, error);
         let session = &mut self.session;
-        let run =
-            match spill_step(session.spill_op(), session.spill_append_bytes()).map_err(fail)? {
-                SpillStep::Grow(plan) => {
-                    self.spill.op = SpillOp::Asked;
-                    return self.took(host.grow(at, plan));
-                }
-                // Each part is written once its put completes, and nothing syncs a run that lives
-                // only as long as its task.
-                SpillStep::Commit => {
-                    self.spill.op = SpillOp::Out;
-                    let waited = Duration::ZERO;
-                    return self.took(Some(Completion::Spilled { waited }));
-                }
-                SpillStep::Run(run) => run,
-            };
+        let op = match session.host_op() {
+            Some(HostOp::Grow(plan)) => {
+                self.spill.op = SpillOp::Asked;
+                return self.took(host.grow(at, plan));
+            }
+            // Each part is written once its put completes, and nothing syncs a run that lives
+            // only as long as its task.
+            Some(HostOp::Commit) => {
+                let done = HostAnswer::Run(RunOutcome::Done);
+                let answered = self.measured.heap(|| session.complete_spill(done));
+                return answered
+                    .map(|()| true)
+                    .map_err(|err| task_error(self.id, err));
+            }
+            Some(op @ (HostOp::Put(_) | HostOp::Read(_))) => op,
+            None => {
+                let why = "a step waits on its host for nothing";
+                return Err(task_error(self.id, WcolError::new(ErrorClass::Bug, why)));
+            }
+        };
         let spill = &mut self.spill;
         let submitted = host.submit(at, || {
-            let io = spill.lend(session, &run)?;
+            let io = spill.take(session, op)?;
             spill.op = SpillOp::Out;
             let submitted = Instant::now();
             Ok(Io::Spill { io, submitted })
@@ -487,15 +492,16 @@ impl<W: Write> Task<W> {
         self.submitted(submitted)
     }
 
-    /// An error, a bug, if the task, whose session has finished, is not: its end would free what a
-    /// spill op uses, or leave a consumer waiting. A session finishes only once it has nothing out
-    /// and all it sends is in its ports, which the same round then moves. [`Sizes::run_parts`] is
-    /// part of why: each write is a whole part, so it is done only when its put is. Given equal
-    /// parts, a write is done with its bytes still held for a later put: show this again before
-    /// that. Reads are the exception: some may be out, and land late ([`Self::end`]).
+    /// An error, a bug, if the task, whose session has finished, is not: its end would leave
+    /// a spill op with no task to answer, or a consumer waiting. A session finishes only once it
+    /// has nothing out and all it sends is in its ports, which the same round then moves.
+    /// [`Sizes::run_parts`] is part of why: each write is a whole part, so it is done only when
+    /// its put is. Given equal parts, a write is done with its bytes still held for a later put:
+    /// show this again before that. Reads are the exception: some may be out, and land late
+    /// ([`Self::end`]).
     fn check_done(&self) -> Result<(), NativeError> {
         let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
-        let sent = self.outs.iter().all(|out| out.stream == Stream::Ended);
+        let sent = self.outs.iter().all(|out| out.sent == Sent::Ended);
         let why = match (self.spill.op, sunk && sent) {
             (SpillOp::None, true) => return Ok(()),
             (SpillOp::None, false) => "finished with output left to send",
@@ -507,7 +513,7 @@ impl<W: Write> Task<W> {
     pub(super) fn wait(&self) -> Wait {
         let filled =
             (0..self.ports.sizes.ports.outputs).any(|port| self.session.output_len(port) > 0);
-        if filled || self.outs.iter().any(|out| out.empty) {
+        if filled || self.outs.iter().any(|out| out.sent == Sent::All) {
             Wait::Output
         } else if self.ins.iter().any(|into| into.state != Port::Closed) {
             Wait::Input

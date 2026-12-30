@@ -2,13 +2,14 @@
 //! kernels run them. They are not SQL.
 
 use std::num::NonZeroU64;
+use wcol_data::date::add_days;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
+/// What an aggregate of a column computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggKind {
-    CountStar,
     Count,
     Sum,
     Min,
@@ -23,6 +24,19 @@ pub enum AggKind {
     VarSamp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggExpr {
+    /// `COUNT(*)`, which alone is of no column.
+    CountStar,
+    Of {
+        kind: AggKind,
+        column: u32,
+        /// Constant added to the column before aggregating, as in `SUM(col + 3)`. Zero
+        /// otherwise.
+        offset: i8,
+    },
+}
+
 /// What an aggregate's value is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggValue {
@@ -30,47 +44,63 @@ pub enum AggValue {
     Count,
     /// A float, or NULL.
     Float,
-    /// Of its column's type, or NULL.
-    OfColumn,
+    /// Of this column's type, or NULL.
+    OfColumn(u32),
 }
 
-impl AggKind {
-    pub fn value(self) -> AggValue {
-        match self {
-            Self::CountStar | Self::Count | Self::CountDistinct | Self::ApproxDistinct => {
-                AggValue::Count
-            }
-            Self::Avg | Self::VarPop | Self::VarSamp => AggValue::Float,
-            Self::Sum | Self::Min | Self::Max => AggValue::OfColumn,
+impl AggExpr {
+    /// `kind` of `column`'s values as they are.
+    pub fn of(kind: AggKind, column: u32) -> Self {
+        Self::Of {
+            kind,
+            column,
+            offset: 0,
         }
     }
-}
 
-/// Its name in SQL.
-impl std::fmt::Display for AggKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::CountStar => "COUNT(*)",
-            Self::Count => "COUNT",
-            Self::Sum => "SUM",
-            Self::Min => "MIN",
-            Self::Max => "MAX",
-            Self::Avg => "AVG",
-            Self::CountDistinct => "COUNT(DISTINCT)",
-            Self::ApproxDistinct => "approx_count_distinct",
-            Self::VarPop => "VAR_POP",
-            Self::VarSamp => "VAR_SAMP",
-        })
+    /// `None` for `COUNT(*)`.
+    pub fn kind(self) -> Option<AggKind> {
+        match self {
+            Self::CountStar => None,
+            Self::Of { kind, .. } => Some(kind),
+        }
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AggExpr {
-    pub kind: AggKind,
-    /// `None` only for `COUNT(*)`, which alone has none (see [`check_aggregates`]).
-    pub column: Option<u32>,
-    /// Constant added to the column before aggregating, as in `SUM(col + 3)`. Zero otherwise.
-    pub offset: i8,
+    /// Whether it is `COUNT(*)` or a column's `COUNT`.
+    pub fn is_count(self) -> bool {
+        matches!(self.kind(), None | Some(AggKind::Count))
+    }
+
+    /// The column it reads.
+    pub fn column(self) -> Option<u32> {
+        match self {
+            Self::CountStar => None,
+            Self::Of { column, .. } => Some(column),
+        }
+    }
+
+    /// The column whose values it counts, if it is a `COUNT(DISTINCT)`.
+    pub fn distinct(self) -> Option<u32> {
+        match self {
+            Self::Of {
+                kind: AggKind::CountDistinct,
+                column,
+                ..
+            } => Some(column),
+            _ => None,
+        }
+    }
+
+    pub fn value(self) -> AggValue {
+        let Self::Of { kind, column, .. } = self else {
+            return AggValue::Count;
+        };
+        match kind {
+            AggKind::Count | AggKind::CountDistinct | AggKind::ApproxDistinct => AggValue::Count,
+            AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => AggValue::Float,
+            AggKind::Sum | AggKind::Min | AggKind::Max => AggValue::OfColumn(column),
+        }
+    }
 }
 
 /// A value computed from two aggregates' final values, each an index into the aggregates:
@@ -130,6 +160,8 @@ pub enum ValueOp {
     Coalesce,
     /// `left + right` as an integer, what is past the point dropped.
     AddWhole,
+    /// The DATE `right` days after DATE `left` ([`wcol_data::date::add_days`]).
+    AddDays,
 }
 
 impl ValueOp {
@@ -137,7 +169,11 @@ impl ValueOp {
     /// quotient is, a ROUND or NULLIF is as its first operand, and any other where either is.
     pub fn floats(self, left: bool, right: bool) -> bool {
         match self {
-            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or | ValueOp::AddWhole => false,
+            ValueOp::Compare(_)
+            | ValueOp::And
+            | ValueOp::Or
+            | ValueOp::AddWhole
+            | ValueOp::AddDays => false,
             ValueOp::Div | ValueOp::RootDiv => true,
             ValueOp::Round | ValueOp::NullIf => left,
             ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => left || right,
@@ -221,6 +257,10 @@ impl Apply {
             (ValueOp::Div, a, b) => Float(a.float() / b.float()),
             (ValueOp::RootDiv, a, b) => Float((a.float() / b.float()).sqrt()),
             (ValueOp::AddWhole, a, b) => Int((a.float() + b.float()) as i128),
+            // A group holds no float as either.
+            (ValueOp::AddDays, a, b) => int(whole(a)
+                .zip(whole(b))
+                .and_then(|(day, days)| Some(add_days(day, days)?.into())))?,
             (ValueOp::Round, Int(a), _) => Int(a),
             (ValueOp::Round, Float(x), places) => Float(round(x, places.float())),
             (ValueOp::Compare(op), a, b) => Int(i128::from(op.holds(order(a, b)))),
@@ -261,6 +301,14 @@ pub fn round(x: f64, places: f64) -> f64 {
     }
 }
 
+/// The integer `number` is, if 64 bits hold it.
+fn whole(number: Num) -> Option<i64> {
+    match number {
+        Num::Int(value) => value.try_into().ok(),
+        Num::Float(_) => None,
+    }
+}
+
 /// How two numbers order: floats, or an integer and one, by [`float_order`].
 fn order(a: Num, b: Num) -> std::cmp::Ordering {
     match (a, b) {
@@ -298,18 +346,6 @@ pub fn check_values(computed: &[GroupValue], keys: usize, aggregates: usize) -> 
             }
         }
     })
-}
-
-/// Each aggregate but `COUNT(*)` names its column, and `COUNT(*)` names none.
-pub fn check_aggregates(aggregates: &[AggExpr]) -> Result<(), String> {
-    match aggregates
-        .iter()
-        .find(|agg| (agg.kind == AggKind::CountStar) != agg.column.is_none())
-    {
-        Some(agg) if agg.column.is_none() => Err(format!("{} needs a column", agg.kind)),
-        Some(agg) => Err(format!("{} takes no column", agg.kind)),
-        None => Ok(()),
-    }
 }
 
 /// What a sort key refers to. An aggregate ordinal is an output of the child
@@ -397,7 +433,8 @@ impl Window {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowFunction {
     /// Each row's `rank`. The rows ranked past `at_most` do not go on, and no window beside it
-    /// reads them.
+    /// reads them: each is a rank of the same partition and order. The planner limits one rank,
+    /// alike wherever the query writes it, so no two limits beside each other differ.
     Rank { rank: Rank, at_most: Option<u64> },
     /// `(rank - 1) / (rows - 1)` of the row's partition, 0 where it has one row.
     PercentRank,
@@ -444,23 +481,24 @@ pub enum WindowAggregate {
 }
 
 impl WindowAggregate {
-    /// `kind` of `column`, if a window has it.
-    pub(crate) fn new(kind: AggKind, column: Option<u32>) -> Option<Self> {
+    /// `kind` of `column`, or `COUNT(*)` of neither, if a window has it.
+    pub(crate) fn new(kind: Option<AggKind>, column: Option<u32>) -> Option<Self> {
         match (kind, column) {
-            (AggKind::CountStar, None) => Some(Self::CountStar),
-            (AggKind::Count, Some(column)) => Some(Self::Count(column)),
-            (AggKind::Sum, Some(column)) => Some(Self::Sum(column)),
-            (AggKind::Avg, Some(column)) => Some(Self::Avg(column)),
+            (None, None) => Some(Self::CountStar),
+            (Some(AggKind::Count), Some(column)) => Some(Self::Count(column)),
+            (Some(AggKind::Sum), Some(column)) => Some(Self::Sum(column)),
+            (Some(AggKind::Avg), Some(column)) => Some(Self::Avg(column)),
             _ => None,
         }
     }
 
-    pub fn kind(self) -> AggKind {
+    /// `None` for `COUNT(*)`.
+    pub(crate) fn kind(self) -> Option<AggKind> {
         match self {
-            Self::CountStar => AggKind::CountStar,
-            Self::Count(_) => AggKind::Count,
-            Self::Sum(_) => AggKind::Sum,
-            Self::Avg(_) => AggKind::Avg,
+            Self::CountStar => None,
+            Self::Count(_) => Some(AggKind::Count),
+            Self::Sum(_) => Some(AggKind::Sum),
+            Self::Avg(_) => Some(AggKind::Avg),
         }
     }
 
@@ -472,14 +510,28 @@ impl WindowAggregate {
     }
 }
 
-/// The row of a frame a window takes its value from: its first or last, or one with the least
-/// or greatest value, NULLs aside, in a sort's order.
+/// Its name in SQL.
+impl std::fmt::Display for WindowAggregate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CountStar => "COUNT(*)",
+            Self::Count(_) => "COUNT",
+            Self::Sum(_) => "SUM",
+            Self::Avg(_) => "AVG",
+        })
+    }
+}
+
+/// The row of a frame a window takes its value from: its first or last; one with the least or
+/// greatest value, NULLs aside, in a sort's order; or the first or last that has a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     First,
     Last,
     Least,
     Greatest,
+    FirstPresent,
+    LastPresent,
 }
 
 impl WindowFunction {
@@ -553,6 +605,21 @@ mod tests {
         };
         let read = |operand| [left, right][usize::from(operand == Operand::Computed(1))];
         apply.eval(read).unwrap()
+    }
+
+    /// A group's DATE moves as a row's does, and fails past the last one.
+    #[test]
+    fn a_groups_date_moves_by_days() {
+        const INFINITY: i128 = i32::MAX as i128;
+        let moved = |day, days| {
+            let (left, right) = (Operand::Computed(0), Operand::Int(days));
+            let op = ValueOp::AddDays;
+            Apply { op, left, right }.eval(|_| Some(Num::Int(day)))
+        };
+        assert_eq!(moved(10, -11).unwrap(), Some(Num::Int(-1)));
+        assert_eq!(moved(INFINITY, -1).unwrap(), Some(Num::Int(INFINITY)));
+        assert!(moved(INFINITY - 1, 1).is_err());
+        assert_eq!(eval(ValueOp::AddDays, None, Some(Num::Int(1))), None);
     }
 
     /// As DuckDB computes them: NULL where a side is, but for AND, OR, NULLIF and COALESCE; `/`

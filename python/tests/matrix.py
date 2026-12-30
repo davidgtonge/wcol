@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -30,6 +31,10 @@ CLICKBENCH = {
     "ClientEventTime": "TIMESTAMP_S",
     "LocalEventTime": "TIMESTAMP_S",
 }
+
+
+# A date or time as DuckDB writes one that is infinite, before year 1 or after 9999.
+FAR = re.compile(r"-?infinity|\d{4,}-\d\d-\d\d \(BC\).*|\d{5,}-\d\d-\d\d.*")
 
 
 class Case(NamedTuple):
@@ -59,12 +64,20 @@ def cases() -> list[Case]:
 
 
 def check(read: Callable[[wcol.Answer], list[tuple[Any, ...]]]) -> None:
-    """Every answer, its rows as `read` gives them, is DuckDB's, or WCOL refuses the query."""
+    """Every answer, its rows as `read` gives them, is DuckDB's, or WCOL refuses the query. So is a
+    column refused whose dates Python cannot hold. One that is not refused has to be DuckDB's."""
 
     def run(case: Case) -> str | None:
+        answer = wcol.query(case.tables, case.sql, threads=2, memory=2**30)
         try:
-            rows = read(wcol.query(case.tables, case.sql, threads=2, memory=2**30))
+            columns = answer.columns
+            rows = read(answer)
         except wcol.WcolError as error:
+            unheld = re.match(r"column (.*): Python's datetime\.\w+ cannot hold", str(error))
+            if unheld:
+                at = columns.index(unheld[1])
+                far = any(FAR.fullmatch(str(row[at])) for row in case.theirs["rows"])
+                return None if far else f"{case.id}: {error}"
             # Which it refuses is for the engine's own test, `feature_matrix.rs`.
             refused = error.code in ("WCOL_REFUSED", "WCOL_BAD_INPUT")
             assert refused and "Python" not in str(error), f"{case}: {error.code} {error}"
@@ -109,7 +122,15 @@ def same(ours: list[list[Any]], theirs: dict[str, Any]) -> bool:
     estimates = theirs.get("estimates", [])
 
     def exact(row: list[Any]) -> str:
-        return json.dumps([value for at, value in enumerate(row) if at not in estimates])
+        # A number's text is the same however it was written, as one side has 1 and the other 1.0.
+        # One past 2**53 is a text already.
+        return json.dumps(
+            [
+                float(value) + 0.0 if isinstance(value, (int, float)) else value
+                for at, value in enumerate(row)
+                if at not in estimates
+            ]
+        )
 
     def in_order(rows: list[list[Any]]) -> list[list[Any]]:
         return rows if theirs.get("ordered") else sorted(rows, key=exact)

@@ -4,10 +4,20 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Aggregation: the group table, aggregates and sketches, the combiner, partial frames, spill and merge"
-publish = false
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = []
+# What only tests and examples call: a reducer that decodes in small slices, where a combiner sends
+# a key and whether it forwards, a state written into a row, and a canonical key's hash. Never in a
+# shipped build.
+test-support = []
 
 [dependencies]
 # The WCS1 envelope only: frame headers and the carry for a cut frame (docs/crate-layout.md).
@@ -19,3 +29,9 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # its input and output whatever the features: never enable an `unchecked-decode`, should a later
 # version add one. A block's check is verified before it is decoded.
 lz4_flex = { version = "0.11.7", default-features = false }
+
+[dev-dependencies]
+# The crate's own tests and examples, with what they call of it (`test-support`).
+wcol-aggregate = { path = ".", features = ["test-support"] }
+# They make WCS1 frames (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }

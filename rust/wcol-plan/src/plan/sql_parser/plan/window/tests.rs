@@ -1,7 +1,8 @@
 use super::super::{plan_query, Body, Column, Numbers, OutputSource, WcolLogicalPlan};
 use super::*;
-use crate::plan::sql_parser::{parse_query, unnest, FrameBound, OutputItem};
+use crate::plan::sql_parser::{parse_query, unnest, FrameBound, OutputItem, ParseErrorKind};
 use wcol_exec::program::compute::Value;
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{KeyOrder, SortKey};
 
 /// `a` and `b` integers, `t` text, `d` a DATE.
@@ -12,6 +13,7 @@ fn columns() -> Vec<Column<'static>> {
         numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
         print,
         side: None,
+        read: true,
     };
     vec![
         column("a", ColumnKind::Number, Print::Plain),
@@ -66,7 +68,7 @@ fn over_parses_partition_order_and_frame() {
         }
     ));
     assert_eq!(window.partition.len(), 2);
-    assert!(window.order[0].desc);
+    assert!(window.order[0].order.descending);
     let frame = window.frame.unwrap();
     assert_eq!(frame.unit, FrameUnit::Rows);
     assert_eq!(
@@ -89,6 +91,35 @@ fn over_parses_partition_order_and_frame() {
         )
     );
     assert!(parse_query("SELECT rank() OVER (ROWS 3 FOLLOWING AND) FROM x").is_err());
+}
+
+/// DuckDB's parser refuses a frame that ends before it starts by the kinds of its bounds, whatever
+/// function it is of. One of two bounds of a kind has no rows.
+#[test]
+fn a_frame_that_ends_before_it_starts_is_not_sql() {
+    let parses = |frame: &str| {
+        let sql = format!("SELECT rank() OVER (ORDER BY a {frame}) FROM x");
+        parse_query(&sql).map(drop).map_err(|err| err.kind)
+    };
+    for frame in [
+        "ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING",
+        "ROWS BETWEEN CURRENT ROW AND 0 PRECEDING",
+        "ROWS BETWEEN 0 FOLLOWING AND CURRENT ROW",
+        "ROWS 1 FOLLOWING",
+        "ROWS UNBOUNDED FOLLOWING",
+        "ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING",
+        "ROWS BETWEEN 1 PRECEDING AND UNBOUNDED PRECEDING",
+        "RANGE BETWEEN CURRENT ROW AND 1 PRECEDING",
+    ] {
+        assert_eq!(parses(frame), Err(ParseErrorKind::Invalid), "{frame}");
+    }
+    for frame in [
+        "ROWS BETWEEN 3 PRECEDING AND 5 PRECEDING",
+        "ROWS BETWEEN 5 FOLLOWING AND 3 FOLLOWING",
+        "ROWS CURRENT ROW",
+    ] {
+        assert_eq!(parses(frame), Ok(()), "{frame}");
+    }
 }
 
 /// Each window adds a column after the table's and its row id's, which the projection keeps
@@ -133,8 +164,35 @@ fn a_row_query_gains_a_column_for_each_window() {
         ]
     );
     let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
-    assert_eq!(names, vec!["a", "rn", "sum(b) OVER (ORDER BY a)", "n"]);
+    let sum = "sum(b) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+    assert_eq!(names, vec!["a", "rn", sum, "n"]);
     assert_eq!(output[1].source, OutputSource::Column(5));
+}
+
+/// A frame is a part of a window's name but where it is the one an ordered window has anyway.
+#[test]
+fn a_window_is_named_with_its_frame() {
+    let whole = "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING";
+    for (over, name) in [
+        (
+            "ORDER BY b ROWS 1 PRECEDING",
+            "ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+        ),
+        (
+            "ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING",
+            "ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING",
+        ),
+        (whole, whole),
+        (
+            "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+            whole,
+        ),
+        ("ORDER BY b RANGE UNBOUNDED PRECEDING", "ORDER BY b"),
+        ("", ""),
+    ] {
+        let (_, output) = plan(&format!("SELECT sum(a) OVER ({over}) FROM x")).unwrap();
+        assert_eq!(output[0].name, format!("sum(a) OVER ({name})"));
+    }
 }
 
 #[test]
@@ -183,7 +241,6 @@ fn a_frame_ends_at_the_peers_by_default_and_as_written() {
     for over in [
         "ORDER BY b RANGE BETWEEN 1 PRECEDING AND CURRENT ROW",
         "ORDER BY b RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
-        "ORDER BY b ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW",
     ] {
         assert_eq!(
             refusal(&format!("SELECT sum(a) OVER ({over}) FROM x")),
@@ -208,7 +265,6 @@ fn windows_it_does_not_compute_are_refused() {
         assert_eq!(refusal(&sql), BUCKETS, "{buckets}");
     }
     let not_a_number = "a window SUM or AVG of a column that is not a plain number";
-    assert_eq!(refusal("SELECT sum(t) OVER () FROM x"), not_a_number);
     assert_eq!(refusal("SELECT avg(d) OVER () FROM x"), not_a_number);
     let grouped = "a window function in a grouped or aggregate query";
     assert_eq!(
@@ -288,9 +344,39 @@ fn lag_and_lead_shift_a_column() {
     }
 }
 
+/// `IGNORE NULLS` and `RESPECT NULLS` are inside a window function's parentheses, as in DuckDB.
+#[test]
+fn ignore_nulls_is_of_first_value_and_last_value() {
+    for over in [
+        "lag(a IGNORE NULLS) OVER (ORDER BY b)",
+        "lead(a, 2 IGNORE NULLS) OVER (ORDER BY b)",
+        "max(a IGNORE NULLS) OVER (ORDER BY b)",
+        "abs(a RESPECT NULLS)",
+        "first_value(a IGNORE) OVER (ORDER BY b)",
+        "first_value(a IGNORE NULLS)",
+    ] {
+        let sql = format!("SELECT {over} FROM x");
+        assert!(parse_query(&sql).is_err() || plan(&sql).is_err(), "{over}");
+    }
+    let after = parse_query("SELECT first_value(a) IGNORE NULLS OVER (ORDER BY b) FROM x");
+    assert!(after.unwrap_err().msg.contains("write it inside them"));
+    let (_, output) = plan(
+        "SELECT last_value(a IGNORE NULLS) OVER (ORDER BY b), lag(a RESPECT NULLS) OVER () FROM x",
+    )
+    .unwrap();
+    let names: Vec<_> = output.iter().map(|column| &*column.name).collect();
+    assert_eq!(
+        names,
+        [
+            "last_value(a IGNORE NULLS) OVER (ORDER BY b)",
+            "lag(a) OVER ()"
+        ]
+    );
+}
+
 /// FIRST_VALUE, LAST_VALUE, MIN and MAX read a row of their frame, which is SUM's: to the
 /// peers when ordered, else the partition, or as written. Their values print as their column's.
-/// Text is refused.
+/// Text is a value as any other.
 #[test]
 fn a_value_of_a_frame_is_a_row_it_picks() {
     let planned = |over: &str| {
@@ -317,11 +403,17 @@ fn a_value_of_a_frame_is_a_row_it_picks() {
         planned("min(d) OVER (PARTITION BY a)"),
         (pick(3, Pick::Least, Frame::PARTITION), Print::Date)
     );
-    for text in ["min(t)", "last_value(t)", "lag(t)"] {
-        assert_eq!(
-            refusal(&format!("SELECT {text} OVER (ORDER BY a) FROM x")),
-            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
-        );
+    assert_eq!(
+        planned("max(t) OVER (ORDER BY a)"),
+        plain(pick(2, Pick::Greatest, Frame::Peers))
+    );
+    for (over, row) in [
+        ("first_value(a RESPECT NULLS)", Pick::First),
+        ("first_value(a IGNORE NULLS)", Pick::FirstPresent),
+        ("last_value(a ignore nulls)", Pick::LastPresent),
+    ] {
+        let planned = planned(&format!("{over} OVER (ORDER BY b)"));
+        assert_eq!(planned, plain(pick(0, row, Frame::Peers)), "{over}");
     }
 }
 
@@ -348,6 +440,11 @@ fn a_shift_s_default_is_of_its_column_s_type() {
     let int = |value| Some(ColumnExpr::Constant(Value::Int(value)));
     assert_eq!(planned("lag(a, 1, -1)").1, int(-1));
     assert_eq!(planned("lead(d, 1, '1970-01-03')").1, int(2));
+    let none = Value::Text("none".to_string());
+    assert_eq!(
+        planned("lag(t, 1, 'none')").1,
+        Some(ColumnExpr::Constant(none))
+    );
     let (_, of, _) = planned("lag(a / 2, 1, 0)");
     assert!(matches!(
         of,
@@ -361,6 +458,7 @@ fn a_shift_s_default_is_of_its_column_s_type() {
         "lag(a, 1, d)",
         "lag(d, 1, a)",
         "lag(a, 1, t)",
+        "lag(t, 1, 0)",
     ] {
         assert_eq!(
             refusal(&format!("SELECT {default} OVER () FROM x")),

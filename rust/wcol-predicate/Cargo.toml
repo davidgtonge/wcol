@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Typed predicate compile, mask operations, and batch filter evaluation"
-publish = false
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true
@@ -15,8 +18,5 @@ rustc-hash = "2.0"
 memchr = "2"
 
 [dev-dependencies]
-criterion = { version = "0.5", default-features = false, features = ["html_reports", "cargo_bench_support"] }
-
-[[bench]]
-name = "predicates"
-harness = false
+# The oracle makes dictionaries of numbers (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }

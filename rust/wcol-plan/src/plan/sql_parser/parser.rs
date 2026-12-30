@@ -1,13 +1,14 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 mod by_all;
+mod distinct_on;
 mod expr;
 mod predicate;
 mod query;
+mod window_clause;
 
 use super::*;
 use std::borrow::Cow;
-use std::ops::Range;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
 /// nesting and the number of composite nodes are all bounded to keep the Wasm stack safe.
@@ -32,28 +33,36 @@ pub(super) struct Parser<'a> {
     /// Nested queries closed so far, each [`Subquery::id`] the count before it.
     subqueries: usize,
     set_operations: usize,
-    /// The names of tables written with what they are in.
-    pub(super) within: Vec<Within<'a>>,
-    /// The names of all WITH queries.
-    pub(super) with: Vec<Ident<'a>>,
+    in_schema: InSchema<'a>,
+    /// The first table said to be in what `in_schema` refuses, and why.
+    refused: Option<ParseError>,
+    /// The keys of a DISTINCT ON just read, whose query's ORDER BY says which rows are first.
+    first_of: Vec<Expr<'a>>,
+    /// Those the WINDOW clause of the query being read names.
+    windows: Vec<(Ident<'a>, Over<'a>)>,
 }
 
-/// `"sales"."orders"`: a table by its database, or by its catalog and database.
-#[cfg_attr(
-    not(feature = "iceberg"),
-    expect(dead_code, reason = "only where it is, for its refusal")
-)]
+/// What a window function is over, as `OVER (...)` or a WINDOW clause writes it.
 #[derive(Clone)]
-pub(super) struct Within<'a> {
-    /// The text before the table's own name.
-    pub(super) at: Range<usize>,
-    /// The database, and the catalog before it.
-    pub(super) path: Vec<Ident<'a>>,
-    pub(super) table: Ident<'a>,
+struct Over<'a> {
+    partition: Vec<Expr<'a>>,
+    order: Vec<OrderItem<'a>>,
+    frame: Option<WindowFrame>,
+}
+
+/// What a query may say that a table is in.
+#[derive(Clone, Copy)]
+pub(super) enum InSchema<'a> {
+    /// Nothing: it names each alone.
+    Refused,
+    /// Any schema: the table is then called so ([`with_schema`]), in the names.
+    Any(&'a Names),
+    /// These, or the last of them: the table is called by all ([`at_home`]).
+    Home(&'a [String], &'a Names),
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn new(input: &'a str) -> PResult<Self> {
+    pub(super) fn new(input: &'a str, in_schema: InSchema<'a>) -> PResult<Self> {
         if input.len() > MAX_SQL_BYTES {
             return Err(ParseError::unsupported(
                 "sql is longer than 64 KiB",
@@ -69,8 +78,10 @@ impl<'a> Parser<'a> {
             nodes: 0,
             subqueries: 0,
             set_operations: 0,
-            within: Vec::new(),
-            with: Vec::new(),
+            in_schema,
+            refused: None,
+            first_of: Vec::new(),
+            windows: Vec::new(),
         })
     }
 
@@ -146,13 +157,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_query(mut self) -> PResult<Written<'a>> {
         let query = self.parse_whole()?;
-        match self.within.first() {
-            Some(within) => Err(ParseError::unsupported(
-                "a table's name with its database's is not supported",
-                within.at.start,
-            )),
-            None => Ok(query),
-        }
+        self.refused.map_or(Ok(query), Err)
     }
 
     /// A name with where it starts.
@@ -160,27 +165,32 @@ impl<'a> Parser<'a> {
         Ok((self.cur.start, self.parse_ident()?))
     }
 
-    /// `table`, as `within` a database or that of a catalog, which is noted.
-    fn table_in(
-        &mut self,
-        within: &[(usize, Ident<'a>)],
-        (at, table): (usize, Ident<'a>),
-    ) -> Ident<'a> {
-        if let Some((start, _)) = within.first() {
-            self.within.push(Within {
-                at: *start..at,
-                path: within.iter().map(|(_, name)| *name).collect(),
-                table,
-            });
-        }
+    /// What the query calls `table`, said to be `within` a schema, or that of a catalog.
+    fn table_in(&mut self, within: &[(usize, Ident<'a>)], table: Ident<'a>) -> Ident<'a> {
+        let Some(&(start, _)) = within.first() else {
+            return table;
+        };
+        let mut parts: Vec<_> = within.iter().map(|(_, name)| name.0).collect();
+        let refused = match self.in_schema {
+            InSchema::Any(names) => {
+                parts.push(table.0);
+                return names.add(with_schema(&parts));
+            }
+            InSchema::Home(home, names) if is_end_of(&parts, home) => {
+                return names.add(at_home(home, table.0));
+            }
+            InSchema::Home(..) => "a table of another database is not supported",
+            InSchema::Refused => "a table's name with its database's is not supported",
+        };
+        (self.refused).get_or_insert_with(|| ParseError::unsupported(refused, start));
         table
     }
 
     /// Whether the token is a name that may alias what precedes it: not a word that goes on
-    /// with a join, a set operation or the rows to fetch.
+    /// with a join, a set operation, a window or the rows to fetch.
     fn alias_follows(&self) -> bool {
         let words = "join inner left right full cross natural semi anti asof positional on using \
-                     union intersect except qualify fetch";
+                     union intersect except qualify window fetch";
         self.is_name() && !words.split(' ').any(|word| self.cur_is(word))
     }
 
@@ -306,9 +316,7 @@ impl<'a> Parser<'a> {
         if matches!(self.cur.kind, TokKind::Int | TokKind::Num) {
             let token = self.cur;
             self.bump()?;
-            token
-                .lex
-                .parse::<f64>()
+            number::<f64>(token.lex)
                 .ok()
                 .filter(|value| value.is_finite())
                 .ok_or(ParseError::unsupported(
@@ -387,8 +395,7 @@ impl<'a> Parser<'a> {
             let t = self.cur;
             self.bump()?;
             // The lexer gives digits alone, which only fail to parse when they are too many.
-            t.lex
-                .parse::<u64>()
+            number::<u64>(t.lex)
                 .map_err(|_| ParseError::unsupported("an integer past 64 bits", t.start))
         } else {
             Err(ParseError::unsupported("expected integer", self.cur.start))

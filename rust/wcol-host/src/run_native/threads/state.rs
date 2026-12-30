@@ -192,7 +192,7 @@ pub(super) struct Signals {
     workers: Condvar,
     /// Idle I/O threads wait here for I/O.
     io: Condvar,
-    /// [`State::over`], for a running task to read without the lock, and stop at its next pass.
+    /// [`State::over`], for a running task to read without the lock, and stop after its step.
     over: AtomicBool,
     /// Stops the thread that reads events from outside, if any.
     outside: Option<SyncSender<Message>>,

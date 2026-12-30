@@ -3,7 +3,7 @@
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::arena::Kind;
-use wcol_aggregate::schema::{Part, AVG, VAR_POP, VAR_SAMP};
+use wcol_aggregate::schema::{AggKind, Part};
 use wcol_aggregate::{sketch, text};
 
 use super::ValuesError;
@@ -30,7 +30,7 @@ pub(super) fn push_computed(
         return Err(ValuesError::Batch("a computed value's types".into()));
     };
     let (Some(&sum), Some(&count), Some(&present)) =
-        (sums.last(), counts.last(), base.nulls.last())
+        (sums.last(), counts.last(), base.present.last())
     else {
         return Err(ValuesError::Batch("a computed value of no row".into()));
     };
@@ -42,7 +42,7 @@ pub(super) fn push_computed(
             .ok_or(ValuesError::Aggregate(AggError::Overflow))?,
     };
     values.push(value);
-    column.nulls.push(present);
+    column.present.push(present);
     Ok(())
 }
 
@@ -56,7 +56,7 @@ pub(super) fn push_key_plus(
     let (ColData::I64(values), ColData::I64(keys)) = (&mut column.data, &key.data) else {
         return Err(ValuesError::Batch("a computed key's types".into()));
     };
-    let (Some(&value), Some(&present)) = (keys.last(), key.nulls.last()) else {
+    let (Some(&value), Some(&present)) = (keys.last(), key.present.last()) else {
         return Err(ValuesError::Batch("a computed key of no row".into()));
     };
     let sum = match present {
@@ -66,7 +66,7 @@ pub(super) fn push_key_plus(
         ))?,
     };
     values.push(sum);
-    column.nulls.push(present);
+    column.present.push(present);
     Ok(())
 }
 
@@ -120,14 +120,14 @@ pub(super) fn value_kind(
 
 /// The value of the row just pushed onto `column`, `None` where it is NULL or text.
 pub(super) fn last_number(column: &PlainCol) -> Option<Num> {
-    if *column.nulls.last()? == 0 {
+    if *column.present.last()? == 0 {
         return None;
     }
     match &column.data {
         ColData::I64(values) => values.last().map(|&value| Num::Int(value.into())),
         ColData::Wide(values) => values.last().map(|&value| Num::Int(value)),
         ColData::F64(values) => values.last().map(|&value| Num::Float(value)),
-        ColData::Bytes { .. } => None,
+        ColData::Bytes { .. } | ColData::Picked { .. } => None,
     }
 }
 
@@ -145,7 +145,7 @@ pub(super) fn push_number(column: &mut PlainCol, value: Option<Num>) -> Result<(
         (ColData::F64(values), Num::Int(value)) => values.push(value as f64),
         _ => return Err(ValuesError::Batch("a computed value's types".into())),
     }
-    column.nulls.push(1);
+    column.present.push(1);
     Ok(())
 }
 
@@ -154,7 +154,7 @@ pub(super) fn push_constant(column: &mut PlainCol, value: i64) -> Result<(), Val
         return Err(ValuesError::Batch("a constant key's type".into()));
     };
     values.push(value);
-    column.nulls.push(1);
+    column.present.push(1);
     Ok(())
 }
 
@@ -175,11 +175,11 @@ pub(super) fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), Val
         }
         (Part::Int(value), ColData::I64(values)) => {
             values.push(value);
-            column.nulls.push(1);
+            column.present.push(1);
         }
         (Part::Float(value), ColData::F64(values)) => {
             values.push(value);
-            column.nulls.push(1);
+            column.present.push(1);
         }
         _ => {
             return Err(ValuesError::Batch(
@@ -195,13 +195,25 @@ pub(super) fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), Val
 pub(super) fn push_state(
     column: &mut PlainCol,
     g: Agg,
-    kind: u8,
+    kind: AggKind,
     words: &[u64],
     sketches: &[u8],
 ) -> Result<(), ValuesError> {
     let state = agg::read(g, words);
     let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
-    let present = u8::from(count > u64::from(kind == VAR_SAMP));
+    // The rows its value is over, and whether it is divided by them.
+    let (over, divided) = match kind {
+        AggKind::CountStar
+        | AggKind::Count
+        | AggKind::CountDistinct
+        | AggKind::ApproxDistinct
+        | AggKind::Sum
+        | AggKind::Min
+        | AggKind::Max => (count, false),
+        AggKind::Avg | AggKind::VarPop => (count, true),
+        AggKind::VarSamp => (count.saturating_sub(1), true),
+    };
+    let present = u8::from(over > 0);
     match &mut column.data {
         ColData::I64(values) => {
             values.push(match (g, count) {
@@ -214,26 +226,27 @@ pub(super) fn push_state(
                 .round() as i64,
                 (_, count) => count as i64,
             });
-            column.nulls.push(1);
+            column.present.push(1);
         }
         ColData::Wide(values) => {
             values.push(match state {
                 State::Int { count: 1.., value } => value,
                 _ => 0,
             });
-            column.nulls.push(present);
+            column.present.push(present);
         }
         ColData::F64(values) => {
-            values.push(match (state, kind) {
-                (State::Int { count: 0, .. } | State::Float { count: 0, .. }, _) => 0.0,
-                (State::Int { count, value }, AVG) => value as f64 / count as f64,
-                (State::Float { count, value }, AVG | VAR_POP) => value / count as f64,
-                (State::Float { count, value }, VAR_SAMP) => value / (count - 1) as f64,
-                (State::Float { value, .. }, _) => value,
-                (State::Int { value, .. }, _) => value as f64,
-                (State::Count(_), _) => 0.0,
+            let value = match state {
+                State::Int { value, .. } => value as f64,
+                State::Float { value, .. } => value,
+                State::Count(_) => 0.0,
+            };
+            values.push(match (over, divided) {
+                (0, _) => 0.0,
+                (_, true) => value / over as f64,
+                (_, false) => value,
             });
-            column.nulls.push(present);
+            column.present.push(present);
         }
         ColData::Bytes { .. } => {
             let value = match g {
@@ -243,6 +256,11 @@ pub(super) fn push_state(
                 _ => return Err(ValuesError::Batch("an aggregate's column is text".into())),
             };
             push_bytes(column, value, present).map_err(ValuesError::Batch)?;
+        }
+        ColData::Picked { .. } => {
+            return Err(ValuesError::Batch(
+                "an aggregate of another column's texts".into(),
+            ))
         }
     }
     Ok(())

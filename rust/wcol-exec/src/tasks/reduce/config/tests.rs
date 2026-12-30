@@ -17,10 +17,9 @@ const USER: u32 = 2;
 const PRICE: u32 = 3;
 const ROWS: usize = 300;
 
-fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn {
+fn column(name: &str, physical: PhysicalType) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -33,19 +32,11 @@ fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn
 /// ClickBench's column types: a text URL, an INT32 region, an INT64 user, and a DOUBLE.
 fn catalog() -> Vec<CatalogColumn> {
     vec![
-        column("URL", ColumnKind::Text, PhysicalType::ByteArray),
-        column("RegionID", ColumnKind::Number, PhysicalType::Int32),
-        column("UserID", ColumnKind::Number, PhysicalType::Int64),
-        column("Price", ColumnKind::Number, PhysicalType::Double),
+        column("URL", PhysicalType::ByteArray),
+        column("RegionID", PhysicalType::Int32),
+        column("UserID", PhysicalType::Int64),
+        column("Price", PhysicalType::Double),
     ]
-}
-
-fn agg(kind: Kind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
-    }
 }
 
 fn program(group_by: &[u32], aggregates: Vec<AggExpr>) -> HashReducerProgram {
@@ -103,94 +94,97 @@ fn scan_frames(program: &HashReducerProgram) -> Vec<u8> {
 #[test]
 fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
     let shapes = [
-        program(&[], vec![agg(Kind::CountStar, None)]),
+        program(&[], vec![AggExpr::CountStar]),
         program(
             &[],
             vec![
-                agg(Kind::Sum, Some(REGION)),
-                agg(Kind::Count, Some(URL)),
-                agg(Kind::Avg, Some(USER)),
+                AggExpr::of(Kind::Sum, REGION),
+                AggExpr::of(Kind::Count, URL),
+                AggExpr::of(Kind::Avg, USER),
             ],
         ),
         program(
             &[],
-            vec![agg(Kind::Min, Some(USER)), agg(Kind::Max, Some(PRICE))],
+            vec![AggExpr::of(Kind::Min, USER), AggExpr::of(Kind::Max, PRICE)],
         ),
         program(
             &[REGION],
             vec![
-                agg(Kind::CountStar, None),
-                agg(Kind::Sum, Some(PRICE)),
-                agg(Kind::Avg, Some(USER)),
+                AggExpr::CountStar,
+                AggExpr::of(Kind::Sum, PRICE),
+                AggExpr::of(Kind::Avg, USER),
             ],
         ),
-        program(&[URL], vec![agg(Kind::CountStar, None)]),
-        program(&[USER, URL], vec![agg(Kind::CountStar, None)]),
+        program(&[URL], vec![AggExpr::CountStar]),
+        program(&[USER, URL], vec![AggExpr::CountStar]),
         program(
             &[PRICE, REGION],
-            vec![agg(Kind::Min, Some(REGION)), agg(Kind::Max, Some(PRICE))],
+            vec![
+                AggExpr::of(Kind::Min, REGION),
+                AggExpr::of(Kind::Max, PRICE),
+            ],
         ),
         // COUNT(DISTINCT): Q4; Q5 and S2, whose text the scans hash; Q8; Q9; Q13; and a text
         // value under a GROUP BY, which is not hashed.
-        program(&[], vec![agg(Kind::CountDistinct, Some(USER))]),
-        program(&[], vec![agg(Kind::CountDistinct, Some(URL))]),
-        program(&[REGION], vec![agg(Kind::CountDistinct, Some(USER))]),
+        program(&[], vec![AggExpr::of(Kind::CountDistinct, USER)]),
+        program(&[], vec![AggExpr::of(Kind::CountDistinct, URL)]),
+        program(&[REGION], vec![AggExpr::of(Kind::CountDistinct, USER)]),
         program(
             &[REGION],
             vec![
-                agg(Kind::Sum, Some(PRICE)),
-                agg(Kind::CountStar, None),
-                agg(Kind::Avg, Some(USER)),
-                agg(Kind::CountDistinct, Some(USER)),
+                AggExpr::of(Kind::Sum, PRICE),
+                AggExpr::CountStar,
+                AggExpr::of(Kind::Avg, USER),
+                AggExpr::of(Kind::CountDistinct, USER),
             ],
         ),
-        program(&[URL], vec![agg(Kind::CountDistinct, Some(USER))]),
-        program(&[REGION], vec![agg(Kind::CountDistinct, Some(URL))]),
+        program(&[URL], vec![AggExpr::of(Kind::CountDistinct, USER)]),
+        program(&[REGION], vec![AggExpr::of(Kind::CountDistinct, URL)]),
         // approx_count_distinct: A2; A3; A4, here of an integer and a float column; and one
         // beside a COUNT(DISTINCT).
-        program(&[REGION], vec![agg(Kind::ApproxDistinct, Some(USER))]),
+        program(&[REGION], vec![AggExpr::of(Kind::ApproxDistinct, USER)]),
         program(
             &[REGION],
             vec![
-                agg(Kind::Sum, Some(PRICE)),
-                agg(Kind::CountStar, None),
-                agg(Kind::Avg, Some(USER)),
-                agg(Kind::ApproxDistinct, Some(USER)),
+                AggExpr::of(Kind::Sum, PRICE),
+                AggExpr::CountStar,
+                AggExpr::of(Kind::Avg, USER),
+                AggExpr::of(Kind::ApproxDistinct, USER),
             ],
         ),
         program(
             &[REGION],
             vec![
-                agg(Kind::ApproxDistinct, Some(USER)),
-                agg(Kind::ApproxDistinct, Some(PRICE)),
+                AggExpr::of(Kind::ApproxDistinct, USER),
+                AggExpr::of(Kind::ApproxDistinct, PRICE),
             ],
         ),
         program(
             &[REGION],
             vec![
-                agg(Kind::CountDistinct, Some(URL)),
-                agg(Kind::ApproxDistinct, Some(USER)),
+                AggExpr::of(Kind::CountDistinct, URL),
+                AggExpr::of(Kind::ApproxDistinct, USER),
             ],
         ),
         // A text MIN or MAX: Q21; Q22, beside a COUNT(DISTINCT); and one beside a sketch.
         program(
             &[REGION],
-            vec![agg(Kind::Min, Some(URL)), agg(Kind::CountStar, None)],
+            vec![AggExpr::of(Kind::Min, URL), AggExpr::CountStar],
         ),
         program(
             &[REGION],
             vec![
-                agg(Kind::Min, Some(URL)),
-                agg(Kind::Max, Some(URL)),
-                agg(Kind::CountStar, None),
-                agg(Kind::CountDistinct, Some(USER)),
+                AggExpr::of(Kind::Min, URL),
+                AggExpr::of(Kind::Max, URL),
+                AggExpr::CountStar,
+                AggExpr::of(Kind::CountDistinct, USER),
             ],
         ),
         program(
             &[],
             vec![
-                agg(Kind::Max, Some(URL)),
-                agg(Kind::ApproxDistinct, Some(USER)),
+                AggExpr::of(Kind::Max, URL),
+                AggExpr::of(Kind::ApproxDistinct, USER),
             ],
         ),
     ];
@@ -214,7 +208,7 @@ fn the_config_opens_a_scans_frames_for_every_clickbench_shape() {
 #[test]
 fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans_hash_it() {
     let distinct = |group_by: &[u32], column| {
-        let program = program(group_by, vec![agg(Kind::CountDistinct, Some(column))]);
+        let program = program(group_by, vec![AggExpr::of(Kind::CountDistinct, column)]);
         config(&program, 1, MAX_FRAME).unwrap().schema
     };
     // Q5 and S2: the scans key a global text distinct by 64-bit hashes.
@@ -228,8 +222,7 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
     assert_eq!(text.output().max_key_bytes(), 12, "the region alone");
     assert_eq!(
         text.specs()[0].kind,
-        wcol_aggregate::schema::COUNT_DISTINCT,
-        "COUNT(DISTINCT)'s kind tag"
+        wcol_aggregate::schema::AggKind::CountDistinct,
     );
 }
 
@@ -237,8 +230,8 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
 /// memory take the rest.
 #[test]
 fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_the_rest() {
-    let count = || vec![agg(Kind::CountStar, None)];
-    let sketches = || vec![agg(Kind::ApproxDistinct, Some(USER)); 2];
+    let count = || vec![AggExpr::CountStar];
+    let sketches = || vec![AggExpr::of(Kind::ApproxDistinct, USER); 2];
     let cases = [
         (&[REGION][..], 1, count()),
         (&[REGION], 4, count()),
@@ -271,6 +264,22 @@ fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_t
     }
 }
 
+/// The most a host's share can be asks for as many groups as a table holds, fewer of a
+/// COUNT(DISTINCT)'s pairs, and the reducer takes that config.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn an_unsized_table_plans_no_more_groups_than_the_reducer_holds() {
+    for (kind, most) in [
+        (Kind::CountDistinct, i32::MAX as usize),
+        (Kind::Sum, u32::MAX as usize - 1),
+    ] {
+        let mut program = program(&[REGION], vec![AggExpr::of(kind, USER)]);
+        program.spill.0 = SpillTarget::HostShare;
+        let config = config(&program, 1, MAX_FRAME).unwrap();
+        assert_eq!(config.groups, most, "{kind:?}");
+    }
+}
+
 /// A reducer sized to a share holds the most, no more than planned, whose table's growth past
 /// the planned floor and blocks in memory fit the share, the old buffer of its table's move into
 /// its largest size apart, which it reports; its target gives that reducer back, and its floor
@@ -278,8 +287,8 @@ fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_t
 /// leaves the reducer as planned.
 #[test]
 fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
-    let count = || vec![agg(Kind::CountStar, None), agg(Kind::Sum, Some(PRICE))];
-    let sketches = || vec![agg(Kind::ApproxDistinct, Some(USER)); 2];
+    let count = || vec![AggExpr::CountStar, AggExpr::of(Kind::Sum, PRICE)];
+    let sketches = || vec![AggExpr::of(Kind::ApproxDistinct, USER); 2];
     let cases = [
         (&[REGION, USER][..], count()),
         (&[USER, URL], count()),
@@ -354,7 +363,7 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
 /// of any size, a file's, holds no part buffer.
 #[test]
 fn a_tasks_bytes_are_v2s_the_part_buffer_on_r2_and_the_pools_slots() {
-    let mut program = program(&[URL], vec![agg(Kind::CountStar, None)]);
+    let mut program = program(&[URL], vec![AggExpr::CountStar]);
     for (inputs, input_kib) in [(1, 64), (2, 64), (64, 64), (100, 32), (128, 32)] {
         program.producer_count = inputs as u32;
         let c = config(&program, 1, MAX_FRAME).unwrap();
@@ -377,7 +386,7 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_on_r2_and_the_pools_slots() {
 
 #[test]
 fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
-    let mut program = program(&[USER], vec![agg(Kind::ApproxDistinct, Some(USER))]);
+    let mut program = program(&[USER], vec![AggExpr::of(Kind::ApproxDistinct, USER)]);
     program.spill = (SpillTarget::Bytes(1), 0);
     let c = config(&program, 8, MAX_FRAME).unwrap();
     assert!(c.groups >= 1);
@@ -391,7 +400,7 @@ fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
 /// target would hold one group of long keys and spill at each new one.
 #[test]
 fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_top() {
-    let mut program = program(&[REGION, URL], vec![agg(Kind::CountStar, None)]);
+    let mut program = program(&[REGION, URL], vec![AggExpr::CountStar]);
     program.spill = (SpillTarget::Bytes(1), 0);
     let c = config(&program, 8, MAX_FRAME).unwrap();
     let s = &c.schema;
@@ -412,7 +421,7 @@ fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_to
 
 #[test]
 fn the_limit_and_sizes_come_from_the_program() {
-    let mut program = program(&[REGION], vec![agg(Kind::CountStar, None)]);
+    let mut program = program(&[REGION], vec![AggExpr::CountStar]);
     (program.skip, program.fetch, program.cut) = (5, Some(10), Cut::Rank(0));
     program.ties = vec![0];
     let c = config(&program, 1, MAX_FRAME).unwrap();
@@ -437,8 +446,8 @@ fn programs_the_reducer_cannot_run_are_rejected() {
         reject(program(
             &[REGION],
             vec![
-                agg(Kind::CountDistinct, Some(USER)),
-                agg(Kind::CountDistinct, Some(URL))
+                AggExpr::of(Kind::CountDistinct, USER),
+                AggExpr::of(Kind::CountDistinct, URL)
             ]
         )),
         Unsupported::Invalid(_)
@@ -447,46 +456,42 @@ fn programs_the_reducer_cannot_run_are_rejected() {
     assert_eq!(
         reject(program(
             &[REGION],
-            vec![agg(Kind::ApproxDistinct, Some(USER)); 4]
+            vec![AggExpr::of(Kind::ApproxDistinct, USER); 4]
         )),
         Unsupported::Config(ConfigError::Invalid(Invalid::RowTooLarge))
     );
-    let texts = |n| program(&[REGION], vec![agg(Kind::Min, Some(URL)); n]);
+    let texts = |n| program(&[REGION], vec![AggExpr::of(Kind::Min, URL); n]);
     assert_eq!(
         reject(texts(4)),
         Unsupported::Config(ConfigError::Invalid(Invalid::RowTooLarge))
     );
     assert!(config(&texts(3), 1, MAX_FRAME).is_ok());
     assert_eq!(
-        reject(program(&[], vec![agg(Kind::Sum, Some(URL))])),
+        reject(program(&[], vec![AggExpr::of(Kind::Sum, URL)])),
         Unsupported::NotANumber(URL)
     );
     // As the scans, which sketch only numbers.
     assert_eq!(
         reject(program(
             &[REGION],
-            vec![agg(Kind::ApproxDistinct, Some(URL))]
+            vec![AggExpr::of(Kind::ApproxDistinct, URL)]
         )),
         Unsupported::NotANumber(URL)
     );
     assert_eq!(
-        reject(program(&[9], vec![agg(Kind::CountStar, None)])),
+        reject(program(&[9], vec![AggExpr::CountStar])),
         Unsupported::NoSuchColumn(9)
     );
     assert_eq!(
-        reject(program(&[], vec![agg(Kind::Max, Some(9))])),
+        reject(program(&[], vec![AggExpr::of(Kind::Max, 9)])),
         Unsupported::NoSuchColumn(9)
     );
     assert!(matches!(
-        reject(program(&[], vec![agg(Kind::Sum, None)])),
-        Unsupported::Invalid(_)
-    ));
-    assert!(matches!(
-        reject(program(&[REGION; 33], vec![agg(Kind::CountStar, None)])),
+        reject(program(&[REGION; 33], vec![AggExpr::CountStar])),
         Unsupported::Config(ConfigError::Invalid(_))
     ));
     // A rank must name a COUNT.
-    let mut rank_sum = program(&[REGION], vec![agg(Kind::Sum, Some(USER))]);
+    let mut rank_sum = program(&[REGION], vec![AggExpr::of(Kind::Sum, USER)]);
     (rank_sum.fetch, rank_sum.cut) = (Some(10), Cut::Rank(0));
     assert!(matches!(reject(rank_sum), Unsupported::Config(_)));
 }
@@ -495,8 +500,8 @@ fn programs_the_reducer_cannot_run_are_rejected() {
 /// as the reducer's table is.
 #[test]
 fn a_combiner_is_the_largest_that_fits_its_budget() {
-    let count = || vec![agg(Kind::CountStar, None)];
-    let sketches = || vec![agg(Kind::ApproxDistinct, Some(USER)); 2];
+    let count = || vec![AggExpr::CountStar];
+    let sketches = || vec![AggExpr::of(Kind::ApproxDistinct, USER); 2];
     let cases = [
         (&[REGION][..], count(), 4 << 20, 8),
         (&[USER, URL], count(), 4 << 20, 64),
@@ -540,7 +545,7 @@ fn least_combiner(s: &Schema) -> usize {
 
 #[test]
 fn a_combiner_budget_below_its_least_table_or_with_no_partitions_is_rejected() {
-    let s = schema(&[URL], &[agg(Kind::CountStar, None)], &catalog()).unwrap();
+    let s = schema(&[URL], &[AggExpr::CountStar], &catalog()).unwrap();
     let least = least_combiner(&s);
     assert_eq!(
         combiner_config(s.clone(), least - 1, 1, Route::Group, MAX_FRAME).unwrap_err(),
@@ -556,7 +561,7 @@ fn a_combiner_budget_below_its_least_table_or_with_no_partitions_is_rejected() {
 /// The reducer's schema is the one schema function's, from the program's plan data.
 #[test]
 fn a_reducer_and_a_scan_derive_the_same_schema() {
-    let program = program(&[USER, URL], vec![agg(Kind::Sum, Some(PRICE))]);
+    let program = program(&[USER, URL], vec![AggExpr::of(Kind::Sum, PRICE)]);
     let s = schema(&program.group_by, &program.aggregates, &program.catalog).unwrap();
     assert_eq!(
         format!("{:?}", config(&program, 1, MAX_FRAME).unwrap().schema),
@@ -567,19 +572,22 @@ fn a_reducer_and_a_scan_derive_the_same_schema() {
 #[test]
 fn folded_aggregates_give_the_schema_of_a_reducers_output() {
     let cases = [
-        (vec![REGION], vec![agg(Kind::CountDistinct, Some(USER))]),
+        (vec![REGION], vec![AggExpr::of(Kind::CountDistinct, USER)]),
         (
             vec![REGION, URL],
             vec![
-                agg(Kind::CountStar, None),
-                agg(Kind::CountDistinct, Some(URL)),
-                agg(Kind::Sum, Some(PRICE)),
+                AggExpr::CountStar,
+                AggExpr::of(Kind::CountDistinct, URL),
+                AggExpr::of(Kind::Sum, PRICE),
             ],
         ),
-        (vec![], vec![agg(Kind::CountDistinct, Some(URL))]),
+        (vec![], vec![AggExpr::of(Kind::CountDistinct, URL)]),
         (
             vec![URL],
-            vec![agg(Kind::Max, Some(PRICE)), agg(Kind::Count, Some(USER))],
+            vec![
+                AggExpr::of(Kind::Max, PRICE),
+                AggExpr::of(Kind::Count, USER),
+            ],
         ),
     ];
     for (group_by, aggregates) in cases {
@@ -610,10 +618,10 @@ fn the_catalog_proves_int32_keys_four_bytes_and_required_columns_count_every_row
     catalog[REGION as usize].max_def = 0;
     catalog[PRICE as usize].max_def = 0;
     let aggregates = [
-        agg(Kind::CountStar, None),
-        agg(Kind::Sum, Some(PRICE)),
-        agg(Kind::Sum, Some(USER)),
-        agg(Kind::Max, Some(REGION)),
+        AggExpr::CountStar,
+        AggExpr::of(Kind::Sum, PRICE),
+        AggExpr::of(Kind::Sum, USER),
+        AggExpr::of(Kind::Max, REGION),
     ];
     let proofs = |group_by: &[u32]| {
         schema(group_by, &aggregates, &catalog)
@@ -630,9 +638,9 @@ fn the_catalog_proves_int32_keys_four_bytes_and_required_columns_count_every_row
     let counted = [true, true, false, true];
     assert_eq!(p.counts_rows, counted, "SUM(UserID) may skip rows");
     let counts = [
-        agg(Kind::CountDistinct, Some(REGION)),
-        agg(Kind::CountStar, None),
-        agg(Kind::Count, Some(PRICE)),
+        AggExpr::of(Kind::CountDistinct, REGION),
+        AggExpr::CountStar,
+        AggExpr::of(Kind::Count, PRICE),
     ];
     let pairs = schema(&[USER], &counts, &catalog).unwrap();
     let counted = [false, true, false];
@@ -655,9 +663,9 @@ fn the_catalog_proves_int32_keys_four_bytes_and_required_columns_count_every_row
 fn a_family_pads_each_aggregate_to_its_own_place_in_the_union() {
     // A folded COUNT(DISTINCT UserID) and a COUNT(UserID) are alike in the union's schema:
     // each family's is placed where its own aggregate is, not at the first alike.
-    let distinct = agg(Kind::CountDistinct, Some(USER));
-    let count = agg(Kind::Count, Some(USER));
-    let union = vec![distinct, agg(Kind::CountStar, None), count, distinct];
+    let distinct = AggExpr::of(Kind::CountDistinct, USER);
+    let count = AggExpr::of(Kind::Count, USER);
+    let union = vec![distinct, AggExpr::CountStar, count, distinct];
     let place = |aggregates: Vec<AggExpr>| {
         let program = HashReducerProgram {
             emit_aggregates: Some(union.clone()),
@@ -667,6 +675,6 @@ fn a_family_pads_each_aggregate_to_its_own_place_in_the_union() {
         assert_eq!(emit.schema.specs()[0], emit.schema.specs()[2]);
         emit.at
     };
-    assert_eq!(place(vec![agg(Kind::CountStar, None), count]), [1, 2]);
+    assert_eq!(place(vec![AggExpr::CountStar, count]), [1, 2]);
     assert_eq!(place(vec![distinct, distinct]), [0, 3]);
 }

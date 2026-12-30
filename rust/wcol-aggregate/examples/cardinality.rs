@@ -15,7 +15,7 @@ use wcol_aggregate::combine::{
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::CANONICAL;
-use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
+use wcol_aggregate::schema::{put_key, AggKind, AggSpec, KeyKind, Part, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{canonical_key_hash, key_hash};
@@ -32,13 +32,11 @@ fn schema() -> Schema {
         agg,
     };
     Schema::new(
-        2,
-        0,
-        0,
+        &[KeyKind::Int; 2],
         vec![
-            spec(0, Agg::Count),
-            spec(2, Agg::SumInt),
-            spec(3, Agg::SumInt),
+            spec(AggKind::CountStar, Agg::Count),
+            spec(AggKind::Sum, Agg::SumInt),
+            spec(AggKind::Avg, Agg::SumInt),
         ],
     )
     .unwrap()

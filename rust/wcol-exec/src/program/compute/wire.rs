@@ -3,8 +3,8 @@
 use wcol_data::catalog::TimeUnit;
 
 use super::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, MathFn, TextMap,
-    Ticks, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, MathFn, PrintedTime,
+    TextMap, Ticks, Type, Value,
 };
 use crate::program::codec::{
     decode_cmp, decode_predicate, encode_cmp, encode_predicate, push_str, push_u64, push_var,
@@ -34,6 +34,8 @@ const ADD_INTERVAL: u8 = 18;
 const STRFTIME: u8 = 19;
 const MATH: u8 = 20;
 const DATE_SUB: u8 = 21;
+const PRINTED: u8 = 22;
+const ADD_DAYS: u8 = 23;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -73,7 +75,11 @@ const CASTS: [Cast; 10] = [
     Cast::To(CastTo::TryInt64),
     Cast::To(CastTo::TryFloat),
 ];
-const FIELDS: [DateField; 12] = [
+/// The casts after [`CASTS`], each followed by a count of digits.
+const DIGIT_CASTS: [fn(u8) -> CastTo; 3] = [CastTo::Digits, CastTo::TryDigits, CastTo::Shortened];
+/// The most digits an integer is sure to have room for.
+const MAX_DIGITS: u8 = 18;
+const FIELDS: [DateField; 14] = [
     DateField::Year,
     DateField::Month,
     DateField::Day,
@@ -86,6 +92,8 @@ const FIELDS: [DateField; 12] = [
     DateField::IsoDayOfWeek,
     DateField::DayOfYear,
     DateField::Millisecond,
+    DateField::MonthNumber,
+    DateField::QuarterNumber,
 ];
 const MATCHES: [Matches; 2] = [Matches::First, Matches::All];
 const ENDS: [Ends; 3] = [Ends::Both, Ends::Start, Ends::End];
@@ -113,6 +121,7 @@ const REPLACE: u8 = 4;
 const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
 const SPLIT_PART: u8 = 9;
+const MD5: u8 = 10;
 
 fn read_type(cur: &mut Cursor<'_>) -> Result<Type, Malformed> {
     match cur.u8()? {
@@ -154,6 +163,30 @@ fn math_tag(f: MathFn) -> u8 {
     }
 }
 
+fn read_cast(cur: &mut Cursor<'_>) -> Result<Cast, Malformed> {
+    let tag = cur.u8()?;
+    if let Some(&cast) = CASTS.get(usize::from(tag)) {
+        return Ok(cast);
+    }
+    let Some(cast) = DIGIT_CASTS.get(usize::from(tag) - CASTS.len()) else {
+        return unknown("cast", tag);
+    };
+    match cur.u8()? {
+        digits @ 0..=MAX_DIGITS => Ok(Cast::To(cast(digits))),
+        digits => unknown("count of digits", digits),
+    }
+}
+
+fn push_cast(out: &mut Vec<u8>, cast: Cast) {
+    out.push(cast_tag(cast));
+    if let Cast::To(
+        CastTo::Digits(digits) | CastTo::TryDigits(digits) | CastTo::Shortened(digits),
+    ) = cast
+    {
+        out.push(digits);
+    }
+}
+
 fn cast_tag(cast: Cast) -> u8 {
     match cast {
         Cast::To(CastTo::Int32) => 0,
@@ -163,6 +196,9 @@ fn cast_tag(cast: Cast) -> u8 {
         Cast::To(CastTo::TryInt32) => 7,
         Cast::To(CastTo::TryInt64) => 8,
         Cast::To(CastTo::TryFloat) => 9,
+        Cast::To(CastTo::Digits(_)) => 10,
+        Cast::To(CastTo::TryDigits(_)) => 11,
+        Cast::To(CastTo::Shortened(_)) => 12,
     }
 }
 
@@ -180,6 +216,8 @@ fn field_tag(field: DateField) -> u8 {
         DateField::IsoDayOfWeek => 9,
         DateField::DayOfYear => 10,
         DateField::Millisecond => 11,
+        DateField::MonthNumber => 12,
+        DateField::QuarterNumber => 13,
     }
 }
 
@@ -258,12 +296,12 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Cast { column, to } => {
             out.push(CAST);
             push_var(out, u64::from(column));
-            out.push(cast_tag(Cast::To(to)));
+            push_cast(out, Cast::To(to));
         }
         &ColumnExpr::Day { column, unit } => {
             out.push(CAST);
             push_var(out, u64::from(column));
-            out.push(cast_tag(Cast::Day(unit)));
+            push_cast(out, Cast::Day(unit));
         }
         &ColumnExpr::Math { column, f } => {
             out.push(MATH);
@@ -329,6 +367,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_var_signed(out, i64::from(months));
             push_var_signed(out, add);
         }
+        &ColumnExpr::AddDays { column, days } => {
+            out.push(ADD_DAYS);
+            push_var(out, u64::from(column));
+            push_var(out, u64::from(days));
+        }
         ColumnExpr::Strftime {
             column,
             ticks,
@@ -338,6 +381,15 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_var(out, u64::from(*column));
             out.push(ticks_tag(*ticks));
             push_str(out, format);
+        }
+        &ColumnExpr::Printed { column, print } => {
+            let (ticks, utc) = match print {
+                PrintedTime::Date => (Ticks::Days, false),
+                PrintedTime::Timestamp { unit, utc } => (Ticks::Of(unit), utc),
+            };
+            out.push(PRINTED);
+            push_var(out, u64::from(column));
+            out.extend([ticks_tag(ticks), u8::from(utc)]);
         }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
@@ -371,6 +423,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                 }
                 TextMap::Lower => out.push(LOWER),
                 TextMap::Upper => out.push(UPPER),
+                TextMap::Md5 => out.push(MD5),
                 TextMap::Trim { ends, of } => {
                     out.push(TRIM);
                     out.push(ends_tag(*ends));
@@ -442,7 +495,7 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
         },
         CAST => {
             let column = cur.var_u32()?;
-            match cur.tag(&CASTS, "cast")? {
+            match read_cast(cur)? {
                 Cast::To(to) => ColumnExpr::Cast { column, to },
                 Cast::Day(unit) => ColumnExpr::Day { column, unit },
             }
@@ -499,10 +552,25 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
                 .map_err(|_| Malformed::Invalid("an interval's months past 32 bits"))?,
             add: cur.var_signed()?,
         },
+        ADD_DAYS => ColumnExpr::AddDays {
+            column: cur.var_u32()?,
+            days: cur.var_u32()?,
+        },
         STRFTIME => ColumnExpr::Strftime {
             column: cur.var_u32()?,
             ticks: cur.tag(&TICKS, "unit of a date column")?,
             format: cur.text()?,
+        },
+        PRINTED => ColumnExpr::Printed {
+            column: cur.var_u32()?,
+            print: match (cur.tag(&TICKS, "unit of a date column")?, cur.u8()?) {
+                (Ticks::Days, 0) => PrintedTime::Date,
+                (Ticks::Of(unit), utc @ (0 | 1)) => PrintedTime::Timestamp {
+                    unit,
+                    utc: utc == 1,
+                },
+                _ => return Err(Malformed::Invalid("a date or time that has no text")),
+            },
         },
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: cur.var_u32()?,
@@ -525,6 +593,7 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
                     replacement: cur.text()?,
                 },
                 LOWER => TextMap::Lower,
+                MD5 => TextMap::Md5,
                 UPPER => TextMap::Upper,
                 TRIM => TextMap::Trim {
                     ends: cur.tag(&ENDS, "choice of ends")?,

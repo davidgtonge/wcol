@@ -34,8 +34,13 @@ const decimal = (/** @type {string} */ text) =>
 const pad = (/** @type {number | bigint} */ value, width = 2) => String(value).padStart(width, '0');
 /** `days` after 1970-01-01, as the JSON has it. */
 function date(/** @type {number} */ days) {
-  const at = new Date(days * 86_400_000);
-  const [year, bc] = at.getUTCFullYear() > 0 ? [at.getUTCFullYear(), ''] : [1 - at.getUTCFullYear(), ' (BC)'];
+  // DuckDB's infinity, and its opposite.
+  if (Math.abs(days) === 2 ** 31 - 1) return days > 0 ? 'infinity' : '-infinity';
+  // 400 years are this many days, and a `Date` holds not all of them that an INT32 does.
+  const ages = Math.trunc(days / 146_097);
+  const at = new Date((days - ages * 146_097) * 86_400_000);
+  const from = at.getUTCFullYear() + ages * 400;
+  const [year, bc] = from > 0 ? [from, ''] : [1 - from, ' (BC)'];
   return `${pad(year, 4)}-${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())}${bc}`;
 }
 const UNITS = { s: 1n, ms: 1_000n, us: 1_000_000n, ns: 1_000_000_000n };
@@ -49,6 +54,8 @@ function time(units, unit, utc) {
   return `${clock.join(':')}${fraction}${utc ? '+00' : ''}`;
 }
 function timestamp(units, unit, utc) {
+  if (units === 2n ** 63n - 1n) return 'infinity';
+  if (units === 1n - 2n ** 63n) return '-infinity';
   const day = 86_400n * UNITS[unit];
   const rest = ((units % day) + day) % day;
   return `${date(Number((units - rest) / day))} ${time(rest, unit, utc)}`;

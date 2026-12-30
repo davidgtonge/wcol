@@ -3,7 +3,7 @@
 
 use super::*;
 use core::num::NonZeroU32;
-use wcol_exec::program::types::{check_aggregates, check_values, KeyOrder};
+use wcol_exec::program::types::{check_values, AggExpr, KeyOrder};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::scan::program::{Keep, TopK};
 
@@ -46,7 +46,7 @@ pub enum Shape {
         writers: u32,
     },
     /// A sorted export without LIMIT or OFFSET on two or more nodes: the scans split their rows
-    /// by `sort` at `splits`, and each of `splits.len() + 1` range workers sorts its range,
+    /// by `sort` at `splits`, which may have values of its first keys alone, and each of `splits.len() + 1` range workers sorts its range,
     /// projects it and writes it.
     RangeSort {
         sort: Vec<SortKey>,
@@ -170,7 +170,6 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
             if agg.group_by.is_empty() && agg.aggregates.is_empty() {
                 return Err(PlaceError::Invariant("empty aggregate"));
             }
-            check_aggregates(&agg.aggregates).map_err(PlaceError::Aggregates)?;
             let (keys, aggregates) = (agg.group_by.len(), agg.aggregates.len());
             let kept = agg
                 .having
@@ -184,7 +183,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
             agg.group_by
                 .iter()
                 .copied()
-                .chain(agg.aggregates.iter().filter_map(|agg| agg.column))
+                .chain(agg.aggregates.iter().filter_map(|agg| agg.column()))
                 .collect()
         }
     };
@@ -211,7 +210,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
 
 /// Each aggregate's value, when the footer answers an ungrouped, unfiltered aggregate alone:
 /// `COUNT(*)` from row counts, `MIN`/`MAX` of an integer column from every chunk's statistics.
-/// A column with any chunk lacking trustworthy bounds (see [`int_range`]) is read instead. Its
+/// A column with any chunk lacking trustworthy bounds ([`ChunkMeta::int_range`]) is read instead. Its
 /// one row needs no sort, and a limit keeps it or not ([`WcolPhysicalPlan::Footer`]).
 pub(super) fn metadata_answer(
     plan: &WcolLogicalPlan,
@@ -228,7 +227,7 @@ pub(super) fn metadata_answer(
     if plan.columns.iter().any(|column| {
         !agg.aggregates
             .iter()
-            .any(|aggregate| aggregate.column == Some(*column))
+            .any(|aggregate| aggregate.column() == Some(*column))
     }) {
         return Ok(None);
     }
@@ -243,13 +242,16 @@ pub(super) fn metadata_answer(
     let rows = i64::try_from(rows).map_err(|_| PlaceError::Overflow)?;
     let mut values = Vec::with_capacity(agg.aggregates.len());
     for aggregate in &agg.aggregates {
-        let value = match (aggregate.kind, aggregate.column, aggregate.offset) {
-            (AggKind::CountStar, None, _) => rows,
-            (kind @ (AggKind::Min | AggKind::Max), Some(column), 0)
-                if !deletes
-                    && metadata
-                        .leaf(column)
-                        .is_some_and(|leaf| integer(&leaf.physical)) =>
+        let value = match *aggregate {
+            AggExpr::CountStar => rows,
+            AggExpr::Of {
+                kind: kind @ (AggKind::Min | AggKind::Max),
+                column,
+                offset: 0,
+            } if !deletes
+                && metadata
+                    .leaf(column)
+                    .is_some_and(|leaf| integer(&leaf.physical)) =>
             {
                 match (kind, table_int_range(&metadata.objects, column)) {
                     (_, None) => return Ok(None),
@@ -288,14 +290,18 @@ pub(crate) fn smallest_groups(limit: Limit) -> Option<u64> {
     (n <= SMALLEST_GROUPS).then_some(n)
 }
 
-/// The rows of a scan that the root of a row query needs, to compute `windows`, sort and limit
-/// them: `skip + fetch` of them, the first by `sort` or, with no order, any. A window reads
-/// every row.
+/// The rows of a scan that the tasks after it need, to compute `windows`, sort and limit them:
+/// `skip + fetch` of them, the first by `sort` or, with no order, any. A window reads every row,
+/// but for those past a rank's limit, which no window beside it reads ([`Window::at_most`]).
 pub(crate) fn rows_kept(windows: &[Window], sort: &[SortKey], limit: Option<Limit>) -> Keep {
+    if !windows.is_empty() {
+        let limited = windows.iter().find(|window| window.at_most().is_some());
+        return limited.cloned().map_or(Keep::All, Keep::First);
+    }
     let Some(Limit {
         skip,
         fetch: Some(fetch),
-    }) = limit.filter(|_| windows.is_empty())
+    }) = limit
     else {
         return Keep::All;
     };
@@ -363,11 +369,11 @@ fn check_partitioned(
     Ok(())
 }
 
-/// The rows a plan's scans read, and the bound on the groups its aggregate makes of them.
+/// The rows a plan's scans read, and what the groups its aggregate makes of them take.
 #[derive(Clone, Copy)]
 pub(super) struct Rows {
     pub source: u64,
-    pub groups: u64,
+    pub groups: GroupBytes,
 }
 
 /// The shape of `plan`, which groups by `aggregate`: a hash exchange where one is worth its

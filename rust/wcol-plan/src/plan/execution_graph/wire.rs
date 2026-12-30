@@ -12,9 +12,9 @@ use wcol_exec::tasks::reduce::program::decode_hash_reducer_program;
 use wcol_exec::tasks::scan::program::decode_scan_program;
 
 /// Host wire tag: a footer-only answer, its row frames.
-pub const WIRE_TAG_FOOTER_ROWS: u8 = 0;
+pub(crate) const WIRE_TAG_FOOTER_ROWS: u8 = 0;
 /// Host wire tag: an execution graph. Earlier layouts had tags 1 to 6; none is read.
-pub const WIRE_TAG_EXECUTION_GRAPH: u8 = 7;
+pub(crate) const WIRE_TAG_EXECUTION_GRAPH: u8 = 7;
 
 /// What a host must know of a task to place and wire it, so that it never reads the program's
 /// bytes. `tests/fixtures/graph-wire.json` names each kind's byte for the TypeScript decoder.
@@ -42,7 +42,7 @@ impl TaskKind {
         }
     }
 
-    pub fn wire_byte(self) -> u8 {
+    pub(crate) fn wire_byte(self) -> u8 {
         match self {
             Self::Scan => 0,
             Self::Reducer => 1,
@@ -60,7 +60,7 @@ fn push_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&(len as u32).to_le_bytes());
 }
 
-pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec<u8>> {
+pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec<u8>> {
     match plan {
         ExecutionPlan::Footer(rows) => {
             let mut out = Vec::with_capacity(5 + rows.len());
@@ -69,14 +69,13 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec<u8>> {
             out.extend_from_slice(rows);
             Ok(out)
         }
-        ExecutionPlan::Graph(ExecutionGraph {
-            tasks,
-            edges,
-            root_task_id,
-            root_output,
-            output,
-            finalizer,
-        }) => {
+        ExecutionPlan::Graph(graph) => {
+            let ExecutionGraph {
+                tasks,
+                edges,
+                root_task_id,
+                output,
+            } = graph;
             let mut out = vec![WIRE_TAG_EXECUTION_GRAPH];
             push_len(&mut out, tasks.len());
             for task in tasks {
@@ -108,12 +107,12 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec<u8>> {
                 out.extend_from_slice(&edge.stream.wire().to_le_bytes());
             }
             out.extend_from_slice(&root_task_id.to_le_bytes());
-            out.push(match root_output {
+            out.push(match graph.root_output()? {
                 RootOutputKind::Rows => 0,
                 RootOutputKind::Parquet => 1,
                 RootOutputKind::Json => 2,
             });
-            encode_output_trailer(&mut out, output.as_ref(), finalizer)?;
+            encode_output_trailer(&mut out, output.as_ref(), &graph.joined_shards())?;
             Ok(out)
         }
     }
@@ -138,10 +137,11 @@ fn push_wire_str(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
+/// `output`, then the shards `joined` into its one file, if any are.
 pub(super) fn encode_output_trailer(
     out: &mut Vec<u8>,
     output: Option<&OutputPlan>,
-    finalizer: &OutputFinalizer,
+    joined: &[u32],
 ) -> WcolResult<()> {
     if let Some(plan) = output {
         out.push(1);
@@ -156,14 +156,11 @@ pub(super) fn encode_output_trailer(
     } else {
         out.push(0);
     }
-    match finalizer {
-        OutputFinalizer::None => out.push(0),
-        OutputFinalizer::ConcatParquet { partition_order } => {
-            out.push(1);
-            push_len(out, partition_order.len());
-            for id in partition_order {
-                out.extend_from_slice(&id.to_le_bytes());
-            }
+    out.push(u8::from(!joined.is_empty()));
+    if !joined.is_empty() {
+        push_len(out, joined.len());
+        for id in joined {
+            out.extend_from_slice(&id.to_le_bytes());
         }
     }
     Ok(())

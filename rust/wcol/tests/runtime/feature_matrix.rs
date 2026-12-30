@@ -37,29 +37,28 @@ use serde::Deserialize;
 use serde_json::Value;
 use wcol_data::error::ErrorClass;
 use wcol_host::run_native::{Executor, Order, Threads};
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
-    ("text functions: regexp_extract", &["E17"]),
     (
         "date and time functions and literals",
-        &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
+        &["E29", "E30", "E31", "E32", "F59", "F60", "F61"],
     ),
+    ("a subquery's DATE or TIMESTAMP in a HAVING", &["DW11"]),
     ("hash", &["E34"]),
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
-            "A22", "A23", "A24", "A30", "A33", "A34", "A35", "A46", "A47", "A51", "S18",
+            "A23", "A24", "A30", "A33", "A34", "A46", "A47", "A51", "S18",
         ],
     ),
     (
         "a MEDIAN of a date, a text or a BOOLEAN, of a constant, of distinct values or over a \
          window; several quantiles in a list, one from the greatest value down, a QUANTILE_DISC of \
-         more than 9 digits, or one beside a key that is a whole number or a STDDEV",
+         more than 9 digits, or one beside a key that is a whole number",
         &[
-            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A767", "A775",
-            "A778",
+            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A775", "DW131",
         ],
     ),
     (
@@ -67,12 +66,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["A632", "A633"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
-    (
-        "a NULL selected, or a constant without FROM",
-        &["T12", "S19", "S255", "J30"],
-    ),
-    ("ROLLUP of a BOOLEAN", &["G49"]),
-    ("DISTINCT ON", &["G26"]),
+    ("a text cast to a BOOLEAN or a DECIMAL", &["DW130", "DC16"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",
         &["MT77", "MT130"],
@@ -88,8 +82,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
-        &["S15", "S16", "S17", "S20"],
+        "USING SAMPLE, * REPLACE and read_parquet",
+        &["S15", "S17", "S20"],
     ),
     ("LIST and STRUCT columns", &["P12", "P13"]),
     (
@@ -99,11 +93,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
     ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
-    (
-        "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
-         besides the above",
-        &["Rb033"],
-    ),
     ("a float cast to text", &["E428"]),
     (
         "a set operation of two types in one column, or of a table's * but by UNION ALL",
@@ -121,6 +110,19 @@ const REFUSED: &[(&str, &[&str])] = &[
     (
         "DuckDB casts text compared with a number to the column's type; WCOL compares neither",
         &["F13", "F90", "F91", "F92"],
+    ),
+    (
+        "a pattern with braces that RE2 reads as text and WCOL's parser does not",
+        &["F44i", "F44j"],
+    ),
+    (
+        "a subquery's TIMESTAMP in nanoseconds, finer than a literal's, which is in microseconds",
+        &["DW5"],
+    ),
+    (
+        "a TIMESTAMPTZ made a TIMESTAMP, or beside one: DuckDB's answer depends on the session's \
+         time zone",
+        &["DW75", "DW76", "CK10"],
     ),
     (
         "a CAST to DOUBLE of a grouped text: the finaliser computes one of numbers alone. TRY_CAST runs",
@@ -390,12 +392,13 @@ fn same_rows(ours: &[Vec<Value>], theirs: &[Vec<Value>], answer: &Answer) -> boo
         return true;
     }
     let estimate = |column: usize| answer.estimates.contains(&column);
-    let exact = |row: &Vec<Value>| -> String {
-        let cells = row
-            .iter()
-            .enumerate()
-            .filter(|(column, _)| !estimate(*column));
-        cells.map(|(_, cell)| cell.to_string() + "\0").collect()
+    let exact = |row: &Vec<Value>| {
+        let cells = row.iter().enumerate();
+        jobs::sort_key(
+            cells
+                .filter(|(column, _)| !estimate(*column))
+                .map(|(_, cell)| cell),
+        )
     };
     let sorted = |rows: &[Vec<Value>]| {
         let mut rows = rows.to_vec();
@@ -621,6 +624,48 @@ fn a_case_file_is_in_the_repository() {
     for case in cases().0 {
         for path in case.tables().iter().flat_map(|(_, paths)| paths) {
             assert!(path.is_file(), "{}: {}", case.id, path.display());
+        }
+    }
+}
+
+/// Rows in any order pair by what their numbers are, not by how each side writes them. Those that
+/// differ still do, and rows in another order are the same only where the order is not checked.
+#[test]
+fn rows_pair_however_their_numbers_are_written() {
+    let rows = |json: &str| -> Vec<Vec<Value>> { serde_json::from_str(json).unwrap() };
+    for (ours, theirs, in_order, in_any) in [
+        ("[[1.0],[2.5]]", "[[1],[2.5]]", true, true),
+        ("[[1],[2.5],[10]]", "[[10],[1],[2.5]]", false, true),
+        ("[[1e16],[12.0]]", "[[10000000000000000],[12]]", true, true),
+        ("[[-0.0],[-5.0]]", "[[0],[-5]]", true, true),
+        (
+            r#"[[2.00,"b"],[2.0,"a"]]"#,
+            r#"[[2,"a"],[2,"b"]]"#,
+            false,
+            true,
+        ),
+        ("[[1],[2]]", "[[1.5],[2]]", false, false),
+        ("[[1.0],[1.0],[10.0]]", "[[1],[10],[10]]", false, false),
+        (r#"[["1"],[2.0]]"#, "[[1],[2]]", false, false),
+        // One past 2^53 is a text, so that its last digit counts.
+        (
+            r#"[["9007199254740993"]]"#,
+            r#"[["9007199254740992"]]"#,
+            false,
+            false,
+        ),
+    ] {
+        for (ordered, same) in [(true, in_order), (false, in_any)] {
+            let answer = format!(r#"{{"id":"","rows":[],"ordered":{ordered}}}"#);
+            let answer: Answer = serde_json::from_str(&answer).unwrap();
+            let by_matrix = same_rows(&rows(ours), &rows(theirs), &answer);
+            let json = |rows: &str| format!(r#"{{"rows":{rows}}}"#);
+            let by_jobs = jobs::same_answer(&json(ours), &json(theirs), ordered);
+            assert_eq!(
+                (by_matrix, by_jobs),
+                (same, same),
+                "{ours} {theirs} {ordered}"
+            );
         }
     }
 }

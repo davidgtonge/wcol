@@ -14,13 +14,14 @@ fn each_layout(texts: &[&[u8]], present: &[u8], mut f: impl FnMut(WcolColumn<'_>
         Some(*end)
     }));
     let lengths: Vec<u32> = texts.iter().map(|text| text.len() as u32).collect();
-    for lengths in [None, Some(&lengths[..])] {
+    let lent = (&offsets[..texts.len()], Some(&lengths[..]));
+    for (offsets, lengths) in [(&offsets[..], None), lent] {
         f(WcolColumn::Utf8 {
             column: 0,
-            offsets: &offsets,
+            offsets,
             lengths,
             bytes: &bytes,
-            nulls: present,
+            present,
         });
     }
     let dictionary = DictEntries::byte_arrays(texts);
@@ -28,7 +29,7 @@ fn each_layout(texts: &[&[u8]], present: &[u8], mut f: impl FnMut(WcolColumn<'_>
     f(WcolColumn::DictId {
         column: 0,
         ids: &ids,
-        nulls: present,
+        present,
         dictionary: DictRef::Shared(&dictionary),
     });
 }
@@ -41,14 +42,11 @@ fn cast(
     selected: Option<&[u32]>,
 ) -> WcolResult<Vec<Option<i64>>> {
     let mut read = ReadNumber::new(to, Some("t".into()), rows)?;
-    let mut nulls = vec![1; rows];
-    let batch = WcolBatch {
-        row_count: rows,
-        dict_scope: 0,
-        columns: &[input],
-    };
-    read.compute(9, input, &batch, selected, &mut nulls)?;
-    let bits: Vec<i64> = match read.view(9, rows, &nulls) {
+    let mut present = vec![1; rows];
+    let columns = [input];
+    let batch = WcolBatch::new(rows, 0, &columns).unwrap();
+    read.compute(9, input, &batch, selected, &mut present)?;
+    let bits: Vec<i64> = match read.view(9, rows, &present) {
         WcolColumn::I64 {
             values: IntValues::I64(values),
             ..
@@ -59,8 +57,8 @@ fn cast(
         } => values.iter().map(|value| value.to_bits() as i64).collect(),
         other => panic!("{other:?}"),
     };
-    let present = |(bits, &null)| (null != 0).then_some(bits);
-    Ok(bits.into_iter().zip(&nulls).map(present).collect())
+    let valued = |(bits, &present)| (present != 0).then_some(bits);
+    Ok(bits.into_iter().zip(&present).map(valued).collect())
 }
 
 #[test]

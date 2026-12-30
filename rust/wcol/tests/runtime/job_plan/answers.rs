@@ -18,7 +18,8 @@ fn rows_graph(sql: &str) -> ExecutionPlan {
         min_bytes_per_node: None,
         hash_reducers: None,
     };
-    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = plan_rows(&request, &[]).unwrap()
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+        plan_rows(&request, &[], None).unwrap()
     else {
         panic!("one graph gives the rows");
     };

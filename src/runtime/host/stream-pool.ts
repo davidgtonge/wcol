@@ -364,7 +364,7 @@ function answerGrowth(pool: Pool): void {
   if (wasm.wcs_sp_spill_complete(handle, granted ? 1 : 0) !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");
 }
 
-/** Rust `encode_grow`: the bytes to keep, those held only while growing, and whether a refusal spills rows. */
+/** A growth's plan as Rust writes it (`ffi/pool/op.rs`): the bytes to keep, those held only while growing, and whether a refusal spills rows. */
 function decodeGrow(plan: Uint8Array): { extraBytes: number; orSpillRows: boolean } {
   if (plan.byteLength !== 17) throw new WcolError("bug", `a growth plan of ${plan.byteLength} bytes, not 17`);
   const view = new DataView(plan.buffer, plan.byteOffset, plan.byteLength);

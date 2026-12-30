@@ -1,9 +1,9 @@
 //! A row's key of a schema: hashing, checking, reading and writing it.
 
-use super::{parts_mask, Schema};
+use super::{parts_mask, KeyKind, Schema};
 use crate::agg;
 use crate::key;
-use crate::pack::{Fixed, Packing, CANONICAL};
+use crate::pack::{Fixed, Packing};
 
 /// The hash of `key`, a row's key of `schema` as its tables store it ([`Schema::packing`]): its
 /// segments' values folded in order ([`key::Fold`]).
@@ -13,8 +13,9 @@ pub fn key_hash(schema: &Schema, key: &[u8]) -> u64 {
 
 /// The hash of `key`, a row's canonical key of `schema` ([`put_key`]): the one it has stored
 /// ([`key_hash`]).
+#[cfg(feature = "test-support")]
 pub fn canonical_key_hash(schema: &Schema, key: &[u8]) -> u64 {
-    fold(schema, &CANONICAL, key, 2).finish()
+    fold(schema, &crate::pack::CANONICAL, key, 2).finish()
 }
 
 /// For pairs, the hash of a row's group, `key` as the tables store it: its key's fold stopped
@@ -78,15 +79,15 @@ pub(crate) fn is_canonical_key(schema: &Schema, key: &[u8]) -> bool {
         let (mut q, mut j) = (0, 0);
         for (bit, part) in parts.enumerate() {
             let null = (mask >> bit) & 1 == 1;
-            let ok = match (schema.is_string(part), schema.is_float(part)) {
-                (true, _) => {
+            let ok = match schema.key_kind(part) {
+                KeyKind::String => {
                     j += 1;
                     !null || layout.string(segment, j - 1).is_empty()
                 }
-                (false, float) => {
+                kind @ (KeyKind::Int | KeyKind::Float) => {
                     let word = layout.numeric(segment, q);
                     q += 1;
-                    match (null, float) {
+                    match (null, kind == KeyKind::Float) {
                         (true, _) => word == 0,
                         (false, true) => agg::canonical(f64::from_bits(word)).to_bits() == word,
                         (false, false) => true,
@@ -154,18 +155,18 @@ pub fn read_key<'k>(schema: &'k Schema, key: &'k [u8]) -> impl Iterator<Item = P
             let (mut q, mut j) = (0, 0);
             parts.enumerate().map(move |(bit, part)| {
                 let null = (mask >> bit) & 1 == 1;
-                match (schema.is_string(part), schema.is_float(part)) {
-                    (true, _) => {
+                match schema.key_kind(part) {
+                    KeyKind::String => {
                         j += 1;
                         match null {
                             true => Part::Null,
                             false => Part::Bytes(layout.string(segment, j - 1)),
                         }
                     }
-                    (false, float) => {
+                    kind @ (KeyKind::Int | KeyKind::Float) => {
                         q += 1;
                         let word = layout.numeric(segment, q - 1);
-                        match (null, float) {
+                        match (null, kind == KeyKind::Float) {
                             (true, _) => Part::Null,
                             (false, true) => Part::Float(f64::from_bits(word)),
                             (false, false) => Part::Int(word as i64),
@@ -227,18 +228,20 @@ pub fn put_key(schema: &Schema, parts: &[Part], key: &mut [u8]) -> Result<usize,
         let mut mask = 0u32;
         let mut q = 0;
         for (bit, p) in range.clone().enumerate() {
-            let word = match (parts[p], schema.is_string(p), schema.is_float(p)) {
-                (Part::Null, string, _) => {
+            let word = match (parts[p], schema.key_kind(p)) {
+                (Part::Null, kind) => {
                     mask |= 1 << bit;
-                    match string {
-                        true => continue,
-                        false => 0,
+                    match kind {
+                        KeyKind::String => continue,
+                        KeyKind::Int | KeyKind::Float => 0,
                     }
                 }
-                (Part::Bytes(_), true, _) => continue,
-                (Part::Int(v), false, false) => v as u64,
-                (Part::Float(v), false, true) => agg::canonical(v).to_bits(),
-                _ => return Err(KeyError::Type(p)),
+                (Part::Bytes(_), KeyKind::String) => continue,
+                (Part::Int(v), KeyKind::Int) => v as u64,
+                (Part::Float(v), KeyKind::Float) => agg::canonical(v).to_bits(),
+                (Part::Int(_) | Part::Float(_) | Part::Bytes(_), _) => {
+                    return Err(KeyError::Type(p))
+                }
             };
             layout.put_numeric(segment, q, word);
             q += 1;

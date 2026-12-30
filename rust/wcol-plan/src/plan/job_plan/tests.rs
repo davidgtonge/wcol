@@ -1,6 +1,8 @@
+use super::wire::encode_job_plan;
 use super::*;
 use crate::plan::execution_graph::ExecutionGraph;
-use crate::plan::job::parse_hints;
+use crate::plan::job::{parse_hints, PlannerHints};
+use crate::plan::physical_plan::join_task_count;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -33,7 +35,7 @@ fn request(job: Job, footers: Vec<Arc<Plan>>, max_nodes: u32) -> PlanRequest {
 }
 
 /// The reducers of a job with `hints` whose host asks for `count` of them.
-fn reducers_of(hints: &str, count: u32) -> WcolResult<Option<u32>> {
+fn reducers_of(hints: &str, count: u32) -> WcolResult<Reducers> {
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT 1 FROM t","output":{"format":"json"}}"#;
     let mut job = job_sources(body).unwrap().0;
     job.hints = parse_hints(&serde_json::from_str(hints).unwrap())?;
@@ -42,7 +44,7 @@ fn reducers_of(hints: &str, count: u32) -> WcolResult<Option<u32>> {
         ..request(job, Vec::new(), 1)
     };
     let config = job_config(&host)?;
-    Ok(config.hash_aggregate.reducers.map(FixedReducers::get))
+    Ok(config.hash_aggregate.reducers)
 }
 
 fn spill_after(body: &str) -> bool {
@@ -84,40 +86,35 @@ fn a_hosts_own_files_have_no_location() {
     );
 }
 
-/// A host's zero bytes per node is refused, whether the wire or a caller hands it over; before a
-/// hash-reducer override the wire's zero leaves it out.
+/// A host's zero bytes per node is refused of a caller; on the wire a zero leaves its field out.
 #[test]
-fn zero_bytes_per_node_is_refused_unless_the_wire_omits_it() {
+fn zero_bytes_per_node_is_refused_but_of_the_wire_that_omits_it() {
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT 1 FROM t","output":{"format":"json"}}"#;
     let (job, _) = job_sources(body).unwrap();
-    let refused = |planned: WcolResult<()>| {
-        let error = planned.unwrap_err();
-        assert_eq!(error.class(), ErrorClass::BadInput);
-        assert_eq!(error.as_str(), "min_bytes_per_node must be at least 1");
-    };
     let zero = PlanRequest {
         min_bytes_per_node: Some(0),
         ..request(job, Vec::new(), 4)
     };
-    refused(plan_next(&zero, &[]).map(drop));
+    let error = plan_next(&zero, &[]).map(drop).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::BadInput);
+    assert_eq!(error.as_str(), "min_bytes_per_node must be at least 1");
 
     // No steps; 4 nodes, 1024 rows a batch, the job; no footers, Iceberg tables or append.
-    let mut request = [0u32, 4, 1024, body.len() as u32]
+    let mut wire = [0u32, 4, 1024, body.len() as u32]
         .map(u32::to_le_bytes)
         .concat();
-    request.extend_from_slice(body.as_bytes());
-    request.extend_from_slice(&[0; 12]);
-    let with = |trailer: &[u32]| {
-        let trailer = trailer.iter().flat_map(|field| field.to_le_bytes());
-        let request: Vec<u8> = request.iter().copied().chain(trailer).collect();
-        plan_job_wire(&request).map(drop)
+    wire.extend_from_slice(body.as_bytes());
+    wire.extend_from_slice(&[0; 12]);
+    let planned = |last: [u32; 4]| {
+        let wire = [&wire[..], &last.map(u32::to_le_bytes).concat()].concat();
+        plan_job_wire(&wire).map(drop).unwrap_err()
     };
-    refused(with(&[0]));
-    let omitted = with(&[0, 2]).unwrap_err();
-    assert_eq!(
-        omitted.as_str(),
-        "fewer files than the job has source objects"
-    );
+    let no_files = "fewer files than the job has source objects";
+    assert_eq!(planned([0, 0, 0, 0]).as_str(), no_files);
+    // The last three are the reducers the host fixes, those it prefers and the most it runs.
+    let odd = "hash reducer override must be a power of two";
+    assert_eq!(planned([0, 3, 0, 5]).as_str(), odd);
+    assert_eq!(planned([0, 0, 3, 5]).as_str(), odd);
 }
 
 #[test]
@@ -163,10 +160,33 @@ fn a_reducer_count_no_exchange_takes_is_bad_input_from_the_request_or_the_host()
     }
     for count in [1, 2, 128] {
         let fixed = hinted(&format!(r#"{{"hashReducers":{count}}}"#)).unwrap();
-        assert_eq!(fixed.reducers.map(FixedReducers::get), Some(count));
+        assert_eq!(fixed.reducers, Reducers::fixed(count).unwrap());
     }
     // The host's count is the job's, where both give one.
-    assert_eq!(reducers_of(r#"{"hashReducers":2}"#, 8).unwrap(), Some(8));
+    let host = reducers_of(r#"{"hashReducers":2}"#, 8).unwrap();
+    assert_eq!(host, Reducers::fixed(8).unwrap());
+}
+
+/// What a host prefers gives way to a count the job fixes, and is not the job's to say.
+#[test]
+fn a_hosts_preferred_reducers_are_no_field_of_a_job() {
+    let preferred = |body: &str| {
+        let hints = PlannerHints {
+            preferred_reducers: Some(64),
+            ..parse_hints(&serde_json::from_str(body).unwrap()).unwrap()
+        };
+        let mut config = PhysicalPlannerConfig::default();
+        apply_planner_hints(&mut config, &hints).unwrap();
+        config.hash_aggregate.reducers
+    };
+    assert_eq!(preferred("{}"), Reducers::preferred(64).unwrap());
+    let fixed = preferred(r#"{"hashReducers":2}"#);
+    assert_eq!(fixed, Reducers::fixed(2).unwrap());
+    let said = hinted(r#"{"preferredReducers":64,"hostReducers":2}"#).unwrap();
+    assert_eq!(
+        (said.reducers, said.host_reducers),
+        (Reducers::Planned, u32::MAX)
+    );
 }
 
 #[test]
@@ -177,6 +197,38 @@ fn a_native_host_sizes_its_reducers_tables_unless_the_job_fixes_their_target() {
     assert_eq!(target(r#"{"host":"native"}"#), SpillTarget::HostShare);
     let fixed = r#"{"host":"native","targetGroupBytes":2048}"#;
     assert_eq!(target(fixed), SpillTarget::Bytes(2048));
+}
+
+#[test]
+fn a_native_host_gathers_fewer_groups_whatever_its_tables_hold() {
+    let gathered = |body: &str| hinted(body).unwrap().gather_bytes >> 20;
+    assert_eq!(gathered(r#"{"sql":"SELECT 1"}"#), 64);
+    assert_eq!(gathered(r#"{"targetGroupBytes":2048}"#), 64);
+    assert_eq!(gathered(r#"{"targetGroupBytes":268435456}"#), 256);
+    assert_eq!(gathered(r#"{"host":"native"}"#), 8);
+    let fixed = r#"{"host":"native","targetGroupBytes":268435456}"#;
+    assert_eq!(gathered(fixed), 8);
+}
+
+/// One join of 16 million rows has a task for each of the threads its host says it has. Where a
+/// host says nothing, it is planned as on one thread.
+#[test]
+fn a_join_has_tasks_for_the_threads_its_host_says_it_has() {
+    let tasks = |threads| {
+        let mut config = PhysicalPlannerConfig::default();
+        let hints = PlannerHints {
+            threads,
+            ..PlannerHints::native(None)
+        };
+        apply_planner_hints(&mut config, &hints).unwrap();
+        join_task_count(0, 16 << 20, &config.hash_aggregate)
+    };
+    assert_eq!([None, Some(1), Some(4), Some(8)].map(tasks), [2, 2, 4, 8]);
+    // Workers and the browser plan from a job's body, which has no threads.
+    assert_eq!(
+        hinted(r#"{"threads":8}"#).unwrap().join_tasks_for_speed,
+        None
+    );
 }
 
 #[test]
@@ -231,14 +283,13 @@ fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
         row_groups: Vec::new(),
         deleted: Vec::new(),
         chunks: Vec::new(),
-        min_bytes: Vec::new(),
-        max_bytes: Vec::new(),
+        split_hints: Vec::new(),
     };
     let host = request(job_sources(body).unwrap().0, vec![Arc::new(footer)], 1);
     let typed = answer_types(&host, &[]).unwrap_err();
     assert_eq!(typed.class(), ErrorClass::Refused);
     assert!(typed.as_str().ends_with(" at 7"), "{typed}");
-    assert_eq!(Some(typed), plan_rows(&host, &[]).err());
+    assert_eq!(Some(typed), plan_rows(&host, &[], None).err());
 }
 
 /// The fetches of the limits `plan`'s root runs.
@@ -366,16 +417,22 @@ fn a_damaged_footer_is_named_once() {
     }
 }
 
+/// The footer of the matrix's file `name`.
+fn fixture(name: &str) -> Arc<Plan> {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/features");
+    let path = std::path::Path::new(folder).join(name);
+    Arc::new(wcol_parquet::open_plan(&path).unwrap().1)
+}
+
+fn tiny() -> Arc<Plan> {
+    fixture("tiny.parquet")
+}
+
 /// A host that keeps a table's statistics gets the plan of one that does not, whatever types the
 /// job gives its columns, and is refused where they are of other files than the job's.
 #[test]
 fn kept_statistics_plan_as_derived_ones_do() {
-    let fixture = |name: &str| {
-        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/features");
-        let path = std::path::Path::new(folder).join(name);
-        Arc::new(wcol_parquet::open_plan(&path).unwrap().1)
-    };
-    let footer = fixture("tiny.parquet");
+    let footer = tiny();
     let file = |footer: &Arc<Plan>| TableFile::Parquet(footer.clone());
     let files = [file(&footer), file(&footer)];
     // As many, the second not the job's.
@@ -418,6 +475,77 @@ fn kept_statistics_plan_as_derived_ones_do() {
     }
 }
 
+/// A step's result that no graph of the job reads is the host's mistake, for a join and one row as
+/// for a table.
+#[test]
+fn a_result_of_more_steps_than_a_job_has_is_a_bug() {
+    for sql in [
+        "SELECT a.n FROM t a JOIN t b ON a.id = b.id",
+        "SELECT (SELECT COUNT(*) FROM t) AS counted",
+    ] {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}}}"#
+        );
+        let host = request(job_sources(&body).unwrap().0, vec![tiny()], 1);
+        assert!(plan_next(&host, &[]).is_ok(), "{sql}");
+        let error = plan_next(&host, &[&[]]).map(drop).unwrap_err();
+        assert_eq!(
+            (error.class(), error.as_str()),
+            (ErrorClass::Bug, "more step results than the job has steps"),
+            "{sql}"
+        );
+    }
+}
+
+/// Only a table of Parquet has several files: another's rows would be left out of the answer.
+#[cfg(feature = "native")]
+#[test]
+fn a_table_of_several_files_is_all_parquet() {
+    use crate::plan::held::HeldFile;
+    let held = TableFile::Held(Arc::new(HeldFile::new(Vec::new(), vec![3])));
+    let body = r#"{"sources":{"t":{"keys":["http://x/1.parquet","http://x/2.parquet"]}},"sql":"SELECT COUNT(*) FROM t","output":{"format":"json"}}"#;
+    let host = PlanRequest {
+        files: vec![TableFile::Parquet(tiny()), held],
+        ..request(job_sources(body).unwrap().0, Vec::new(), 1)
+    };
+    let error = plan_next(&host, &[]).map(drop).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (
+            ErrorClass::Refused,
+            "table t has several files: a table in memory has one"
+        )
+    );
+}
+
+/// Footers count the rows an Iceberg table has deleted, so a host that keeps what they say of one
+/// has made a mistake.
+#[cfg(feature = "iceberg")]
+#[test]
+fn footers_statistics_are_none_of_an_iceberg_table() {
+    use crate::plan::iceberg_table::IcebergTable;
+    let body = r#"{"sources":{"t":{"iceberg":{"catalog":"c","namespace":"db","table":"t"}}},"sql":"SELECT COUNT(*) FROM t","output":{"format":"json"}}"#;
+    let files = [TableFile::Parquet(tiny())];
+    let host = PlanRequest {
+        iceberg: vec![IcebergTable {
+            columns: Vec::new(),
+            files: 1,
+            deleted: vec![vec![0]],
+            partitioned: Vec::new(),
+        }],
+        statistics: vec![table_statistics("t", &files)],
+        ..request(job_sources(body).unwrap().0, vec![tiny()], 1)
+    };
+    let error = plan_next(&host, &[]).map(drop).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (
+            ErrorClass::Bug,
+            "statistics of footers for the Iceberg table t"
+        )
+    );
+}
+
 /// An answer's columns are those of its one graph, whether it runs as that or as two.
 #[cfg(feature = "native")]
 #[test]
@@ -443,7 +571,7 @@ fn an_answers_columns_are_its_one_graphs() {
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"fingerprintRows":1,"output":{{"format":"json","rowCap":0}}}}"#
         );
         let host = request(job_sources(&body).unwrap().0, vec![footer.clone()], 2);
-        let first = plan_rows(&host, &[]).unwrap();
+        let first = plan_rows(&host, &[], None).unwrap();
         assert!(
             matches!(first, JobPlan::Json(stage, _) if stage == runs_as),
             "{sql}"

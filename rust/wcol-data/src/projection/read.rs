@@ -1,5 +1,6 @@
 //! Reading a projection body.
 
+use super::write::header_len;
 use super::{
     PROJ_KIND_DICT_ID, PROJ_KIND_F64, PROJ_KIND_I64, PROJ_KIND_UTF8, PROJ_MAGIC,
     PROJ_NULL_ALL_VALID, PROJ_NULL_BITMAP,
@@ -30,66 +31,61 @@ pub fn decode_projection(
     let Some(entries) = entries.get(..col_count) else {
         return Err(WcolError::from("truncated projection header"));
     };
+    // Its columns' sections follow one another to its end, as they were written, so what it
+    // decodes to is bounded by its length ([`crate::DECODED_PER_FRAME_BYTE`]): entries that
+    // named one section would each decode it.
+    let mut rest = &body[header_len(col_count)..];
     let mut columns = Vec::with_capacity(col_count);
-    for &[c0, c1, c2, c3, kind, value_width, null_encoding, _, o0, o1, o2, o3, l0, l1, l2, l3] in
-        entries
-    {
-        let col_id = u32::from_le_bytes([c0, c1, c2, c3]);
+    for &[c0, c1, c2, c3, kind, width, encoding, _, o0, o1, o2, o3, l0, l1, l2, l3] in entries {
+        let column = u32::from_le_bytes([c0, c1, c2, c3]);
         let offset = u32::from_le_bytes([o0, o1, o2, o3]) as usize;
-        let section_len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
-        if offset
-            .checked_add(section_len)
-            .is_none_or(|end| end > body.len())
-        {
-            return Err(WcolError::from("truncated projection column"));
+        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+        if offset != body.len() - rest.len() {
+            return Err("a projection column that does not follow the one before".into());
         }
-
-        if kind == PROJ_KIND_UTF8 {
-            let (offsets, bytes, nulls) =
-                decode_utf8_column(body, offset, section_len, null_encoding, rows)?;
-            columns.push(OwnedColumn::utf8(col_id, offsets, bytes, nulls));
-            continue;
-        }
-        let vw = value_width;
-        let width_ok = match kind {
-            PROJ_KIND_I64 => matches!(vw, 1 | 2 | 4 | 8),
-            PROJ_KIND_F64 => vw == 8,
-            PROJ_KIND_DICT_ID => matches!(vw, 1 | 2 | 4),
-            _ => return Err(WcolError::from("unsupported projection column kind")),
-        };
-        if !width_ok {
-            return Err(WcolError::from("invalid projection value width"));
-        }
-
-        let values_bytes = rows
-            .checked_mul(vw as usize)
-            .ok_or("projection section too small")?;
-        if section_len < values_bytes {
-            return Err(WcolError::from("projection section too small"));
-        }
-        let raw = &body[offset..offset + values_bytes];
-        let null_raw = &body[offset + values_bytes..offset + section_len];
-
-        match kind {
-            PROJ_KIND_I64 => {
-                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                columns.push(OwnedColumn::i64(col_id, read_ints(raw, vw), nulls));
+        let (section, after) = rest
+            .split_at_checked(len)
+            .ok_or("truncated projection column")?;
+        rest = after;
+        // The values of a section of numbers, `width` bytes a row, and its rows' presence.
+        let numbers = |widths: &[u8]| {
+            if !widths.contains(&width) {
+                return Err(WcolError::from("invalid projection value width"));
             }
-            PROJ_KIND_DICT_ID => {
-                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                let (ids, dictionary) = (read_dict_ids(raw, vw), dictionary(col_id)?);
-                check_ids(&ids, &nulls, dictionary.as_entries().len())?;
-                columns.push(OwnedColumn::dict_id(col_id, ids, nulls, dictionary));
+            let (values, present) = rows
+                .checked_mul(width.into())
+                .and_then(|len| section.split_at_checked(len))
+                .ok_or("projection section too small")?;
+            Ok((values, decode_present(present, encoding, rows)?))
+        };
+        columns.push(match kind {
+            PROJ_KIND_I64 => {
+                let (values, present) = numbers(&[1, 2, 4, 8])?;
+                OwnedColumn::i64(column, read_ints(values, width), present)
             }
             PROJ_KIND_F64 => {
-                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                let values = read_each(raw, f64::from_le_bytes);
-                columns.push(OwnedColumn::f64(col_id, values, nulls));
+                let (values, present) = numbers(&[8])?;
+                OwnedColumn::f64(column, read_each(values, f64::from_le_bytes), present)
             }
-            _ => return Err(WcolError::from("unsupported projection column kind")),
-        }
+            PROJ_KIND_DICT_ID => {
+                let (values, present) = numbers(&[1, 2, 4])?;
+                let (ids, dictionary) = (read_dict_ids(values, width), dictionary(column)?);
+                check_ids(&ids, &present, dictionary.as_entries().len())?;
+                OwnedColumn::dict_id(column, ids, present, dictionary)
+            }
+            PROJ_KIND_UTF8 => {
+                let (offsets, bytes, present) = decode_text(section, encoding, rows)?;
+                OwnedColumn::utf8(column, offsets, bytes, present)
+            }
+            _ => return Err("unsupported projection column kind".into()),
+        });
     }
-    // A body without columns has no rows to keep.
+    if !rest.is_empty() {
+        return Err("a projection body past its last column".into());
+    }
+    if columns.is_empty() && rows > 0 {
+        return Err("a projection body of rows without columns".into());
+    }
     OwnedWcolBatch::of_columns(columns)
 }
 
@@ -113,9 +109,9 @@ fn read_dict_ids(raw: &[u8], width: u8) -> Vec<u32> {
 
 /// Whether each present row's id has one of `entries`, as [`WcolColumn::DictId`] says it does:
 /// the rows come from another worker. A NULL row's id may be anything.
-fn check_ids(ids: &[u32], nulls: &[u8], entries: usize) -> WcolResult<()> {
+fn check_ids(ids: &[u32], present: &[u8], entries: usize) -> WcolResult<()> {
     let past = |&(&id, &present): &(&u32, &u8)| present != 0 && id as usize >= entries;
-    match ids.iter().zip(nulls).find(past) {
+    match ids.iter().zip(present).find(past) {
         None => Ok(()),
         Some((id, _)) => {
             Err(format!("dictionary id {id} past its dictionary's {entries} entries").into())
@@ -139,68 +135,47 @@ fn take_word(bytes: &[u8]) -> Option<(u32, &[u8])> {
     Some((u32::from_le_bytes(*word), rest))
 }
 
-/// A text section's offsets, bytes and nulls.
-fn decode_utf8_column(
-    body: &[u8],
-    offset: usize,
-    section_len: usize,
-    null_encoding: u8,
+/// A text section's offsets, bytes and presence.
+fn decode_text(
+    section: &[u8],
+    encoding: u8,
     rows: usize,
 ) -> WcolResult<(Vec<u32>, Vec<u8>, Vec<u8>)> {
-    let offsets_bytes = rows
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or("utf8 offsets overflow")?;
-    let header = 4usize
-        .checked_add(offsets_bytes)
-        .ok_or("utf8 section overflow")?;
-    if section_len < header {
-        return Err(WcolError::from("utf8 section too small"));
+    let short = "utf8 section too small";
+    let offsets_len = rows.checked_add(1).and_then(|count| count.checked_mul(4));
+    let offsets_len = offsets_len.ok_or("utf8 offsets overflow")?;
+    let (len, rest) = take_word(section).ok_or(short)?;
+    let (offsets, rest) = rest.split_at_checked(offsets_len).ok_or(short)?;
+    let (bytes, present) = rest.split_at_checked(len as usize).ok_or(short)?;
+    let offsets = read_each(offsets, u32::from_le_bytes);
+    if offsets[0] != 0 || offsets[rows] != len {
+        return Err("utf8 offsets do not cover the byte section".into());
     }
-    let Some((byte_len, _)) = take_word(&body[offset..]) else {
-        return Err(WcolError::from("utf8 section too small"));
-    };
-    let byte_len = byte_len as usize;
-    let values_bytes = header
-        .checked_add(byte_len)
-        .ok_or("utf8 section overflow")?;
-    if section_len < values_bytes {
-        return Err(WcolError::from("utf8 section too small"));
+    // Every pair, without a branch, so that they are compared in vector lanes.
+    let pairs = offsets.windows(2);
+    if !pairs.fold(true, |ascend, pair| ascend & (pair[0] <= pair[1])) {
+        return Err("utf8 offsets are not monotonic".into());
     }
-    let offsets = read_each(&body[offset + 4..offset + header], u32::from_le_bytes);
-    if offsets[0] != 0 || offsets[rows] as usize != byte_len {
-        return Err(WcolError::from(
-            "utf8 offsets do not cover the byte section",
-        ));
-    }
-    for pair in offsets.windows(2) {
-        if pair[1] < pair[0] {
-            return Err(WcolError::from("utf8 offsets are not monotonic"));
-        }
-    }
-    let bytes_at = offset + header;
-    let bytes = body[bytes_at..bytes_at + byte_len].to_vec();
-    let null_raw = &body[offset + values_bytes..offset + section_len];
-    let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-    Ok((offsets, bytes, nulls))
+    let present = decode_present(present, encoding, rows)?;
+    Ok((offsets, bytes.to_vec(), present))
 }
 
-fn decode_nulls(null_raw: &[u8], null_encoding: u8, rows: usize) -> WcolResult<Vec<u8>> {
-    match null_encoding {
-        PROJ_NULL_ALL_VALID => Ok(vec![1u8; rows]),
-        PROJ_NULL_BITMAP => {
-            let need = rows.div_ceil(8);
-            if null_raw.len() < need {
-                return Err(WcolError::from("projection null bitmap truncated"));
-            }
+/// Whether each of `rows` rows is present, as `raw`, those rows' and no more, says.
+fn decode_present(raw: &[u8], encoding: u8, rows: usize) -> WcolResult<Vec<u8>> {
+    match encoding {
+        PROJ_NULL_ALL_VALID if raw.is_empty() => Ok(vec![1; rows]),
+        PROJ_NULL_BITMAP if raw.len() == rows.div_ceil(8) => {
             let mut out = vec![0; rows];
-            for (rows, &byte) in out.chunks_mut(8).zip(null_raw) {
+            for (rows, &byte) in out.chunks_mut(8).zip(raw) {
                 for (bit, present) in rows.iter_mut().enumerate() {
                     *present = (byte >> bit) & 1;
                 }
             }
             Ok(out)
         }
-        _ => Err(WcolError::from("unsupported null encoding")),
+        PROJ_NULL_ALL_VALID | PROJ_NULL_BITMAP => {
+            Err("projection nulls of another length than their rows".into())
+        }
+        _ => Err("unsupported null encoding".into()),
     }
 }

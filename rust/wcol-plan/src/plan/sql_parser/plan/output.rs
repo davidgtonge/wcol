@@ -1,28 +1,31 @@
 //! A query's result columns, and their names.
 
 use super::columns::find_column;
-use super::{window, Column, Columns, OutputItem, OutputSource};
+use super::scaled::Groups;
+use super::{window, Column, Columns, NumberKind, OutputItem, OutputSource};
 use crate::plan::sql_parser::{
     AggFn, BinOp, Expr, Fraction, Function, Ident, Quantile, QuantileAs, QuantileOf, SelectItem,
 };
 use std::ops::Range;
+use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types;
 
-/// An aggregate query's result columns, each the key or value `sources` gives a SELECT item
-/// and how it prints, named as `written` names it.
+/// An aggregate query's result columns, each the key or value of `groups` that `sources` gives a
+/// SELECT item, named as `written` names it.
 pub(super) fn group_items(
     select: &[SelectItem<'_>],
     written: &[SelectItem<'_>],
-    sources: Vec<(OutputSource, Print)>,
+    sources: &[OutputSource],
+    groups: &Groups,
     cols: &Columns<'_, '_>,
 ) -> Vec<OutputItem> {
     (select.iter().zip(written).zip(sources))
-        .map(|((item, written), (source, print))| OutputItem {
+        .map(|((item, written), &source)| OutputItem {
             name: item_name(written, cols.table),
             source,
-            print,
-            number: cols.number_kind(&item.expr),
+            print: groups.print(source, cols),
+            number: number(&item.expr, groups.column(source), cols),
         })
         .collect()
 }
@@ -45,20 +48,28 @@ pub(super) fn row_items(
                     name: column.name.to_string(),
                     source: OutputSource::Column(id),
                     print: column.print,
-                    number: cols.held_as(id),
+                    number: (column.kind != ColumnKind::Text).then(|| cols.held_as(id)),
                 }
             }));
             continue;
         }
         let id = picked.start;
+        let column = window::column(id, windows);
         out.push(OutputItem {
             name: item_name(written, cols.table),
             source: OutputSource::Column(id),
-            print: window::print(id, windows, cols),
-            number: cols.number_kind(&item.expr),
+            print: column.map_or(Print::Plain, |id| cols.print(id)),
+            number: number(&item.expr, column, cols),
         });
     }
     out
+}
+
+/// What DuckDB computes `expr` as, whose values are of the type of `column`'s, if of a column's:
+/// `None` of a text. A number a query writes is one, though a column may hold its digits.
+fn number(expr: &Expr<'_>, column: Option<u32>, cols: &Columns<'_, '_>) -> Option<NumberKind> {
+    let text = column.is_some_and(|id| cols.kind(id) == Some(ColumnKind::Text));
+    (matches!(expr, Expr::Number(_)) || !text).then(|| cols.number_kind(expr))
 }
 
 /// The name of the result column `item`: its alias, or its expression's name.
@@ -78,6 +89,22 @@ fn item_name(item: &SelectItem<'_>, columns: &[Column<'_>]) -> String {
             .to_string(),
         (None, expr) => output_name(expr),
     }
+}
+
+/// `arg`, an aggregate's argument, as the query wrote it: without its FILTER, which the parser
+/// writes as a `CASE` that has no name.
+pub(in crate::plan::sql_parser) fn unfiltered<'e, 'a>(mut arg: &'e Expr<'a>) -> &'e Expr<'a> {
+    while let Expr::Case {
+        branches,
+        otherwise: None,
+    } = arg
+    {
+        let [(_, value)] = branches.as_slice() else {
+            break;
+        };
+        arg = value;
+    }
+    arg
 }
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,
@@ -106,8 +133,10 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
                 AggFn::Avg => "avg",
                 AggFn::Min => "min",
                 AggFn::Max => "max",
+                AggFn::AnyValue => "any_value",
                 AggFn::ApproxDistinct => "approx_count_distinct",
                 AggFn::Spread(spread) => spread.name,
+                AggFn::Truths(truths) => truths.name,
                 AggFn::Quantile(quantile) => return quantile_name(*quantile, &output_name(arg)),
             };
             let distinct = if *distinct { "DISTINCT " } else { "" };
@@ -116,6 +145,10 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Window(window) => window::window_name(window),
         Expr::Binary { op, left, right } => {
             let op = match op {
+                BinOp::Neg if matches!(**right, Expr::Int(_) | Expr::Number(_)) => {
+                    return format!("-{}", output_name(right))
+                }
+                BinOp::Neg => return format!("(-({}))", output_name(right)),
                 BinOp::Pair => return format!("{}, {}", output_name(left), output_name(right)),
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
@@ -137,11 +170,17 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
             args,
         } => {
             let args: Vec<String> = args.iter().map(output_name).collect();
+            let nulls = match function {
+                Some(Function::FirstPresent | Function::LastPresent) => " IGNORE NULLS",
+                _ => "",
+            };
             let name = match function {
                 Some(Function::Grouping) => "GROUPING".to_string(),
+                // A word of DuckDB's.
+                None if name.0.eq_ignore_ascii_case("range") => "\"range\"".to_string(),
                 _ => name.0.to_ascii_lowercase(),
             };
-            format!("{name}({})", args.join(", "))
+            format!("{name}({}{nulls})", args.join(", "))
         }
         _ => "?column?".to_string(),
     }

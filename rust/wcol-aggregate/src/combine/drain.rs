@@ -1,7 +1,7 @@
 //! Draining a combiner: a flush's groups, or forwarded rows, written a frame at a time.
 
 use super::{keyed, CombineError, Combiner, Common, Forwarded, Local, Mode};
-use crate::frame::{self, Label, RawRows};
+use crate::frame::{self, Label, RawRows, RawSizes};
 use crate::pack::Packing;
 use crate::partitions;
 use crate::stream::HEADER_BYTES;
@@ -274,7 +274,7 @@ impl Forward {
         let keyed = keyed(schema, rows);
         let open = match self.open[p] {
             Some(open) => {
-                let head = &out[frame::raw_parts(schema, open.room)[3]..];
+                let head = &out[frame::raw_parts(schema, open.room).inputs..];
                 if !c.shape.joins(head, rows.inputs) {
                     return Ok((0, self.closed(c, out, partition)?));
                 }
@@ -290,11 +290,14 @@ impl Forward {
                         lens.sum::<usize>().div_ceil(ids.len().max(1)).max(first)
                     }
                 };
-                let (head, row) = (c.shape.head_bytes(rows.inputs.len()), c.shape.row_bytes());
+                let sizes = RawSizes {
+                    head: c.shape.head_bytes(rows.inputs.len()),
+                    inputs: c.shape.row_bytes(),
+                    key: key_len,
+                };
                 let payload = c.config.frame_bytes - HEADER_BYTES;
-                let room =
-                    frame::raw_room(schema, payload, head, row, key_len).ok_or_else(no_room)?;
-                let inputs = frame::raw_parts(schema, room)[3];
+                let room = frame::raw_room(schema, payload, sizes).ok_or_else(no_room)?;
+                let inputs = frame::raw_parts(schema, room).inputs;
                 c.shape.put_head(&mut out[inputs..], rows.inputs);
                 Open {
                     room,
@@ -311,7 +314,7 @@ impl Forward {
             return Err(no_room());
         }
         let n = held.rows - open.held.rows;
-        let inputs = frame::raw_parts(schema, open.room)[3];
+        let inputs = frame::raw_parts(schema, open.room).inputs;
         let (cap, at) = (open.room.rows, open.held.rows);
         let section = &mut out[inputs..];
         c.shape.put_rows(section, cap, at, rows.inputs, &ids[..n]);

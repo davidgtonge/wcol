@@ -94,7 +94,7 @@ pub(in crate::plan::sql_parser) fn unit(name: &str) -> Option<(i64, i64, i64)> {
 
 /// What `expr` writes, if it is a text cast to an INTERVAL: `None` within where WCOL cannot
 /// read the text.
-fn written(expr: &Expr<'_>) -> Option<Option<Interval>> {
+pub(in crate::plan::sql_parser) fn written(expr: &Expr<'_>) -> Option<Option<Interval>> {
     match expr {
         Expr::Cast { expr, to } if to.kind == CastKind::Interval => Some(match expr.as_ref() {
             Expr::Str(text) => Interval::read(text),
@@ -131,7 +131,7 @@ pub(in crate::plan::sql_parser) fn moved<'e, 'a>(
     match (op, read(left), read(right)) {
         (BinOp::Add, None, Some(by)) => Some((left, by)),
         (BinOp::Add, Some(by), None) => Some((right, by)),
-        (BinOp::Sub, None, Some(by)) => Some((left, by.negated()?)),
+        (BinOp::Sub | BinOp::Neg, None, Some(by)) => Some((left, by.negated()?)),
         _ => None,
     }
 }

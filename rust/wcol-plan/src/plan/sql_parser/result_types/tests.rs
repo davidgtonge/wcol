@@ -60,6 +60,21 @@ fn a_column_keeps_its_type_and_a_star_gives_them_all() {
 }
 
 #[test]
+fn a_condition_is_a_boolean() {
+    for value in [
+        "small > 1",
+        "small IS NULL",
+        "NOT flag",
+        "contains(strftime(day, '%Y'), '2')",
+        "strftime(day, '%Y') ILIKE 'x'",
+        "CAST(small AS BOOLEAN)",
+        "TRUE",
+    ] {
+        assert_eq!(of(value), Boolean, "{value}");
+    }
+}
+
+#[test]
 fn a_written_time_is_a_text() {
     assert_eq!(of("strftime(day, '%Y')"), Text);
 }
@@ -140,6 +155,7 @@ fn a_window_is_typed_as_its_function() {
         ("LAG(flag) OVER (ORDER BY big)", Boolean),
         ("LEAD(at, 2) OVER (ORDER BY big)", AT),
         ("FIRST_VALUE(price) OVER (ORDER BY big)", PRICE),
+        ("LAST_VALUE(price IGNORE NULLS) OVER (ORDER BY big)", PRICE),
         ("AVG(small) OVER ()", Float64),
     ] {
         assert_eq!(of(value), ty, "{value}");
@@ -149,7 +165,7 @@ fn a_window_is_typed_as_its_function() {
 #[test]
 fn an_expression_is_typed_by_its_parts() {
     let day = Timestamp {
-        unit: TimeUnit::Seconds,
+        unit: TimeUnit::Micros,
         utc: false,
     };
     for (value, ty) in [
@@ -177,6 +193,7 @@ fn an_expression_is_typed_by_its_parts() {
         ("POSITION('a' IN name)", Int53),
         ("UPPER(name)", Text),
         ("UPPER(raw)", Text),
+        ("MD5(name)", Text),
         ("CONCAT(name, small)", Text),
         ("EXTRACT(YEAR FROM day)", Int53),
         ("YEAR(day)", Int53),
@@ -186,6 +203,7 @@ fn an_expression_is_typed_by_its_parts() {
         ("DATE_TRUNC('hour', at)", AT),
         ("DATE_TRUNC('minute', toDateTime(big))", Int64),
         ("DATE_DIFF('day', day, day)", Int53),
+        ("DATE_DIFF('millisecond', day, day)", Int64),
         ("ABS(small)", Int53),
         ("ABS(big)", Int64),
         ("SIGN(x)", Int32),
@@ -276,6 +294,7 @@ fn planned() -> Vec<Column<'static>> {
         },
         print: ty.print(),
         side: None,
+        read: true,
     };
     columns().into_iter().map(column).collect()
 }
@@ -360,5 +379,24 @@ fn a_subquerys_decimal_is_typed_as_it_is_planned() {
             (print, print),
             "{value}"
         );
+    }
+}
+
+#[test]
+fn a_date_and_a_number_of_days_is_a_date() {
+    for date in ["day + 1", "7 + day", "MAX(day) - 1", "day - 1 + 2"] {
+        assert_eq!(of(date), Date, "{date}");
+    }
+}
+
+/// DuckDB's BIGINT, of days that are far within 2^53.
+#[test]
+fn the_days_between_two_dates_are_a_number() {
+    for days in [
+        "day - day",
+        "MAX(day) - DATE '2024-01-01'",
+        "'2024-01-01' - day + 1",
+    ] {
+        assert_eq!(of(days), Int53, "{days}");
     }
 }

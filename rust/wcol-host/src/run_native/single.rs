@@ -15,7 +15,7 @@ use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{BadTransition, Idle, Passed, Taken};
 use super::spill::Grown;
-use super::table::Started;
+use super::table::{ReadyPlace, Started};
 use super::task::{ended, waiting, Host, Slot, Submitted, Table};
 use wcol_data::error::WcolResult;
 
@@ -60,7 +60,7 @@ pub(super) fn run<W: Write>(
     };
     loop {
         sched.deliver_due()?;
-        let Some(index) = sched.next_ready() else {
+        let Some(place) = sched.next_ready() else {
             let table = &mut sched.table;
             match table.idle(sched.pending.len(), 0) {
                 Idle::Done => {
@@ -81,7 +81,7 @@ pub(super) fn run<W: Write>(
             continue;
         };
         sched.clock += 1;
-        let Some(Started { at, task, room }) = sched.table.start(index)? else {
+        let Some(Started { at, task, room }) = sched.table.start(place)? else {
             continue;
         };
         let mut task = match task {
@@ -96,8 +96,7 @@ pub(super) fn run<W: Write>(
             if sched.cancelled() {
                 return Err(NativeError::Cancelled);
             }
-            let finished = ran?;
-            match sched.table.passed(at, task, finished)?.0 {
+            match sched.table.passed(at, task, ran?)?.0 {
                 Passed::Again(again) => task = again,
                 Passed::Parked => break,
                 Passed::End(task) => {
@@ -131,13 +130,13 @@ struct Pending {
 }
 
 impl<W> Sched<'_, W> {
-    /// Where in the ready queue the task to run next is.
-    fn next_ready(&mut self) -> Option<usize> {
+    /// Where the ready task to run next is.
+    fn next_ready(&mut self) -> Option<ReadyPlace> {
         let ready = self.table.ready();
         match &mut self.pick {
             _ if ready.is_empty() => None,
             None => earliest_tier(ready, &self.tiers),
-            Some(rng) => Some(rng.below(ready.len() as u64) as usize),
+            Some(rng) => Some(ReadyPlace(rng.below(ready.len() as u64) as usize)),
         }
     }
 
@@ -219,6 +218,7 @@ impl<W> Host for Sched<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::super::claims::Claims;
+    use super::super::memory::tests::budget;
     use super::super::memory::{Floor, Pool, ScanFloor};
     use super::super::spill::tests::grown;
     use super::super::tests::{parked, passing};
@@ -237,7 +237,7 @@ mod tests {
             scan: Some(ScanFloor::default()),
             ..Floor::default()
         };
-        let pool = Pool::new(10, 0, vec![scan; 2]).unwrap();
+        let pool = Pool::new(budget(10), vec![scan; 2]).unwrap();
         let tasks = vec![parked(passing(1, true)), parked(passing(2, true))];
         let mut sched = Sched {
             tiers: vec![0; 2],

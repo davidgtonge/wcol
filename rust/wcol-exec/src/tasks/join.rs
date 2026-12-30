@@ -1,6 +1,6 @@
 //! A hash join's task: one partition of both sides' rows, sent through the hash exchange by
-//! their join keys, joined on them, and sent on through a scan's output stage. INNER, LEFT, SEMI
-//! or ANTI, on integer and text keys. It holds its build side's rows in memory: past its grant
+//! their join keys, joined on them, and sent on through a scan's output stage. INNER, outer,
+//! SEMI or ANTI, on integer and text keys. It holds its build side's rows in memory: past its grant
 //! they spill ([`task`]).
 
 pub mod program;
@@ -11,6 +11,6 @@ mod tests;
 
 pub use program::{
     decode_join_program, encode_join_program, joins_on, JoinKind, JoinProgram, KeyPair, Renamed,
-    Sides,
+    Side, Sides,
 };
 pub use task::{task_bytes, JoinAction, JoinTask, RUN_BYTES};

@@ -2,12 +2,22 @@
 name = "wcol"
 version = "0.1.0"
 edition = "2021"
-description = "Native entry points on wcol-host: the CLI and bench binaries, queries over files, and the end-to-end tests"
+description = "An embeddable SQL query engine over Parquet, CSV and Arrow, within a memory budget. Its library is called wcol"
 license = "MIT"
 default-run = "wcol"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
+keywords = ["sql", "query-engine", "parquet", "analytics", "olap"]
+categories = ["database-implementations"]
 
 [lints]
 workspace = true
+
+# Its name whatever the package's is, which on crates.io is another (`scripts/crates.ts`).
+[lib]
+name = "wcol"
 
 [dependencies]
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
@@ -28,6 +38,8 @@ wcol-remote = { path = "../wcol-remote", optional = true }
 [dev-dependencies]
 # `open_plan`, by which tests read a file's footer plan.
 wcol-parquet = { path = "../wcol-parquet", default-features = false, features = ["test-support"] }
+# Dictionaries of numbers, for the typed sink (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }
 # The scan-split example reads its combiner stats.
 wcol-aggregate = { path = "../wcol-aggregate" }
 serde = { version = "1", features = ["derive"] }
@@ -182,6 +194,11 @@ name = "memory_fuzz"
 required-features = ["native", "alloc-track-native"]
 
 [[test]]
+name = "schemas"
+path = "tests/runtime/schemas.rs"
+required-features = ["native"]
+
+[[test]]
 name = "remote"
 path = "tests/runtime/remote.rs"
 required-features = ["remote"]
@@ -190,3 +207,6 @@ required-features = ["remote"]
 name = "native_export"
 path = "tests/runtime/native_export.rs"
 required-features = ["native"]
+
+[package.metadata.docs.rs]
+features = ["gzip"]

@@ -33,10 +33,10 @@ pub use self::output::{IdRoom, Output};
 use crate::arena::{Arena, TooLarge};
 use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints, Mask};
 use crate::footer;
+use crate::fusion::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::page::{self, ColumnType, DataPage, Out};
 use crate::predicate::{and_int_preds, and_text_preds, ByteValues};
 use crate::selection::Selection;
-use crate::state::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::Malformed;
 use wcol_data::{Entries, FloatVec, IntVec};
 use wcol_predicate::integer::in_range;
@@ -576,7 +576,7 @@ impl ChunkReader {
             // Numbers go on in values: the ids read so far become values. A column only
             // filtered keeps none, and its filter kernel writes no ids to resolve.
             (Mode::Ids, _, values) => {
-                if cx.plan.materialize {
+                if cx.plan.materializes() {
                     let read = (&ids[..filled], &present[..filled]);
                     resolve(read, self.entries(cx.dictionaries), values, 0);
                     cx.counters.value_bytes += number_bytes(values, filled);
@@ -630,7 +630,7 @@ impl ChunkReader {
                 present,
                 mask,
                 // Only a page of ids has room for them: `Shortage::Ids`, before any read.
-                cx.plan.materialize.then(|| &mut ids[filled..]),
+                cx.plan.materializes().then(|| &mut ids[filled..]),
                 self.dictionary
                     .map(|d| cx.dictionaries.accept(d))
                     .expect("dictionary kernel without a dictionary"),
@@ -662,7 +662,8 @@ impl ChunkReader {
         };
         // A page of ids in a batch of numbers' values: the ids kept become values, as the
         // read path resolves them.
-        if page.kernel == PageKernel::DictFilter && cx.plan.materialize && *mode == Mode::Values {
+        if page.kernel == PageKernel::DictFilter && cx.plan.materializes() && *mode == Mode::Values
+        {
             let read_ids = (&ids[filled..filled + read], &present[..read]);
             resolve(read_ids, self.entries(cx.dictionaries), values, filled);
             cx.counters.value_bytes += number_bytes(values, read);
@@ -711,7 +712,7 @@ impl ChunkReader {
                 unreachable!("a column's predicates are compiled for its type")
             }
         }
-        if !cx.plan.materialize {
+        if !cx.plan.materializes() {
             cx.counters.filter_only_materialized_bytes += value_bytes(&out.values, filled, read);
         }
     }

@@ -6,15 +6,13 @@ use crate::tasks::scan::program::{
     decode_scan_program, encode_scan_program, Keep, RowSend, Rows, ScanInput, ScanOutput,
     ScanSource,
 };
-use wcol_data::catalog::ColumnKind;
 
 /// A scan of a CSV file's `columns` of (`n` BIGINT, `text` VARCHAR), its splits cut at `cuts`.
 fn program(file: &str, columns: &[u32], cuts: &[usize]) -> ScanProgram {
-    let column = |name: &str, kind: ColumnKind, read: Kind| {
+    let column = |name: &str, read: Kind| {
         let (physical, logical) = read.types();
         CatalogColumn {
             name: name.into(),
-            kind,
             physical,
             type_length: 0,
             logical,
@@ -30,10 +28,7 @@ fn program(file: &str, columns: &[u32], cuts: &[usize]) -> ScanProgram {
     };
     ScanProgram {
         batch_rows: batch_rows(columns.len(), 4096),
-        catalog: vec![
-            column("n", ColumnKind::Number, Kind::Integer),
-            column("text", ColumnKind::Text, Kind::Text),
-        ],
+        catalog: vec![column("n", Kind::Integer), column("text", Kind::Text)],
         source: ScanSource {
             input: ScanInput::Csv(CsvInput {
                 source: 0,
@@ -71,7 +66,7 @@ fn scan(file: &str, program: &ScanProgram) -> WcolResult<Vec<String>> {
         let mut views = Vec::new();
         let (ticket, bytes) = match scan.next(&mut views)? {
             Next::Rows(batch, _) => {
-                let value = |column: &WcolColumn<'_>, row| match column.nulls()[row] {
+                let value = |column: &WcolColumn<'_>, row| match column.present()[row] {
                     0 => "NULL".into(),
                     _ => match *column {
                         WcolColumn::I64 { values, .. } => values.get(row).to_string(),

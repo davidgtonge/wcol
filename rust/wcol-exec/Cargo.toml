@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Execution: the stream pool's tasks, the kernels they call, their programs, ports and spill, and the Wasm exports"
 license = "MIT"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true
@@ -22,8 +26,16 @@ compact-parquet-thrift = "0.4.0"
 # is no regular expression.
 regex-automata = { version = "0.4.18", default-features = false, features = ["syntax", "nfa-backtrack", "nfa-pikevm", "unicode-case"] }
 regex-syntax = { version = "0.8.11", default-features = false }
+# The texts a join's build side repeats are found by it.
+rustc-hash = "2.0"
 # A regex's byte plan finds the end of a run of all bytes but one.
 memchr = "2"
+
+[dev-dependencies]
+# The tests hash keys as a scan does, and ask a combiner where they go (`test-support`).
+wcol-aggregate = { path = "../wcol-aggregate", features = ["test-support"] }
+# They make frames and dictionaries, and read a mask's rows (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The Wasm modules' allocator (`ffi/allocator.rs`).

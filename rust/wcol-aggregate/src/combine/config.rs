@@ -18,14 +18,13 @@ pub enum Route {
 /// How a scan combines before it sends frames. Local aggregation is an optional reduction,
 /// not a required stage: when it does not shrink what the reducers would see, rows go
 /// through as they are, in Raw frames.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CombineMode {
     /// Start local. After a flush, if the table's States frames took as many bytes as the rows
     /// that went in would in Raw frames, switch to forwarding for the rest of the scan. Held
     /// states stay local.
     Adaptive,
     /// Always hash-aggregate in the scanner.
-    #[default]
     LocalAggregate,
     /// Never hash-aggregate: each row goes into its partition's Raw frame.
     PartitionForward,
@@ -82,7 +81,8 @@ pub enum CombineError {
     /// A key longer than a frame of `frame_bytes` holds: a string value too long for the
     /// host's slot. Terminal; nothing of its batch was applied.
     KeyTooLong,
-    /// A group did not fit an empty frame's buffers.
+    /// A broken invariant, or a caller's: a batch's parts of different lengths, say. It names
+    /// which.
     Internal(&'static str),
 }
 

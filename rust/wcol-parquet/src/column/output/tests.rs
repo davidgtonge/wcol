@@ -56,7 +56,7 @@ fn keep_from_moves_numbers_from_a_middle_row() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&[30, 40, 0]),
-            nulls: &[1, 1, 0]
+            present: &[1, 1, 0]
         }
     );
 
@@ -71,7 +71,7 @@ fn keep_from_moves_numbers_from_a_middle_row() {
         WcolColumn::F64 {
             column: 0,
             values: FloatValues::F64(&[2.5, 0.0]),
-            nulls: &[1, 0]
+            present: &[1, 0]
         }
     );
 }
@@ -88,7 +88,7 @@ fn keep_from_moves_ids_from_a_middle_row() {
         WcolColumn::DictId {
             column: 0,
             ids: &[2, 0, 3],
-            nulls: &[1, 0, 1],
+            present: &[1, 0, 1],
             dictionary: DictRef::Lent(dictionary),
         }
     );
@@ -117,7 +117,7 @@ fn keep_from_moves_byte_arrays_and_rebases_their_offsets() {
             offsets: &[0, 0, 4, 7],
             lengths: None,
             bytes: b"cdefghi",
-            nulls: &[0, 1, 1]
+            present: &[0, 1, 1]
         }
     );
     let Values::Bytes {
@@ -152,7 +152,7 @@ fn a_lent_view_is_starts_and_lengths_into_the_page() {
             offsets: &[4, 0, 7],
             lengths: Some(&[2, 0, 3]),
             bytes: page,
-            nulls: &[1, 0, 1]
+            present: &[1, 0, 1]
         }
     );
 }
@@ -180,7 +180,7 @@ fn keep_from_keeps_leftover_lent_rows_in_their_page() {
             offsets: &[0, 7],
             lengths: Some(&[0, 3]),
             bytes: page,
-            nulls: &[0, 1]
+            present: &[0, 1]
         }
     );
     // Taking the rest gives the page back to packing, from offset 0.
@@ -193,7 +193,7 @@ fn keep_from_keeps_leftover_lent_rows_in_their_page() {
             offsets: &[0],
             lengths: None,
             bytes: b"",
-            nulls: &[]
+            present: &[]
         }
     );
 }
@@ -221,7 +221,7 @@ fn keep_from_the_last_row_empties_the_output() {
             offsets: &[0],
             lengths: None,
             bytes: b"",
-            nulls: &[]
+            present: &[]
         }
     );
 }

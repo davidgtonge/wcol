@@ -35,11 +35,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{json_job, plan, run_job, NativeTable, Runner};
-use wcol::{
-    ErrorClass, Executor, Order, ParquetPlan, PlanRequest, PlannerHints, Source, TableFile,
-    Threads, WcolResult,
-};
+use wcol::{ErrorClass, Executor, Order, Threads, WcolResult};
 use wcol_host::alloc_track;
+use wcol_host::run_native::Source;
+use wcol_parquet::Plan as ParquetPlan;
+use wcol_plan::plan::job::PlannerHints;
+use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::TableFile;
 
 use case::{query, Rng, Table};
 
@@ -299,12 +301,11 @@ fn executor(rng: &mut Rng) -> Executor {
         return Executor::Single(Order::Seeded(rng.next()));
     }
     let jitter = Duration::from_micros(1 + rng.below(300) as u64);
-    Executor::Threads(Threads {
-        workers: 1 + rng.below(8),
-        io: 1 + rng.below(4),
-        io_places: 1 + rng.below(8),
-        io_jitter: rng.one_in(2).then(|| (rng.next(), jitter)),
-    })
+    let mut threads = Threads::new(1 + rng.below(8));
+    threads.io = 1 + rng.below(4);
+    threads.io_places = 1 + rng.below(8);
+    threads.io_jitter = rng.one_in(2).then(|| (rng.next(), jitter));
+    Executor::Threads(threads)
 }
 
 // --- Many cases --------------------------------------------------------------------------------

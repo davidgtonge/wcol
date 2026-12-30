@@ -2,11 +2,10 @@
 
 use std::collections::HashMap;
 
-use super::ended_whole;
+use super::RowFrames;
 use crate::dictionary_frame::{apply_dictionary_payload, Dictionaries};
-use crate::error::{WcolError, WcolResult};
+use crate::error::WcolResult;
 use crate::wcs::{FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_SOURCE_END};
-use crate::wcs_frame::{self, Carry};
 use crate::wcs_projection::owned_batch_from_projection_body_with_dicts;
 use crate::{DictEntries, OwnedWcolBatch};
 
@@ -19,8 +18,7 @@ pub const DECODED_PER_FRAME_BYTE: usize = 9;
 
 /// Decode one WCS1 row-batch stream.
 pub struct RowBatchWcsIngress {
-    carry: Carry,
-    stream_complete: bool,
+    frames: RowFrames,
     batches: Vec<OwnedWcolBatch>,
     /// The dictionaries of the scope each source's last rows were in, and of its next, whose
     /// frames come before its rows. A source's rows in another scope forget its last one's, as
@@ -41,21 +39,16 @@ impl Default for RowBatchWcsIngress {
 impl RowBatchWcsIngress {
     pub fn new() -> Self {
         Self {
-            carry: Carry::default(),
-            stream_complete: false,
+            frames: RowFrames::default(),
             batches: Vec::new(),
             dicts: HashMap::new(),
             scopes: HashMap::new(),
         }
     }
 
-    pub fn stream_complete(&self) -> bool {
-        self.stream_complete
-    }
-
     /// Bytes copied from the input into the decoder's own buffer: frames an input's end cut.
     pub fn copied(&self) -> u64 {
-        self.carry.copied()
+        self.frames.carry.copied()
     }
 
     pub fn take_batches(&mut self) -> Vec<OwnedWcolBatch> {
@@ -73,16 +66,12 @@ impl RowBatchWcsIngress {
     /// Decode the frames `input` completes, each read where it lies in `input`.
     pub fn feed(&mut self, input: &[u8]) -> WcolResult<()> {
         let Self {
-            carry,
-            stream_complete,
+            frames,
             batches,
             dicts,
             scopes,
         } = self;
-        wcs_frame::feed(carry, input, |header, payload| {
-            if *stream_complete {
-                return Err(WcolError::from("WCS frame after END"));
-            }
+        frames.feed(input, |header, payload| {
             match header.frame_type {
                 FRAME_DICTIONARY => apply_dictionary_payload(dicts, payload)?,
                 FRAME_DATA_BATCH => {
@@ -99,7 +88,7 @@ impl RowBatchWcsIngress {
                         dicts.retain(|of, _| of.scope != last);
                     }
                 }
-                FRAME_END => *stream_complete = true,
+                FRAME_END => {}
                 other => {
                     return Err(format!("wcs: a row stream with a frame of type {other}").into())
                 }
@@ -111,6 +100,6 @@ impl RowBatchWcsIngress {
     /// Whether the stream has ended whole: its END frame, and nothing cut after it. One cut
     /// short is what a lost producer looks like from here.
     pub fn finish_feed(&self) -> WcolResult<()> {
-        ended_whole(self.stream_complete, &self.carry)
+        self.frames.finish()
     }
 }

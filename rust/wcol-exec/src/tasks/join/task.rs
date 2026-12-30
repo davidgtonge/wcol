@@ -2,18 +2,20 @@
 //! row frames to their ends, holding the rows plain, builds its table over them, then reads
 //! its probe ports, pairing each probe batch's rows with the build rows of an equal key. Each
 //! batch of pairs, the probe row's columns then the build row's, is sifted by the residual and
-//! the join's kind ([`Sift`](sending::Sift)); a LEFT, FULL or ANTI join then sends each probe
-//! row no pair matched, paired with the table's NULL row, and a FULL join, once its probe side
-//! ends, each build row no pair matched, its probe columns NULL. What it keeps passes the
-//! program's filter and goes to
-//! the same output stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says what it
+//! the join's kind ([`Sift`](sending::Sift)); one that keeps probe rows of no match then
+//! sends each, paired with the table's NULL row, and one that keeps build rows of none sends each
+//! once its probe side ends, its probe columns NULL, but one whose key matches nothing as it comes:
+//! it is never held. What the join keeps passes the program's filter and goes to the same output
+//! stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says what it
 //! needs, and its host feeds or drains a port and calls again. While it reads the build side its
 //! probe ports' slots stay full, which holds the probe producers back.
 //!
 //! Build rows its host has no room for spill ([`RowSpill`]) in parts by their key's hash, and once
 //! some have, so do the rest and the probe rows. Rows of an equal key are in one part, so the task
 //! then joins a part at a time as it does its input: reads the build rows back, builds a table
-//! over them, or splits the part again if they still do not fit, and reads the probe rows.
+//! over them, or splits the part again if they still do not fit, and reads the probe rows. Of a
+//! part it builds the smaller side ([`First`]), whichever the program says, where its kind keeps
+//! the same rows so: no split parts the rows of one key, but then only one side's need fit.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -26,7 +28,10 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_predicate::Predicate;
 
 use super::program::{JoinKind, JoinProgram, KeyPair, Renamed, Sides};
-use super::table::{key_text, no_rows, table_bytes, BuildTable, JOINED_TEXT_BYTES, KEY_PART_BYTES};
+use super::table::{
+    key_text, no_rows, parted_by_match, table_bytes, with_text_ids, BuildTable, JOINED_TEXT_BYTES,
+    KEY_PART_BYTES,
+};
 use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
 use crate::kernels::sort::SORT_ROW_BYTES;
@@ -36,10 +41,10 @@ use crate::tasks::output::combine::{self, RowHashes};
 use crate::tasks::output::{
     output_bytes, rows_bytes, OpenError, Output, Sizes, TaskFilter, Written,
 };
-use crate::tasks::row_spill::{self, Holding, Needs, RowSpill, Step};
+use crate::tasks::row_spill::{self, First, Holding, Needs, RowSpill, Step};
 use crate::tasks::scan::task::ScanTaskError;
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{Grant, HostAnswer, Room, RunParts};
+use crate::transport::spill::{Grant, GrowPlan, HostAnswer, Room, RunParts};
 use probe::Probe;
 use sending::Sending;
 
@@ -63,9 +68,12 @@ pub enum JoinAction {
 }
 
 pub struct JoinTask {
+    /// The side of [`RowSpill`]'s whose rows its table holds: `kind`, `key`, `no_rows` and the
+    /// hashes are by it ([`Self::swap_sides`]).
+    built: usize,
     kind: JoinKind,
     key: Vec<KeyPair>,
-    /// Each side's columns, numbered in the joined rows.
+    /// Each side's columns as they arrive, numbered in the joined rows.
     sides: Sides<Vec<Renamed>>,
     batch_rows: usize,
     build_ports: usize,
@@ -76,11 +84,16 @@ pub struct JoinTask {
     stage: Stage,
     /// Its rows its host has no room for, build side then probe side.
     spill: RowSpill,
-    /// Each side's columns, no rows: its table's rows if no build row arrives, and what a FULL
-    /// join's build rows of no match have NULL.
+    /// Each side's columns, no rows: its table's rows if no build row arrives, and what
+    /// build rows of no match have NULL.
     no_rows: Sides<OwnedWcolBatch>,
+    /// The build side's columns that go to the output and nowhere else ([`only_sent`]).
+    only_sent: Vec<u32>,
     build_hashes: RowHashes,
     probe_hashes: RowHashes,
+    /// Build rows that match nothing and are yet to be sent, from a row on: of the last slot or
+    /// block read, whose room they take.
+    unmatched: VecDeque<(OwnedWcolBatch, usize)>,
     sending: Sending,
     /// What the rows it holds, its table and its spill may take, which grows as its host grants
     /// it.
@@ -133,11 +146,11 @@ impl Held {
     }
 }
 
-/// The build side's number to its spill, whose sides come in order; the probe side's follows.
+/// The number of the program's build side to its spill; the probe side's follows.
 const BUILD: usize = 0;
 
 /// What a join gives the columns it computes: its joined batches, of the probe side's
-/// dictionaries and the build side's plain text.
+/// dictionaries and the build side's plain text, which it keeps so for them ([`only_sent`]).
 const COMPUTED_LIMITS: fn(usize) -> Limits = |batch_rows| Limits {
     batch_rows,
     dictionary_bytes: 1 << 20,
@@ -198,7 +211,12 @@ impl JoinTask {
             build: no_rows(&program.sides.build, catalog)?,
             probe: no_rows(&program.sides.probe, catalog)?,
         };
+        let first = match program.kind.sides_swapped() {
+            Some(_) => First::Smaller,
+            None => First::Given,
+        };
         Ok(Self {
+            built: BUILD,
             kind: program.kind,
             build_hashes: RowHashes::new(&build_key, catalog)?,
             probe_hashes: RowHashes::new(&probe_key, catalog)?,
@@ -209,8 +227,10 @@ impl JoinTask {
             ports: (0..program.input_ports()).map(|_| Port::Waiting).collect(),
             scopes: Scopes::default(),
             stage: Stage::Holding(Held::default()),
-            spill: RowSpill::new(vec![build_key, probe_key], run_parts),
+            spill: RowSpill::new(vec![build_key, probe_key], first, run_parts),
             no_rows,
+            only_sent: only_sent(program),
+            unmatched: VecDeque::new(),
             sending: Sending::new(output, computing, residual, filter),
             room: Room::new(BUILD_FLOOR_BYTES + row_spill::FLOOR_BYTES),
         })
@@ -236,7 +256,7 @@ impl JoinTask {
         if self.spill.write()? {
             return Ok(JoinAction::Progress);
         }
-        if self.sending.go_on()? {
+        if self.sending.go_on()? || self.send_unmatched()? {
             return Ok(JoinAction::Progress);
         }
         match &mut self.stage {
@@ -322,9 +342,9 @@ impl JoinTask {
         self.sending.write(port, out)
     }
 
-    /// The growth it waits on its host for, encoded: room for the rows it holds or their table,
+    /// The growth it waits on its host for: room for the rows it holds or their table,
     /// or for the rows its output holds.
-    pub fn growth(&self) -> Option<&[u8]> {
+    pub fn growth(&self) -> Option<GrowPlan> {
         self.room.asking().or_else(|| self.sending.output.growing())
     }
 
@@ -351,9 +371,8 @@ impl JoinTask {
         Some(&self.spill).filter(|spill| spill.host().waits())
     }
 
-    /// Where the bytes of the run read it waits on go.
-    pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
-        self.spill.read_into()
+    pub(crate) fn spill_mut(&mut self) -> &mut RowSpill {
+        &mut self.spill
     }
 
     /// The host has answered the growth it waited on, or run the run operation.
@@ -383,32 +402,39 @@ impl JoinTask {
     }
 
     /// Queue `rows` to probe the table, or hold them plain, so rows of every producer's
-    /// dictionaries share one batch, and ask for the room they need.
+    /// dictionaries share one batch, and ask for the room they need. Build rows that match nothing
+    /// are not held: those the join keeps are sent next.
     fn take_rows(&mut self, mut rows: OwnedWcolBatch) -> WcolResult<()> {
-        let mask = rows.effective_selection_mask();
-        let selected: Vec<usize> = (0..rows.row_count())
-            .filter(|&row| mask.is_selected(row))
-            .collect();
-        let mut views = Vec::new();
-        let mut kept = OwnedWcolBatch::empty();
+        let builds = self.spill.side() == self.built;
         match &mut self.stage {
             Stage::Probing(probing) => {
                 let key: Vec<u32> = self.key.iter().map(|pair| pair.probe).collect();
                 rows.expand_dicts(&key)?;
-                if selected.len() < rows.row_count() {
-                    kept.refill_from(&rows.view_with(&mut views), &selected)?;
-                    rows = kept;
-                }
                 probing.probes.push_back(rows);
             }
             Stage::Ended | Stage::Finished => return Err("a join's rows past its end".into()),
-            Stage::Holding(_) if selected.is_empty() => {}
+            Stage::Holding(_) if rows.row_count() == 0 => {}
             Stage::Holding(held) => {
-                kept.refill_resolved(&rows.view_with(&mut views), &selected)?;
+                let mut views = Vec::new();
+                let view = rows.view_with(&mut views);
+                let (matching, unmatched) = match builds && self.kind.keeps_build() {
+                    true => parted_by_match(&view, &self.key),
+                    false => ((0..view.row_count).collect(), Vec::new()),
+                };
+                if !unmatched.is_empty() {
+                    let mut alone = OwnedWcolBatch::empty();
+                    alone.refill_resolved(&view, &unmatched)?;
+                    self.unmatched.push_back((alone, 0));
+                }
+                if matching.is_empty() {
+                    return Ok(());
+                }
+                let mut kept = OwnedWcolBatch::empty();
+                kept.refill_resolved(&view, &matching)?;
                 // Its place in the list, whose room may be twice its length.
                 held.bytes += 2 * size_of::<OwnedWcolBatch>()
                     + kept.gather_bytes(|_| true)
-                    + selected.len() * SORT_ROW_BYTES;
+                    + kept.row_count() * SORT_ROW_BYTES;
                 held.rows.push(kept);
                 self.ask_to_hold();
             }
@@ -466,10 +492,15 @@ impl JoinTask {
         // The NULL row goes with the last chunk: pushed to them all in one batch, it would
         // double that batch's vectors.
         if let Some(last) = chunks.last_mut() {
-            last.push_null_row()?;
+            last.push_null_row();
         }
         let rows = OwnedWcolBatch::concat(&chunks.iter().collect::<Vec<_>>())?;
         drop(chunks);
+        // A second part's table would have dictionaries of its own for the same scopes.
+        let rows = match self.spill.any() {
+            true => rows,
+            false => with_text_ids(rows, &self.only_sent)?,
+        };
         let table = BuildTable::new(rows, &self.key, &mut self.build_hashes)?;
         self.stage = Stage::Probing(Box::new(Probing {
             table,
@@ -487,9 +518,26 @@ impl JoinTask {
             self.stage = Stage::Ended;
             return self.sending.output.end();
         }
-        if self.spill.side() == BUILD {
+        let first = self.spill.first_side();
+        if self.spill.side() == first {
+            if first != self.built {
+                self.swap_sides()?;
+            }
             self.stage = Stage::Holding(Held::default());
         }
+        Ok(())
+    }
+
+    /// Hold the other side's rows in the table from now on, and probe it with this one's.
+    fn swap_sides(&mut self) -> WcolResult<()> {
+        let swapped = self.kind.sides_swapped();
+        self.kind = swapped.ok_or("a join whose sides cannot be swapped")?;
+        self.built = self.spill.first_side();
+        for pair in &mut self.key {
+            mem::swap(&mut pair.build, &mut pair.probe);
+        }
+        mem::swap(&mut self.no_rows.build, &mut self.no_rows.probe);
+        mem::swap(&mut self.build_hashes, &mut self.probe_hashes);
         Ok(())
     }
 }
@@ -508,6 +556,18 @@ fn predicates(
         return Err("a join's predicates the batch kernel does not run".into());
     }
     Ok(filter.map(|filter| TaskFilter::new(filter, batch_rows)))
+}
+
+/// The columns of `program`'s build side that only its output reads. Those a key, a predicate or a
+/// computed column reads stay plain: a kernel works out each entry of a dictionary again in each
+/// scope, though the scope's rows have few of them.
+fn only_sent(program: &JoinProgram) -> Vec<u32> {
+    let keys = program.keys.iter().map(|pair| pair.build);
+    let tested = (program.residual.iter().chain(&program.filter)).flat_map(Predicate::columns);
+    let computed = (program.computed.iter()).flat_map(|column| column.expr.inputs());
+    let read: Vec<u32> = keys.chain(tested).chain(computed).collect();
+    let build = program.sides.build.iter().map(|column| column.to);
+    build.filter(|column| !read.contains(column)).collect()
 }
 
 /// Whether `computed` computes column `id`.
@@ -532,7 +592,7 @@ pub fn task_bytes(
     let columns = build.len() + probe.len() + program.computed.len();
     let has_text = (build.iter().chain(probe))
         .filter_map(|column| program.catalog.get(column.to as usize))
-        .any(|column| column.kind == ColumnKind::Text);
+        .any(|column| column.kind() == ColumnKind::Text);
     let limits = COMPUTED_LIMITS(batch_rows);
     let output = output_bytes(
         &program.output,

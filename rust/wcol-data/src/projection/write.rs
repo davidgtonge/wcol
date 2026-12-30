@@ -60,8 +60,8 @@ enum Nulls {
 }
 
 impl Nulls {
-    fn of(nulls: &[u8]) -> Self {
-        match holds_null(nulls) {
+    fn of(present: &[u8]) -> Self {
+        match holds_null(present) {
             true => Self::Bitmap,
             false => Self::AllValid,
         }
@@ -109,14 +109,14 @@ struct Section {
 }
 
 impl Section {
-    fn new(kind: u8, value_width: u8, values_bytes: usize, nulls: &[u8]) -> Self {
-        let encoding = Nulls::of(nulls);
+    fn new(kind: u8, value_width: u8, values_bytes: usize, present: &[u8]) -> Self {
+        let encoding = Nulls::of(present);
         Self {
             kind,
             value_width,
             nulls: encoding,
             values_bytes,
-            len: values_bytes + encoding.bytes(nulls.len()),
+            len: values_bytes + encoding.bytes(present.len()),
         }
     }
 
@@ -124,31 +124,33 @@ impl Section {
     /// narrowest that hold those rows, so a range's section is not a sum of its rows'.
     fn of(column: &WcolColumn<'_>) -> WcolResult<Self> {
         Ok(match *column {
-            WcolColumn::I64 { values, nulls, .. } => {
+            WcolColumn::I64 {
+                values, present, ..
+            } => {
                 let width = int_value_width(values);
                 Self::new(
                     PROJ_KIND_I64,
                     width,
                     values.len() * usize::from(width),
-                    nulls,
+                    present,
                 )
             }
-            WcolColumn::F64 { values, nulls, .. } => {
-                Self::new(PROJ_KIND_F64, 8, values.len() * 8, nulls)
-            }
-            WcolColumn::DictId { ids, nulls, .. } => {
+            WcolColumn::F64 {
+                values, present, ..
+            } => Self::new(PROJ_KIND_F64, 8, values.len() * 8, present),
+            WcolColumn::DictId { ids, present, .. } => {
                 let width = dict_id_value_width(ids);
                 Self::new(
                     PROJ_KIND_DICT_ID,
                     width,
                     ids.len() * usize::from(width),
-                    nulls,
+                    present,
                 )
             }
             WcolColumn::Utf8 {
                 offsets,
                 bytes,
-                nulls,
+                present,
                 ..
             } => {
                 let (base, end) = text_span(offsets, bytes)?;
@@ -156,7 +158,7 @@ impl Section {
                     PROJ_KIND_UTF8,
                     4,
                     4 + offsets.len() * 4 + (end - base),
-                    nulls,
+                    present,
                 )
             }
         })
@@ -176,21 +178,23 @@ fn check_rows(batch: WcolBatch<'_>, rows: &Range<usize>) -> WcolResult<()> {
     Ok(())
 }
 
-/// Rows `rows` of `column`, as a column of its own. A lent utf8 column is copied before it is
-/// projected, so its offsets are packed.
+/// Why a lent utf8 column cannot be projected: its offsets are not packed.
+const LENT: &str = "a lent utf8 column is copied before it is projected";
+
+/// Rows `rows` of `column`, as a column of its own. They are rows of its batch, so it has a
+/// value and a presence for each ([`WcolBatch`]).
 fn rows_of<'a>(column: &WcolColumn<'a>, rows: Range<usize>) -> WcolResult<WcolColumn<'a>> {
-    let short = || WcolError::from("projection columns differ in length");
-    let nulls = column.nulls().get(rows.clone()).ok_or_else(short)?;
+    let present = &column.present()[rows.clone()];
     Ok(match *column {
-        WcolColumn::I64 { column, values, .. } if rows.end <= values.len() => WcolColumn::I64 {
+        WcolColumn::I64 { column, values, .. } => WcolColumn::I64 {
             column,
             values: values.slice(rows),
-            nulls,
+            present,
         },
-        WcolColumn::F64 { column, values, .. } if rows.end <= values.len() => WcolColumn::F64 {
+        WcolColumn::F64 { column, values, .. } => WcolColumn::F64 {
             column,
             values: values.slice(rows),
-            nulls,
+            present,
         },
         WcolColumn::DictId {
             column,
@@ -199,8 +203,8 @@ fn rows_of<'a>(column: &WcolColumn<'a>, rows: Range<usize>) -> WcolResult<WcolCo
             ..
         } => WcolColumn::DictId {
             column,
-            ids: ids.get(rows).ok_or_else(short)?,
-            nulls,
+            ids: &ids[rows],
+            present,
             dictionary,
         },
         WcolColumn::Utf8 {
@@ -211,19 +215,14 @@ fn rows_of<'a>(column: &WcolColumn<'a>, rows: Range<usize>) -> WcolResult<WcolCo
             ..
         } => WcolColumn::Utf8 {
             column,
-            offsets: offsets.get(rows.start..rows.end + 1).ok_or_else(short)?,
+            offsets: &offsets[rows.start..=rows.end],
             lengths: None,
             bytes,
-            nulls,
+            present,
         },
         WcolColumn::Utf8 {
             lengths: Some(_), ..
-        } => {
-            return Err(WcolError::from(
-                "a lent utf8 column is copied before it is projected",
-            ))
-        }
-        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => return Err(short()),
+        } => return Err(LENT.into()),
     })
 }
 
@@ -252,20 +251,23 @@ struct ColumnSize {
 
 impl ColumnSize {
     /// `column`'s size before any row: the least width its values take.
-    fn of(column: &WcolColumn<'_>) -> Self {
+    fn of(column: &WcolColumn<'_>) -> WcolResult<Self> {
         let width = match column {
             WcolColumn::I64 { .. } | WcolColumn::DictId { .. } => 1,
             WcolColumn::F64 { .. } => 8,
             // A string's offset.
-            WcolColumn::Utf8 { .. } => 4,
+            WcolColumn::Utf8 { lengths: None, .. } => 4,
+            WcolColumn::Utf8 {
+                lengths: Some(_), ..
+            } => return Err(LENT.into()),
         };
-        Self { width, null: false }
+        Ok(Self { width, null: false })
     }
 
     /// The size once rows `rows` of `column` join, and their string bytes. Strings are checked
     /// as [`Section::of`] checks them.
     fn after(self, column: &WcolColumn<'_>, rows: Range<usize>) -> WcolResult<(Self, usize)> {
-        let null = self.null || column.nulls()[rows.clone()].contains(&0);
+        let null = self.null || column.present()[rows.clone()].contains(&0);
         let (width, strings) = match *column {
             WcolColumn::I64 { values, .. } => (int_value_width(values.slice(rows)), 0),
             WcolColumn::F64 { .. } => (8, 0),
@@ -286,24 +288,6 @@ impl ColumnSize {
 pub struct FrameSizes {
     fit: Vec<ColumnSize>,
     ahead: Vec<ColumnSize>,
-}
-
-/// The rows `column` holds for a body, or why it cannot be projected ([`rows_of`]'s rules).
-fn rows_held(column: &WcolColumn<'_>) -> WcolResult<usize> {
-    let values = match *column {
-        WcolColumn::I64 { values, .. } => values.len(),
-        WcolColumn::F64 { values, .. } => values.len(),
-        WcolColumn::DictId { ids, .. } => ids.len(),
-        WcolColumn::Utf8 {
-            lengths: Some(_), ..
-        } => {
-            return Err(WcolError::from(
-                "a lent utf8 column is copied before it is projected",
-            ))
-        }
-        WcolColumn::Utf8 { offsets, .. } => offsets.len().saturating_sub(1),
-    };
-    Ok(values.min(column.nulls().len()))
 }
 
 /// The length of a body of `rows` rows whose columns are `sizes`, past its `fixed` bytes and
@@ -337,14 +321,11 @@ pub fn max_rows_for_body_budget(
     let FrameSizes { fit, ahead } = room;
     fit.clear();
     for column in view.columns {
-        if rows_held(column)? < view.row_count {
-            return Err(WcolError::from("projection columns differ in length"));
-        }
         if let WcolColumn::Utf8 { .. } = column {
             // The strings' length and their first offset.
             fixed += 8;
         }
-        fit.push(ColumnSize::of(column));
+        fit.push(ColumnSize::of(column)?);
     }
     let (mut at, mut strings, mut step) = (row_start, 0, SIZING_STEP);
     let mut fits = (0, 0);
@@ -374,8 +355,8 @@ pub fn max_rows_for_body_budget(
     Ok(fits)
 }
 
-fn write_null_bitmap(out: &mut [u8], nulls: &[u8]) {
-    for (byte, rows) in out.iter_mut().zip(nulls.chunks(8)) {
+fn write_present_bitmap(out: &mut [u8], present: &[u8]) {
+    for (byte, rows) in out.iter_mut().zip(present.chunks(8)) {
         let bits = rows.iter().enumerate();
         *byte = bits.fold(0, |byte, (bit, &present)| {
             byte | (u8::from(present != 0) << bit)
@@ -465,7 +446,7 @@ fn word(value: usize) -> WcolResult<[u8; 4]> {
 
 /// Write `column`'s `section`, exactly `out`.
 fn write_section(column: &WcolColumn<'_>, section: &Section, out: &mut [u8]) {
-    let (values_out, nulls_out) = out.split_at_mut(section.values_bytes);
+    let (values_out, present_out) = out.split_at_mut(section.values_bytes);
     let width = section.value_width;
     match *column {
         WcolColumn::I64 { values, .. } => match values {
@@ -493,6 +474,6 @@ fn write_section(column: &WcolColumn<'_>, section: &Section, out: &mut [u8]) {
     }
     match section.nulls {
         Nulls::AllValid => {}
-        Nulls::Bitmap => write_null_bitmap(nulls_out, column.nulls()),
+        Nulls::Bitmap => write_present_bitmap(present_out, column.present()),
     }
 }

@@ -18,16 +18,15 @@
 //!   and only its end goes back: its memory is freed before it counts as finished.
 //! - **A place in the submission queue is reserved before I/O is taken.** A task that finds
 //!   none is not given the read or spill op, waits for room and parks; a freed place wakes every
-//!   waiting task. The op's buffer, the scan's or the reducer's own, is lent with it until its
-//!   completion, which the worker that next runs the task applies. An I/O thread never touches
-//!   a session, and a worker never waits on a file: a task whose op is out parks.
+//!   waiting task. The op's buffer, the scan's or the reducer's own, moves with it and comes
+//!   back with its completion, which the worker that next runs the task applies. An I/O thread
+//!   never touches a session, and a worker never waits on a file: a task whose op is out parks.
 //! - **The pool answers growths under the mutex** ([`super::memory`]); the task grows in its
 //!   next step, outside it, and its temporary bytes go back under it once that step returns.
 //!   An ended task's memory is credited once its worker has freed it.
 //! - **A failed or stalled run stops every thread,** and the scope joins them all, with the
-//!   I/O in flight, before any task or lent buffer is dropped. A task that failed, opening or
-//!   running, keeps its edge ends until then, so the run's error is its own, not a
-//!   neighbour's at an end gone.
+//!   I/O in flight, before it returns. A task that failed, opening or running, keeps its edge
+//!   ends until then, so the run's error is its own, not a neighbour's at an end gone.
 //! - **Threads outside the executor** (the reducer server's transport, which holds the far
 //!   halves of the edges that cross to other processes) send it [`Event`]s, applied under the
 //!   lock by one more thread. A run is not stalled while any crossing end is held: one may
@@ -51,7 +50,7 @@ use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{BadTransition, Idle, Passed, Taken};
+use super::run::{BadTransition, Idle, Passed, Ran, Taken};
 use super::spill::Grown;
 use super::table::Started;
 use super::task::{ended, waiting, Host, Slot, Submitted, Table, Task};
@@ -77,6 +76,7 @@ pub const IO_THREADS: usize = 16;
 
 /// The threaded executor's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Threads {
     /// The most workers that run tasks.
     pub workers: usize,
@@ -279,6 +279,18 @@ impl<'a, W> Shared<'a, W> {
         self.signals.change(state, change)
     }
 
+    /// [`Self::change`], by a transition of the table's: `None` if it is refused, a scheduler bug,
+    /// which fails the run.
+    fn transition<T>(
+        &self,
+        state: &mut Guarded<W>,
+        change: impl FnOnce(&mut State<W>) -> Result<T, BadTransition>,
+    ) -> Option<T> {
+        self.change(state, change)
+            .map_err(|bad| self.fail(state, bad.into()))
+            .ok()
+    }
+
     /// Fail the run with `error`, unless it failed already.
     fn fail(&self, state: &mut Guarded<W>, error: NativeError) {
         self.change(state, |state| {
@@ -295,15 +307,12 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
         if state.over() {
             return;
         }
-        let Some(index) = earliest_tier(state.table.ready(), &shared.tiers) else {
+        let Some(place) = earliest_tier(state.table.ready(), &shared.tiers) else {
             match state.idles() {
                 // The worker that ended the last task has stopped the run.
                 Idle::Done => return,
                 Idle::RefuseGrowths => {
-                    let refused = shared.change(&mut state, |state| state.table.refuse_growths());
-                    if let Err(bad) = refused {
-                        shared.fail(&mut state, bad.into());
-                    }
+                    shared.transition(&mut state, |state| state.table.refuse_growths());
                 }
                 // Some task is parked, or waits its turn for room that no scan holds any more:
                 // a pool bug.
@@ -316,15 +325,11 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             }
             continue;
         };
-        let Started { at, task, room } =
-            match shared.change(&mut state, |state| state.table.start(index)) {
-                Ok(Some(taken)) => taken,
-                Ok(None) => continue,
-                Err(bad) => {
-                    shared.fail(&mut state, bad.into());
-                    return;
-                }
-            };
+        let started = shared.transition(&mut state, |state| state.table.start(place));
+        // None there is room for, or none a slot gave, and then the run is over.
+        let Some(Started { at, task, room }) = started.flatten() else {
+            continue;
+        };
         drop(state);
         // Opened here if it never ran, outside the lock.
         let task = match task {
@@ -335,11 +340,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
                     state = shared.lock();
                     shared.fail(&mut state, error);
                     let failed = Taken::Unopened(unopened);
-                    if let Err(bad) =
-                        shared.change(&mut state, |state| state.table.failed(at, failed))
-                    {
-                        shared.fail(&mut state, bad.into());
-                    }
+                    shared.transition(&mut state, |state| state.table.failed(at, failed));
                     continue;
                 }
             },
@@ -349,8 +350,8 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
 }
 
 /// Run task `at` until it is blocked, again while an event came as it ran, then park it, or
-/// end it if it finished, outside the lock: its memory is freed before it counts as ended. The
-/// scheduling state, locked.
+/// end it if it finished, outside the lock: its memory is freed before it counts as ended. Once
+/// the run is over it is put back as it is. The scheduling state, locked.
 fn run_task<'scope, W: Write + Send>(
     scope: &'scope Scope<'scope, '_>,
     shared: &'scope Shared<W>,
@@ -361,45 +362,37 @@ fn run_task<'scope, W: Write + Send>(
         let ran = caught(task.id, || {
             task.run_until_blocked(at, &mut Worker { scope, shared })
         });
-        let ran = match shared.stop.load(Ordering::Relaxed) {
-            true => Err(NativeError::Cancelled),
-            false => ran,
-        };
         let mut state = shared.lock();
-        let finished = match ran {
-            Ok(finished) => finished,
+        if shared.stop.load(Ordering::Relaxed) {
+            shared.fail(&mut state, NativeError::Cancelled);
+        }
+        let ran = match ran {
+            // Asked here, under the lock: the run may have failed since the pass last asked.
+            Ok(_) if state.over() => Ran::Stopped,
+            Ok(ran) => ran,
             Err(error) => {
                 shared.fail(&mut state, error);
                 let failed = Taken::Open(task);
-                if let Err(bad) = shared.change(&mut state, |state| state.table.failed(at, failed))
-                {
-                    shared.fail(&mut state, bad.into());
-                }
+                shared.transition(&mut state, |state| state.table.failed(at, failed));
                 return state;
             }
         };
-        match shared.change(&mut state, |state| state.table.passed(at, task, finished)) {
+        match shared.transition(&mut state, |state| state.table.passed(at, task, ran)) {
             // Woken while it ran: run it again, with the lock released.
-            Ok((Passed::Again(again), _)) => task = again,
-            Ok((Passed::Parked, _)) => return state,
-            Ok((Passed::End(task), late)) => {
+            Some((Passed::Again(again), _)) => task = again,
+            Some((Passed::Parked, _)) | None => return state,
+            Some((Passed::End(task), late)) => {
                 drop(state);
                 // The reads that landed for it since its last pass.
                 drop(late);
                 let end = caught(task.id, || task.end());
                 state = shared.lock();
-                let ended = end.and_then(|(freed, end)| {
-                    let ended =
-                        shared.change(&mut state, |state| state.table.ended(at, freed, end));
-                    Ok(ended?)
-                });
-                if let Err(error) = ended {
-                    shared.fail(&mut state, error);
+                match end {
+                    Ok((freed, end)) => {
+                        shared.transition(&mut state, |state| state.table.ended(at, freed, end));
+                    }
+                    Err(error) => shared.fail(&mut state, error),
                 }
-                return state;
-            }
-            Err(bad) => {
-                shared.fail(&mut state, bad.into());
                 return state;
             }
         }
@@ -436,13 +429,9 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
                 Completion::Failed(format!("I/O {}", panicked(&*panic)).into())
             });
         state = shared.lock();
-        let late = match shared.change(&mut state, |state| state.landed(at, completion)) {
-            Ok(late) => late,
-            Err(bad) => {
-                shared.fail(&mut state, bad.into());
-                None
-            }
-        };
+        let late = shared
+            .transition(&mut state, |state| state.landed(at, completion))
+            .flatten();
         if late.is_some() {
             // Its task has ended: its buffer is freed here, with the lock released.
             drop(state);

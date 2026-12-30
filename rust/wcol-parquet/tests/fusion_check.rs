@@ -3,10 +3,11 @@
 use wcol_data::catalog::PhysicalType;
 use wcol_data::mask::for_each_set;
 use wcol_data::IntValues;
-use wcol_parquet::encoding::{Encoding, Physical};
-use wcol_parquet::predicate;
-use wcol_parquet::selection::Selection;
-use wcol_parquet::{ColumnPlan, ColumnPreds, PageKernel};
+use wcol_parquet::internals::encoding::plain_byte_arrays;
+use wcol_parquet::internals::fusion::{ColumnPlan, ColumnPreds, PageKernel};
+use wcol_parquet::internals::predicate;
+use wcol_parquet::internals::selection::Selection;
+use wcol_parquet::{ColumnRole, Encoding, Physical};
 use wcol_predicate::{CmpOp, CompiledPredicate, Literal, Predicate, TextPred};
 use wcol_predicate::{IntPred, List};
 
@@ -15,7 +16,10 @@ fn plan(physical: PhysicalType, materialize: bool, specs: &[Predicate]) -> Colum
     let compiled = wcol_predicate::compile(specs, &[physical]).expect("compiles");
     let preds = ColumnPreds::of(compiled.into_iter().map(|filter| filter.pred));
     ColumnPlan {
-        materialize,
+        role: match materialize {
+            true => ColumnRole::Materialize,
+            false => ColumnRole::FilterOnly,
+        },
         preds: preds.expect("of the column's type"),
     }
 }
@@ -87,11 +91,11 @@ fn every_int_predicate_on_values_read_keeps_the_rows_it_passes() {
         IntPred::AnyValid,
         IntPred::Never,
         IntPred::In {
-            list: List::Small(vec![2, 5]),
+            list: List::of([2, 5]),
             negated: false,
         },
         IntPred::In {
-            list: List::Small(vec![2, 5]),
+            list: List::of([2, 5]),
             negated: true,
         },
     ];
@@ -191,7 +195,7 @@ fn borrowed_plain_bytes_eq_matches_known_values() {
     let mut at = 0;
     let mut mask = Selection::all(values.len());
     let mut row = 0usize;
-    wcol_parquet::decode::plain::byte_arrays(&bytes, &mut at, bytes.len(), values.len(), |s| {
+    plain_byte_arrays(&bytes, &mut at, bytes.len(), values.len(), |s| {
         predicate::and_dict_run(&mut mask, row, 1, s == b"aa");
         row += 1;
     })

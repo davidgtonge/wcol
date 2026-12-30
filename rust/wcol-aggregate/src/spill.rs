@@ -185,6 +185,11 @@ pub(crate) fn most_partitions(s: &Schema) -> usize {
 }
 
 /// What a reducer has spilled and not yet read back, and the buffers it writes and reads it by.
+///
+/// `writing` is for a spill alone, and `reading` for a rebuild and the spills it stops for. No type
+/// says so, as neither can go in its phase: their buffers are allocated once and serve every run,
+/// and a phase is moved whole when it ends. Instead `tests/scratch.rs` fills each with garbage
+/// while it is not in use, which changes nothing a reducer does.
 pub(crate) struct Spills {
     /// Spilled blocks kept in memory.
     pub blocks: Blocks,
@@ -267,16 +272,9 @@ pub(crate) struct Partition {
     newest: Option<Segment>,
     /// Bytes of its segments, summed: how much its rebuild reads.
     bytes: u64,
-    holds: Holds,
-}
-
-/// What a partition holds, and the level a spill while it is rebuilt splits it at.
-#[derive(Clone, Copy)]
-enum Holds {
-    /// Every pair of its groups.
-    Groups { level: u8 },
-    /// Groups, or pairs of one group, whose fold ends so.
-    Keys { level: u8, fold: Fold },
+    /// How a spill while it is rebuilt splits what it holds: every pair of its groups, or
+    /// groups, or pairs of one group.
+    split: Split,
 }
 
 /// Where a source's spills put its groups: in partitions its first creates, parting them by the
@@ -474,10 +472,10 @@ fn open_partitions(
         false => Fold::Ends,
     };
     for place in 0..target.partitions() {
-        let holds = match target {
-            Target::Groups { level, .. } if place < FAN => Holds::Groups { level: level + 1 },
-            Target::Groups { .. } => Holds::Keys { level: 2, fold },
-            Target::Keys { level, .. } => Holds::Keys {
+        let split = match target {
+            Target::Groups { level, .. } if place < FAN => Split::Groups { level: level + 1 },
+            Target::Groups { .. } => Split::Keys { level: 2, fold },
+            Target::Keys { level, .. } => Split::Keys {
                 level: level + 1,
                 fold,
             },
@@ -485,7 +483,7 @@ fn open_partitions(
         spills.partitions.push(Partition {
             newest: None,
             bytes: 0,
-            holds,
+            split,
         });
     }
     Ok(target)
@@ -636,7 +634,7 @@ pub(crate) fn commit(
 pub(crate) fn settle_folds(spills: &mut Spills, target: Target) {
     let parts = &mut spills.partitions[target.first()..][target.of_one_group()];
     let last = parts.iter_mut().find(|p| p.newest.is_some());
-    if let Some(Holds::Keys { fold, .. }) = last.map(|p| &mut p.holds) {
+    if let Some(Split::Keys { fold, .. }) = last.map(|p| &mut p.split) {
         if *fold == Fold::Continues {
             *fold = target.fold();
         }
@@ -657,13 +655,9 @@ pub(crate) fn next_partition(
             continue;
         };
         stats.rebuilt += 1;
-        let split = match p.holds {
-            Holds::Groups { .. } if folded.key_len.is_some() => {
-                return Err(Error::Internal("a group folds on into whole ones"))
-            }
-            Holds::Groups { level } => Split::Groups { level },
-            Holds::Keys { level, fold } => Split::Keys { level, fold },
-        };
+        if matches!(p.split, Split::Groups { .. }) && folded.key_len.is_some() {
+            return Err(Error::Internal("a group folds on into whole ones"));
+        }
         let rebuild = Rebuild {
             bytes: p.bytes,
             read: 0,
@@ -671,7 +665,7 @@ pub(crate) fn next_partition(
             open: None,
             cursor: run::Cursor::default(),
         };
-        return Ok(Some((rebuild, Parts::Unwritten(split))));
+        return Ok(Some((rebuild, Parts::Unwritten(p.split))));
     }
     match folded.key_len {
         Some(_) => Err(Error::Internal("a group folds on past the last partition")),

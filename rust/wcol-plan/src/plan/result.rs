@@ -60,7 +60,7 @@ pub fn result_columns(
 }
 
 /// A row query's result columns: each `SELECT` item prints the scan column it names.
-pub fn row_result_columns(output: &[OutputItem]) -> WcolResult<Vec<ResultColumn>> {
+pub(crate) fn row_result_columns(output: &[OutputItem]) -> WcolResult<Vec<ResultColumn>> {
     output
         .iter()
         .map(|item| match item.source {
@@ -88,7 +88,7 @@ fn order_steps(sort: Vec<SortKey>, limit: Option<Limit>) -> Vec<CoordinatorStep>
 
 /// A row root's steps: its `windows`, then `sort`, `limit` and `project` over the rows it
 /// gathers.
-pub fn row_steps(
+pub(crate) fn row_steps(
     windows: &[Window],
     sort: &[SortKey],
     limit: Option<Limit>,
@@ -104,7 +104,10 @@ pub fn row_steps(
 /// Every window task's rows, as a root takes them. A task sends an integer SUM as `i64`, or as
 /// exact text where one of its own outgrew it, so the root is told which columns are such sums:
 /// it orders them as integers, and any other text as bytes.
-pub fn window_root_rows(windows: &[Window], catalog: &[CatalogColumn]) -> WcolResult<RowsInput> {
+pub(crate) fn window_root_rows(
+    windows: &[Window],
+    catalog: &[CatalogColumn],
+) -> WcolResult<RowsInput> {
     let mut sums = Vec::new();
     for window in windows {
         if sums_integers(window, catalog)? {
@@ -117,7 +120,7 @@ pub fn window_root_rows(windows: &[Window], catalog: &[CatalogColumn]) -> WcolRe
 /// A window task's steps, before a root runs [`row_steps`] without the `windows` over every
 /// task's rows: its `windows`, then, under a LIMIT, its first `skip + fetch` rows by `sort`
 /// (any, unsorted), then the columns the root reads, `project`'s and `sort`'s.
-pub fn window_task_steps(
+pub(crate) fn window_task_steps(
     windows: &[Window],
     sort: &[SortKey],
     limit: Option<Limit>,
@@ -166,7 +169,7 @@ pub fn row_sink(
 
 /// The Parquet column of each of a row query's result columns `results`, in order: a scanned or
 /// computed one stored as `catalog` says, a window's as its function makes it ([`exported`]).
-pub fn row_export(
+pub(crate) fn row_export(
     catalog: &[CatalogColumn],
     windows: &[Window],
     results: &[ResultColumn],
@@ -185,13 +188,16 @@ pub fn row_export(
 /// The Parquet column of `result`, whose values are held as `held`: it means what it prints as. A
 /// column that prints as its file types it keeps that type whole, a text's annotation or a
 /// DECIMAL's precision; the catalog types a computed one as the integer the scan holds, so only
-/// its result column says it is a DATE, which is an INT32, or a TIMESTAMP.
+/// its result column says it is a DATE, which is an INT32, a TIMESTAMP or a BOOLEAN. A sum of
+/// truths is held as they are, and is a number.
 fn exported(result: &ResultColumn, held: ExportColumn) -> ExportColumn {
-    let physical = match result.print {
-        Print::Date => PhysicalType::Int32,
-        _ => held.physical,
+    let physical = match (result.print, held.physical) {
+        (Print::Date, _) => PhysicalType::Int32,
+        (Print::Boolean, _) => PhysicalType::Boolean,
+        (_, PhysicalType::Boolean) => PhysicalType::Int64,
+        (_, physical) => physical,
     };
-    let logical = match print(held.logical) == result.print {
+    let logical = match print(held.logical, physical) == result.print {
         true => held.logical,
         false => logical(result.print, physical),
     };
@@ -280,7 +286,7 @@ fn sums_integers(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<bool>
 
 /// The finalizer's steps for an aggregate: its sort, with sort targets moved onto the finalized
 /// row columns, and its limit.
-pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
+pub(crate) fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
     let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
     let sort = merge
@@ -306,7 +312,7 @@ pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
 
 /// An aggregate export's finalizer tail: [`finalize_steps`], then the result columns in
 /// `SELECT` order, then one Parquet file of them, each held as [`group_held`] says.
-pub fn export_tail(
+pub(crate) fn export_tail(
     merge: &Merge,
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],
@@ -373,12 +379,12 @@ fn group_held(
         Operand::Key(at) => of_column(*aggregate.group_by.get(at as usize).ok_or_else(missing)?)?,
         Operand::Aggregate(at) => {
             let agg = aggregate.aggregates.get(at as usize).ok_or_else(missing)?;
-            match agg.kind.value() {
+            match agg.value() {
                 AggValue::Count => number(int, false),
                 AggValue::Float => number(float, true),
-                AggValue::OfColumn => {
-                    let column = of_column(agg.column.ok_or("aggregate has no column")?)?;
-                    let sums = agg.kind == AggKind::Sum && column.physical != float;
+                AggValue::OfColumn(id) => {
+                    let column = of_column(id)?;
+                    let sums = agg.kind() == Some(AggKind::Sum) && column.physical != float;
                     match sums || PhysicalType::is_integer(column.physical) {
                         true => number(int, true),
                         false => column,
@@ -413,16 +419,18 @@ fn group_held(
 /// [`typed_step`](super::column_types::typed_step).)
 pub(crate) fn check_exported(items: &[OutputItem]) -> WcolResult<()> {
     let unsaid = |item: &&OutputItem| match item.print {
-        Print::Plain | Print::Date => false,
+        Print::Plain | Print::Boolean | Print::Date => false,
         Print::Timestamp { unit, .. } => unit == TimeUnit::Seconds,
         Print::Decimal { .. } | Print::Time { .. } | Print::Uuid => true,
     };
     items.iter().find(unsaid).map_or(Ok(()), |item| {
-        let message = format!(
-            "cannot export {}: WCOL writes Parquet's DATE and TIMESTAMP and no other logical type",
-            item.name
-        );
-        Err(refused(message))
+        let why = match item.print {
+            Print::Timestamp { .. } => {
+                "Parquet has no TIMESTAMP in whole seconds, so write CAST(.. AS TIMESTAMP)"
+            }
+            _ => "WCOL writes Parquet's DATE and TIMESTAMP and no other logical type",
+        };
+        Err(refused(format!("cannot export {}: {why}", item.name)))
     })
 }
 
@@ -434,7 +442,7 @@ pub fn row_frames(batch: OwnedWcolBatch) -> WcolResult<Vec<u8>> {
     egress.drain_to_vec()
 }
 
-/// The selected values of I64 column `column` in WCS1 row frames, which must end, in frame
+/// The values of I64 column `column` in WCS1 row frames, which must end, in frame
 /// order.
 pub fn i64_column_values(wcs: &[u8], column: u32) -> WcolResult<Vec<i64>> {
     let mut ingress = RowBatchWcsIngress::new();
@@ -449,12 +457,7 @@ pub fn i64_column_values(wcs: &[u8], column: u32) -> WcolResult<Vec<i64>> {
         else {
             return Err(format!("row frames have no integer column {column}").into());
         };
-        let mask = batch.effective_selection_mask();
-        values.extend(
-            (0..view.row_count)
-                .filter(|&row| mask.is_selected(row))
-                .map(|row| ids.get(row)),
-        );
+        values.extend((0..view.row_count).map(|row| ids.get(row)));
     }
     Ok(values)
 }

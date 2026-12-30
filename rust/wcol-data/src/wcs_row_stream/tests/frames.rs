@@ -116,7 +116,13 @@ fn direct_feed_includes_end() {
 fn a_frame_no_row_stream_has_fails_the_reader() {
     for frame_type in [0, crate::wcs::FRAME_PARTIAL, 9] {
         let mut wire = [0; crate::wcs::WCS_HEADER_BYTES];
-        crate::wcs::write_header(&mut wire, frame_type, 0, 0, 0);
+        let header = crate::wcs_frame::Header {
+            frame_type,
+            partition: 0,
+            payload: 0,
+            sequence: 0,
+        };
+        crate::wcs::write_header(&mut wire, header);
         let error = RowBatchWcsIngress::new().feed(&wire).unwrap_err();
         let type_of = format!("type {frame_type}");
         assert!(error.as_str().contains(&type_of), "{error}");
@@ -144,5 +150,45 @@ fn fragmented_chunks_round_trip_one_batch() {
     }
     ingress.finish_feed().unwrap();
     assert_eq!(ingress.take_batches()[0].row_count(), 3);
-    assert!(ingress.stream_complete());
+}
+
+/// A frame lost, sent twice or out of its place fails the stream where it is missed, whether
+/// its rows are read or passed on; the stream as it was sent does not.
+#[test]
+fn a_row_streams_frames_come_each_once_in_order() {
+    let mut egress = RowBatchWcsEgress::new();
+    let mut sent: Vec<Vec<u8>> = (0..3)
+        .map(|value| {
+            let rows = OwnedColumn::i64(0, vec![value], vec![1]);
+            let batch = OwnedWcolBatch::of_columns(vec![rows]).unwrap();
+            egress.push_batch(batch).unwrap();
+            egress.drain_to_vec().unwrap()
+        })
+        .collect();
+    egress.push_end().unwrap();
+    sent.push(egress.drain_to_vec().unwrap());
+    let fed = |frames: &[usize]| {
+        let (mut read, mut passed) = (RowBatchWcsIngress::new(), RowFrameForward::default());
+        let wire: Vec<u8> = frames.iter().flat_map(|&at| sent[at].clone()).collect();
+        let read = read.feed(&wire).and_then(|()| read.finish_feed());
+        let passed =
+            (passed.feed(&wire, 0, &mut 0, &mut Vec::new())).and_then(|()| passed.finish_feed());
+        assert_eq!(read, passed, "{frames:?}");
+        read
+    };
+    assert_eq!(fed(&[0, 1, 2, 3]), Ok(()));
+    for (frames, came, next) in [
+        (&[1, 2, 3][..], 1, 0),
+        (&[0, 2, 3], 2, 1),
+        (&[0, 1, 3], 3, 2),
+        (&[0, 1, 1, 2, 3], 1, 2),
+        (&[0, 2, 1, 3], 2, 1),
+    ] {
+        let error = fed(frames).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::Bug, "{frames:?}");
+        let why = format!("WCS frame {came} came where frame {next} was due");
+        assert_eq!(error.as_str(), why, "{frames:?}");
+    }
+    let after = fed(&[0, 1, 2, 3, 3]).unwrap_err();
+    assert_eq!(after.as_str(), "WCS frame after END");
 }

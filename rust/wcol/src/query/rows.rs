@@ -22,10 +22,11 @@ const ANSWER_BYTES: u64 = 4 << 20;
 /// The most of its memory that all of an answer's batches take, as one part of so many.
 const ANSWER_PART: u64 = 8;
 
-/// A query with its first graph planned, which each of its runs starts from.
+/// A query with its first graph planned, which each of its runs starts from: none of one that
+/// reads the clock, as a run is of its own time.
 pub struct Planned {
     pub(crate) query: Query,
-    pub(crate) first: JobPlan,
+    pub(crate) first: Option<JobPlan>,
     columns: Option<Vec<Column>>,
 }
 
@@ -37,10 +38,10 @@ impl Planned {
 }
 
 impl Query {
-    /// Plan it, but run none of it.
-    pub fn planned(self) -> WcolResult<Planned> {
-        let request = self.request(self.rows_job(0), BATCH_ROWS);
-        let first = plan_rows(&request, &[])?;
+    /// Plan it to run on `threads`, but run none of it.
+    pub fn planned(self, threads: Threads) -> WcolResult<Planned> {
+        let request = self.request(self.rows_job(0, threads.into()), BATCH_ROWS);
+        let first = plan_rows(&request, &[], None)?;
         let other;
         let columns = match last_graph(&first) {
             Ok(last) => Some(last.columns.as_slice()),
@@ -56,7 +57,7 @@ impl Query {
         };
         Ok(Planned {
             columns,
-            first,
+            first: (!request.job.reads_clock()?).then_some(first),
             query: self,
         })
     }
@@ -85,25 +86,28 @@ impl Query {
         stop: &AtomicBool,
         begin: impl FnOnce(Vec<Column>, usize) -> WcolResult<To>,
     ) -> WcolResult<()> {
-        let request = self.request(self.rows_job(0), BATCH_ROWS);
-        let next = |steps: &[&[u8]]| plan_rows(&request, steps);
+        let request = self.request(self.rows_job(0, threads.into()), BATCH_ROWS);
+        let next = |steps: &[&[u8]], most_tasks| plan_rows(&request, steps, most_tasks);
         self.run(threads.into(), stop, |on| {
             let planned;
             let job = match first {
                 Some(first) => first,
                 None => {
-                    planned = next(&[])?;
+                    planned = next(&[], None)?;
                     &planned
                 }
             };
-            let steps = run_steps(job, next, |exec, tables| on.run_graph(exec, tables))?;
+            let check = |job: &JobPlan| match last_graph(job) {
+                Ok(last) => Room::of(on.memory, &last.exec).runner(on).check(job),
+                Err(_) => on.check(job),
+            };
+            let steps = run_steps(job, next, check, |exec, tables| on.run_graph(exec, tables))?;
             let last = last_graph(steps.last.as_ref().unwrap_or(job))?;
             let types = answer_types(&request, &last.columns)?;
-            let sinks = sinks(&last.exec);
-            let batch_bytes = answer_batch_bytes(on.memory, sinks);
+            let room = Room::of(on.memory, &last.exec);
             let answer = Reader {
-                batch_bytes: batch_bytes as usize,
-                to: begin(named(&last.columns, &types), sinks as usize)?,
+                batch_bytes: room.batch_bytes as usize,
+                to: begin(named(&last.columns, &types), room.sinks as usize)?,
                 columns: (types.into_iter().zip(&last.columns))
                     .map(|(ty, column)| Made {
                         id: column.column,
@@ -123,9 +127,7 @@ impl Query {
                     rows.take(frames).and_then(|()| rows.hand_over())
                 }
                 graph => {
-                    let memory = on.memory - 2 * batch_bytes * sinks;
-                    let on = Runner { memory, ..*on };
-                    on.run(graph, &steps.tables, |_| Ok(rows()))?;
+                    room.runner(on).run(graph, &steps.tables, |_| Ok(rows()))?;
                     Ok(())
                 }
             }
@@ -150,10 +152,36 @@ fn sinks(exec: &ExecutionPlan) -> u64 {
     }
 }
 
-/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills,
-/// or hands over, and one that waits for the reader, within [`ANSWER_PART`] of the memory.
-fn answer_batch_bytes(memory: u64, sinks: u64) -> u64 {
-    ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)))
+/// How an answer's last graph shares its memory with the batches its sinks make: each has one it
+/// fills, or hands over, and one that waits for the reader, within [`ANSWER_PART`] of the memory.
+struct Room {
+    sinks: u64,
+    /// The most bytes of a batch.
+    batch_bytes: u64,
+    /// What the graph runs within: `u64::MAX`, no limit, where the memory has none.
+    graph: u64,
+}
+
+impl Room {
+    fn of(memory: u64, exec: &ExecutionPlan) -> Self {
+        let sinks = sinks(exec);
+        let batch_bytes = ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)));
+        Self {
+            sinks,
+            batch_bytes,
+            graph: match memory {
+                u64::MAX => u64::MAX,
+                memory => memory - 2 * batch_bytes * sinks,
+            },
+        }
+    }
+
+    fn runner<'a>(&self, on: &Runner<'a>) -> Runner<'a> {
+        Runner {
+            memory: self.graph,
+            ..*on
+        }
+    }
 }
 
 /// Where a graph's sinks' rows go.
@@ -242,10 +270,12 @@ fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedC
                 0 => Ok(0),
                 _ => value.checked_mul(units).ok_or_else(past),
             };
-            let values = values.view().iter().zip(&column.nulls).map(scaled);
+            let values = values.view().iter().zip(&column.present).map(scaled);
             OwnedData::I64(IntVec::I64(values.collect::<WcolResult<_>>()?))
         }
-        (OwnedData::F64(_), ResultType::Decimal { .. }) if has_value(&column.nulls) => {
+        (OwnedData::F64(_), ResultType::Decimal { .. } | ResultType::IntegerSum)
+            if has_value(&column.present) =>
+        {
             return Err(past())
         }
         _ => {
@@ -256,25 +286,25 @@ fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedC
     Ok(OwnedColumn { data, ..column })
 }
 
-/// Why a DECIMAL that JSON prints as the double nearest it is no typed value.
-const PAST: &str = "a DECIMAL past 64 bits as a typed value: write CAST(x AS DOUBLE)";
+/// Why a number that JSON prints as the double nearest it is no typed value.
+const PAST: &str = "a number past 64 bits as a typed value: write CAST(x AS DOUBLE)";
 
 /// Whether a presence vector marks a row that is not NULL.
-fn has_value(nulls: &[u8]) -> bool {
-    nulls.iter().any(|valid| *valid != 0)
+fn has_value(present: &[u8]) -> bool {
+    present.iter().any(|valid| *valid != 0)
 }
 
 /// Refuse the values of a column of `ty`, printed as `print`, that no reader should have to: a
 /// time outside the day, as the JSON does, and, of a type that is not what the plan prints, any
 /// but NULL.
 fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
-    if ty.print() != print && has_value(&column.nulls) {
+    if ty.print() != print && has_value(&column.present) {
         return Err(format!("a column of {ty:?} has values that print as {print:?}").into());
     }
     let (ResultType::Time { unit, .. }, OwnedData::I64(values)) = (ty, &column.data) else {
         return Ok(());
     };
-    (values.view().iter().zip(&column.nulls))
+    (values.view().iter().zip(&column.present))
         .filter(|(_, valid)| **valid != 0)
         .try_for_each(|(value, _)| check_time_of_day(value, unit))
 }
@@ -296,4 +326,64 @@ fn made(batch: OwnedWcolBatch, columns: &[Made]) -> WcolResult<Batch> {
         rows,
         columns: (columns.iter().enumerate().map(make)).collect::<WcolResult<_>>()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::super::{Limits, Table, Tables};
+    use super::*;
+
+    /// A graph with no limit keeps none beside its answer's batches, so nothing checks its floors.
+    #[test]
+    fn no_limit_stays_none_beside_an_answers_batches() {
+        let answer = ExecutionPlan::Footer(Vec::new());
+        assert_eq!(Room::of(u64::MAX, &answer).graph, u64::MAX);
+        assert!(Room::of(1 << 30, &answer).graph < 1 << 30);
+    }
+
+    /// Within a budget that has room for the last graph's floors, but not beside the batches its
+    /// sinks make, it is planned with fewer tasks, as one with no room for the floors is.
+    #[test]
+    fn an_answers_batches_count_where_its_graph_is_checked() {
+        let hits =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+        let tables = Arc::new(Tables::open(vec![Table::new("hits", vec![hits])]).unwrap());
+        let sql = "SELECT a.UserID, COUNT(*) AS n, COUNT(DISTINCT b.URL) AS u FROM hits a \
+                   JOIN hits b ON a.WatchID = b.WatchID GROUP BY a.UserID";
+        let query = |memory| Query::new(Arc::clone(&tables), sql, Limits::new(4, memory));
+        let threads = Threads::new(1);
+        let tips = |memory: &u64| {
+            let on = Runner {
+                memory: *memory,
+                ..Runner::new(&[], threads.into())
+            };
+            let query = query(*memory);
+            let request = query.request(query.rows_job(0, threads.into()), BATCH_ROWS);
+            let fits = |most_tasks| {
+                let job = plan_rows(&request, &[], most_tasks).unwrap();
+                let room = Room::of(*memory, job.exec());
+                (
+                    on.check(&job).unwrap().fits(),
+                    room.runner(&on).check(&job).unwrap().fits(),
+                )
+            };
+            fits(None) == (true, false) && fits(Some(1)).1
+        };
+        let memory = (64..256).map(|mib| mib << 20).find(tips).unwrap();
+        let rows = |memory| {
+            let rows = AtomicUsize::new(0);
+            let count = |batch: Batch| {
+                rows.fetch_add(batch.rows, Ordering::Relaxed);
+                Ok(())
+            };
+            let ran = query(memory).rows(threads, &AtomicBool::new(false), |_| Ok(count));
+            ran.unwrap_or_else(|why| panic!("within {memory}: {why}"));
+            rows.into_inner()
+        };
+        assert_eq!(rows(memory), rows(4 << 30));
+    }
 }

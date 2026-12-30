@@ -1,4 +1,4 @@
-use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::mask::{is_set, words_for};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -8,9 +8,8 @@ use crate::kernels::compute::{Computing, Kind, Limits};
 use crate::program::compute::{ColumnExpr, Computed, TextMap, Value};
 
 fn catalog() -> Vec<CatalogColumn> {
-    let column = |kind, physical| CatalogColumn {
+    let column = |physical| CatalogColumn {
         name: String::new(),
-        kind,
         physical,
         type_length: 0,
         logical: Logical::None,
@@ -19,10 +18,10 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column(ColumnKind::Number, PhysicalType::Int32),
-        column(ColumnKind::Number, PhysicalType::Int64),
-        column(ColumnKind::Text, PhysicalType::ByteArray),
-        column(ColumnKind::Number, PhysicalType::Double),
+        column(PhysicalType::Int32),
+        column(PhysicalType::Int64),
+        column(PhysicalType::ByteArray),
+        column(PhysicalType::Double),
     ]
 }
 
@@ -55,13 +54,13 @@ fn case(id: u32, branches: Vec<Branch>, otherwise: Option<u32>, of: Type) -> Com
 fn ints(column: &WcolColumn<'_>) -> Vec<Option<i64>> {
     let WcolColumn::I64 {
         values: IntValues::I64(values),
-        nulls,
+        present,
         ..
     } = *column
     else {
         panic!("{column:?}")
     };
-    (values.iter().zip(nulls))
+    (values.iter().zip(present))
         .map(|(&value, &present)| (present != 0).then_some(value))
         .collect()
 }
@@ -69,13 +68,13 @@ fn ints(column: &WcolColumn<'_>) -> Vec<Option<i64>> {
 fn floats(column: &WcolColumn<'_>) -> Vec<Option<f64>> {
     let WcolColumn::F64 {
         values: FloatValues::F64(values),
-        nulls,
+        present,
         ..
     } = *column
     else {
         panic!("{column:?}")
     };
-    (values.iter().zip(nulls))
+    (values.iter().zip(present))
         .map(|(&value, &present)| (present != 0).then_some(value))
         .collect()
 }
@@ -107,11 +106,7 @@ fn a_branch_tests_computed_columns() {
         b"ABCxyzaBq",
         &[1, 1, 1, 1],
     )];
-    let batch = WcolBatch {
-        row_count: 4,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(4, 0, &columns).unwrap();
     let mut catalog = catalog();
     catalog.resize(5, catalog[2].clone());
     catalog.extend([catalog[0].clone(), catalog[0].clone(), catalog[0].clone()]);
@@ -155,19 +150,15 @@ fn a_row_takes_the_first_branch_that_holds() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I32(&[0, 3, 0, 0, 5, 7]),
-            nulls: &[1, 1, 1, 0, 1, 1],
+            present: &[1, 1, 1, 0, 1, 1],
         },
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I64(&[10, 20, 30, 40, 50, 60]),
-            nulls: &[1, 1, 0, 1, 1, 1],
+            present: &[1, 1, 0, 1, 1, 1],
         },
     ];
-    let batch = WcolBatch {
-        row_count: 6,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(6, 0, &columns).unwrap();
     let branch = |when, then| Branch { when, then };
     let exprs = [
         constant(5, Value::Int(1)),
@@ -218,20 +209,16 @@ fn text_of_dictionaries_stays_a_dictionary() {
             WcolColumn::I64 {
                 column: 0,
                 values: IntValues::I32(&[0, 1, 0, 0]),
-                nulls: &[1; 4],
+                present: &[1; 4],
             },
             WcolColumn::DictId {
                 column: 2,
                 ids: &[2, 0, 0, 1],
-                nulls: &[1, 1, 0, 1],
+                present: &[1, 1, 0, 1],
                 dictionary: DictRef::Shared(dictionary),
             },
         ];
-        f(&WcolBatch {
-            row_count: 4,
-            dict_scope,
-            columns: &columns,
-        })
+        f(&WcolBatch::new(4, dict_scope, &columns).unwrap())
     };
     let then = Branch {
         when: compare(0, CmpOp::Eq, 0),
@@ -286,21 +273,17 @@ fn text_of_plain_rows_takes_its_bound() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I32(&[0, 1, 0]),
-            nulls: &[1, 1, 1],
+            present: &[1, 1, 1],
         },
         WcolColumn::DictId {
             column: 1,
             ids: &[0; 3],
-            nulls: &[1; 3],
+            present: &[1; 3],
             dictionary: DictRef::Shared(&long),
         },
         text_column(2, &[0, 14, 14, 29], BYTES, &[1, 0, 1]),
     ];
-    let batch = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(3, 0, &columns).unwrap();
     let then = |then| Branch {
         when: compare(0, CmpOp::Eq, 0),
         then,
@@ -348,15 +331,11 @@ fn a_value_of_another_type_fails() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I32(&[0]),
-            nulls: &[1],
+            present: &[1],
         },
         text_column(2, &[0, 1], b"a", &[1]),
     ];
-    let batch = WcolBatch {
-        row_count: 1,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(1, 0, &columns).unwrap();
     for (then, of) in [
         (0, Type::Text),
         (2, Type::Int),
@@ -392,10 +371,10 @@ fn cases_match_a_row_by_row_reference() {
         let rows = 1 + rng.below(70) as usize;
         let mut draw = |n: u64| (0..rows).map(|_| rng.below(n)).collect::<Vec<_>>();
         let tested: Vec<i32> = draw(5).iter().map(|&v| v as i32 - 2).collect();
-        let tested_nulls: Vec<u8> = draw(4).iter().map(|&v| u8::from(v != 0)).collect();
+        let tested_present: Vec<u8> = draw(4).iter().map(|&v| u8::from(v != 0)).collect();
         let numbers: Vec<i64> = draw(1000).iter().map(|&v| v as i64 - 500).collect();
         let ids: Vec<u32> = draw(WORDS.len() as u64).iter().map(|&v| v as u32).collect();
-        let nulls: Vec<u8> = draw(5).iter().map(|&v| u8::from(v != 0)).collect();
+        let present: Vec<u8> = draw(5).iter().map(|&v| u8::from(v != 0)).collect();
         let selected: Vec<bool> = draw(3).iter().map(|&v| v != 0).collect();
         let words = DictEntries::byte_arrays(&WORDS);
         let int_entries = DictEntries::int64(&numbers);
@@ -413,18 +392,18 @@ fn cases_match_a_row_by_row_reference() {
             WcolColumn::I64 {
                 column: 0,
                 values: IntValues::I32(&tested),
-                nulls: &tested_nulls,
+                present: &tested_present,
             },
             match plain {
                 true => WcolColumn::I64 {
                     column: 1,
                     values: IntValues::I64(&numbers),
-                    nulls: &nulls,
+                    present: &present,
                 },
                 false => WcolColumn::DictId {
                     column: 1,
                     ids: &row_ids,
-                    nulls: &nulls,
+                    present: &present,
                     dictionary: DictRef::Shared(&int_entries),
                 },
             },
@@ -434,12 +413,12 @@ fn cases_match_a_row_by_row_reference() {
                     offsets: &offsets,
                     lengths: None,
                     bytes: &bytes,
-                    nulls: &nulls,
+                    present: &present,
                 },
                 false => WcolColumn::DictId {
                     column: 2,
                     ids: &ids,
-                    nulls: &nulls,
+                    present: &present,
                     dictionary: DictRef::Shared(&words),
                 },
             },
@@ -447,26 +426,22 @@ fn cases_match_a_row_by_row_reference() {
                 0 => WcolColumn::F64 {
                     column: 3,
                     values: FloatValues::F64(&halves),
-                    nulls: &nulls,
+                    present: &present,
                 },
                 1 => WcolColumn::F64 {
                     column: 3,
                     values: FloatValues::F32(&narrow),
-                    nulls: &nulls,
+                    present: &present,
                 },
                 _ => WcolColumn::DictId {
                     column: 3,
                     ids: &row_ids,
-                    nulls: &nulls,
+                    present: &present,
                     dictionary: DictRef::Shared(&float_entries),
                 },
             },
         ];
-        let batch = WcolBatch {
-            row_count: rows,
-            dict_scope: 1,
-            columns: &columns,
-        };
+        let batch = WcolBatch::new(rows, 1, &columns).unwrap();
         // Two constants of each type, then a CASE of each with the same branches.
         let mut whens = Vec::new();
         for _ in 0..1 + rng.below(4) {
@@ -511,14 +486,14 @@ fn cases_match_a_row_by_row_reference() {
         for row in (0..rows).filter(|&row| is_set(&mask, row)) {
             let x = i64::from(tested[row]);
             let holds = |&&(op, value, _): &&(CmpOp, i64, bool)| {
-                tested_nulls[row] != 0 && cmp(op, x, value)
+                tested_present[row] != 0 && cmp(op, x, value)
             };
             let pick = match whens.iter().find(holds) {
                 Some(&(_, _, true)) => Pick::Column,
                 Some(&(_, _, false)) => Pick::Branch,
                 None => [Pick::Null, Pick::Column, Pick::Else][otherwise as usize],
             };
-            let present = nulls[row] != 0;
+            let present = present[row] != 0;
             let expected = match pick {
                 Pick::Null => (None, None, None),
                 Pick::Column => (

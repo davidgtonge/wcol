@@ -2,10 +2,10 @@ use super::*;
 use crate::plan::logical::{Aggregate, Body, Having, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
-    PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, Writers,
+    Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, Writers,
 };
 use std::num::NonZeroU64;
-use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::catalog::Logical;
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::Print;
@@ -54,14 +54,6 @@ fn gt(column: u32, value: i64) -> Predicate {
     }
 }
 
-fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
-    }
-}
-
 /// `COUNT(*)` of the rows with column 0 above 3, by column 1, over `nodes`.
 fn grouped_plan(nodes: u32) -> ScanPlan {
     let logical = WcolLogicalPlan {
@@ -71,7 +63,7 @@ fn grouped_plan(nodes: u32) -> ScanPlan {
         filter: vec![gt(0, 3)],
         body: Body::Aggregate(Aggregate {
             group_by: vec![1],
-            aggregates: vec![agg(AggKind::CountStar, None)],
+            aggregates: vec![AggExpr::CountStar],
             computed: Vec::new(),
             having: Having::Every,
         }),
@@ -84,9 +76,12 @@ fn grouped_plan(nodes: u32) -> ScanPlan {
             fetch: Some(5),
         }),
     };
-    let config = PhysicalPlannerConfig::default();
+    let config = PhysicalPlannerConfig {
+        max_nodes: nodes,
+        ..Default::default()
+    };
     let WcolPhysicalPlan::Scans(plan) =
-        lower_to_physical(&logical, &sample_meta(), nodes, &config).unwrap()
+        lower_to_physical(&logical, &sample_meta(), &config).unwrap()
     else {
         panic!("a footer answer");
     };
@@ -334,7 +329,6 @@ fn source() -> ScanSource {
 fn output(shape: &Shape) -> ScanOutput {
     let catalog = [0, 1].map(|column| CatalogColumn {
         name: format!("c{column}"),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
@@ -394,7 +388,7 @@ fn a_gather_scan_keeps_one_combine() {
         output(&plan.shape),
         ScanOutput::Combine(vec![Combine {
             group_by: vec![1],
-            aggregates: vec![agg(AggKind::CountStar, None)],
+            aggregates: vec![AggExpr::CountStar],
             partitions: 1,
             route: Route::Key,
             table_bytes: 4096,
@@ -408,10 +402,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
     // Partitioned on (group, value), Q9's shape: the ordinary states go by their group and the
     // pairs by the whole pair, so one large group's values spread over the reducers. Partitioned
     // on the group alone, Q13's: a pair goes with its group, which is then whole on one reducer.
-    let aggregates = vec![
-        agg(AggKind::CountStar, None),
-        agg(AggKind::CountDistinct, Some(0)),
-    ];
+    let aggregates = vec![AggExpr::CountStar, AggExpr::of(AggKind::CountDistinct, 0)];
     for (keys, route) in [
         (HashKeys::GroupsAndValue(0), Route::Key),
         (HashKeys::Groups, Route::Group),
@@ -435,7 +426,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
 
 #[test]
 fn an_ungrouped_distinct_routes_by_its_value() {
-    let aggregates = vec![agg(AggKind::CountDistinct, Some(0))];
+    let aggregates = vec![AggExpr::of(AggKind::CountDistinct, 0)];
     let ScanOutput::Combine(combines) =
         output(&hashed(HashKeys::GroupsAndValue(0), vec![], aggregates))
     else {
@@ -510,6 +501,21 @@ fn rows_go_where_the_plan_sends_them() {
         ranged.send,
         RowSend::Ranges {
             keys: vec![key(0)],
+            splits: split.clone(),
+        }
+    );
+    // A key the splits have no value of is for the sort alone.
+    let ranged = rows(Shape::RangeSort {
+        sort: vec![key(0), key(2)],
+        splits: split.clone(),
+        project: Some(vec![1]),
+        format: ExportFormat::plain(100),
+    });
+    assert_eq!(ranged.columns, [0, 1, 2]);
+    assert_eq!(
+        ranged.send,
+        RowSend::Ranges {
+            keys: vec![key(0)],
             splits: split,
         }
     );
@@ -545,6 +551,53 @@ fn a_window_is_sent_the_columns_it_reads() {
     assert_eq!(sent(vec![window(vec![2], vec![key(0)])], vec![9]), [0, 2]);
     assert_eq!(sent(vec![window(vec![2], vec![])], vec![1, 9]), [1, 2]);
     assert_eq!(sent(vec![window(vec![], vec![])], vec![9]), [0, 1, 2]);
+}
+
+/// The rows a scan sends to a window's tasks, or to its one root, are every row; or, under a
+/// rank's limit, the first of each partition, whatever ranks are beside it. The query's own
+/// LIMIT, which counts rows after its windows, cuts none.
+#[test]
+fn a_rank_s_limit_goes_to_the_scans() {
+    let ranked = |rank, at_most| Window {
+        column: 9,
+        function: WindowFunction::Rank { rank, at_most },
+        partition: vec![2],
+        order: vec![key(0)],
+    };
+    let kept = |windows: &[Window]| {
+        let limit = Some(Limit {
+            skip: 0,
+            fetch: Some(5),
+        });
+        let (windows, project) = (windows.to_vec(), Some(vec![1, 9]));
+        let shapes = [
+            Shape::Rows {
+                windows: windows.clone(),
+                sort: Vec::new(),
+                limit,
+                project: project.clone(),
+                sink: Sink::ROWS,
+            },
+            Shape::HashWindows {
+                partitioning: Partitioning::by(vec![2], 4),
+                windows,
+                sort: Vec::new(),
+                limit,
+                project,
+                sink: Sink::ROWS,
+                writers: 1,
+            },
+        ];
+        shapes.map(|shape| match output(&shape) {
+            ScanOutput::Rows(rows) => rows.keep,
+            other => panic!("{other:?}"),
+        })
+    };
+    let every = ranked(Rank::Rank, None);
+    let first = ranked(Rank::RowNumber, Some(3));
+    assert_eq!(kept(std::slice::from_ref(&every)), [Keep::All, Keep::All]);
+    let limited = Keep::First(first.clone());
+    assert_eq!(kept(&[every, first]), [limited.clone(), limited]);
 }
 
 /// A scan of four row groups, units {0}, {1, 2} and {3}, whose rows go to a top-k on `keys`.

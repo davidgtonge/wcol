@@ -1,8 +1,12 @@
 //! Which ready task an executor runs next: the earliest tier's, or one a seed picks.
 
-/// Of the ready tasks, the one of the earliest tier, then the first in plan order: scans first.
-pub(super) fn earliest_tier(ready: &[usize], tiers: &[u32]) -> Option<usize> {
-    (0..ready.len()).min_by_key(|i| (tiers[ready[*i]], ready[*i]))
+use super::table::ReadyPlace;
+
+/// Where, of the ready tasks, the one of the earliest tier is, then the first in plan order: scans
+/// first.
+pub(super) fn earliest_tier(ready: &[usize], tiers: &[u32]) -> Option<ReadyPlace> {
+    let first = (ready.iter().enumerate()).min_by_key(|&(_, &at)| (tiers[at], at));
+    first.map(|(place, _)| ReadyPlace(place))
 }
 
 /// A small seeded generator, so a seed names one interleaving on every machine.

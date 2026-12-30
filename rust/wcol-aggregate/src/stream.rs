@@ -23,7 +23,7 @@
 
 use crate::frame::Origin;
 use wcol_data::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
-use wcol_data::wcs_frame::{read_header, Carry, HeaderError};
+use wcol_data::wcs_frame::{read_header, Carry, Header, HeaderError};
 
 pub const HEADER_BYTES: usize = wcs::WCS_HEADER_BYTES;
 pub const MAX_PAYLOAD: usize = wcs::WCS_MAX_PAYLOAD;
@@ -117,12 +117,11 @@ enum Life {
     Failed,
 }
 
-impl StreamState {
-    /// A stream that carries a cut frame in `carry`'s storage, allocating [`MAX_FRAME`] bytes
-    /// the first time a frame is cut if it holds fewer: empty to allocate only then.
-    pub fn new(carry: Box<[u8]>) -> Self {
+impl Default for StreamState {
+    /// A stream with no bytes yet, which allocates for a cut frame only once one is cut.
+    fn default() -> Self {
         Self {
-            carry: Carry::with_storage(carry.into()),
+            carry: Carry::default(),
             lent: None,
             origin: Origin::Process,
             life: Life::Unopened,
@@ -279,7 +278,13 @@ pub fn write_header(out: &mut [u8], kind: FrameKind, len: usize) {
         FrameKind::End => FRAME_END,
         FrameKind::Dictionary => FRAME_DICTIONARY,
     };
-    wcs::write_header(out, frame_type, 0, 0, len);
+    let header = Header {
+        frame_type,
+        partition: 0,
+        payload: len,
+        sequence: 0,
+    };
+    wcs::write_header(out, header);
 }
 
 impl From<HeaderError> for StreamError {

@@ -12,223 +12,31 @@
 
 use crate::plan::refusal::{bad_input, refused};
 use std::borrow::Cow;
-use std::ops::Range;
-use std::sync::Arc;
 
-#[cfg(feature = "trino")]
-use crate::plan::column_types::alike;
-use crate::plan::column_types::typed_step;
 use crate::plan::execution_graph::ExecutionPlan;
-use crate::plan::job_plan::take_footers;
+use crate::plan::job_plan::table_format;
 use crate::plan::join_plan::plan_join;
-use crate::plan::output_plan::TARGET_ROW_GROUP_ROWS;
-use crate::plan::physical_plan::{
-    GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
-    ESTIMATED_GROUP_BYTES,
-};
-use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
-use crate::plan::result::row_frames;
+use crate::plan::made_rows::plan_made_rows;
+use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, Sink, ESTIMATED_GROUP_BYTES};
+use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
+use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
-    excluded, listed, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
-    OutputItem, Reads, Source, TableShape, Value, Written,
+    excluded, implied_most, left_out, listed, null_type, set_joined, subquery, Answer, CastKind,
+    Inlined, Nesting, NumberKind, Reads, Value, Written, MAX_LISTED,
 };
-use crate::plan::table_files::{TableFile, TableFiles};
-use crate::plan::union_table::{cast_floats, union_columns, written_columns};
-use wcol_data::catalog::CatalogColumn;
-use wcol_data::date::days_from_text;
-use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::{Entry, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
+use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
+use wcol_data::catalog::{CatalogColumn, TimeUnit};
+use wcol_data::date::civil_from_days;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::{Entry, RowBatchWcsIngress};
+use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
-use wcol_exec::tasks::finalise::coordinator::ExportFormat;
-use wcol_exec::tasks::join::joins_on;
-use wcol_parquet::Plan;
+use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
 /// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
 /// The list is also every scan's literals, which a host carries to each.
-const MAX_SET_BYTES: usize = 4 << 20;
-/// The most values a list within [`MAX_SET_BYTES`] holds: as many numbers.
-const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) as u64;
-
-/// The tables a job's graphs read: its own, in its request's order, then each table step's, in
-/// the order the steps ran.
-#[derive(Default)]
-pub struct Sources {
-    tables: Vec<SourceTable>,
-}
-
-/// How many integers there are from the least to the greatest of column `leaf` in `files`, where
-/// every row group's statistics have both.
-fn integers_between(files: &[(String, TableFile)], leaf: usize) -> Option<u64> {
-    let files = TableFiles::of(files);
-    let chunks = (files.objects().iter()).flat_map(|(_, footer)| &footer.chunks);
-    let (mut least, mut most) = (i64::MAX, i64::MIN);
-    for chunk in chunks.filter(|chunk| chunk.leaf as usize == leaf) {
-        least = least.min(chunk.min_i64?);
-        most = most.max(chunk.max_i64?);
-    }
-    (least <= most).then(|| most.abs_diff(least).saturating_add(1))
-}
-
-/// A table a job's graphs read.
-pub struct SourceTable {
-    name: String,
-    /// Its files by id, whose columns are the table's: of a table that has no data files, one of
-    /// no rows, which no host has.
-    files: Vec<(String, TableFile)>,
-    /// Where its objects are among those of all the tables, in their order: the ReadAt sources
-    /// its scans read. A host lists the objects it keeps so, after the job's sources.
-    places: Range<usize>,
-    /// [`TableFiles::statistics`] of its files, if the host keeps them.
-    statistics: Option<Arc<ParquetMetadataCatalog>>,
-    /// Of a step's table, what DuckDB computes the numbers of each of its columns as.
-    numbers: Option<Vec<NumberKind>>,
-}
-
-/// The columns a step writes.
-pub(crate) struct StepColumns {
-    pub results: Vec<ResultColumn>,
-    numbers: Vec<NumberKind>,
-}
-
-impl StepColumns {
-    /// `results`, the result columns `output` of a query.
-    pub fn new(results: Vec<ResultColumn>, output: &[OutputItem]) -> Self {
-        let numbers = output.iter().map(|item| item.number).collect();
-        Self { results, numbers }
-    }
-}
-
-impl SourceTable {
-    pub(crate) fn files(&self) -> TableFiles<'_> {
-        TableFiles::of(&self.files)
-    }
-
-    pub fn places(&self) -> &Range<usize> {
-        &self.places
-    }
-
-    /// Whether it is one of the job's own, not one a step wrote.
-    pub fn is_own(&self) -> bool {
-        self.numbers.is_none()
-    }
-
-    /// What DuckDB computes the numbers of its columns as: of a step's table alone.
-    pub fn numbers(&self) -> &[NumberKind] {
-        self.numbers.as_deref().unwrap_or(&[])
-    }
-
-    /// What planning reads of it: its scans read its objects where they are among all the
-    /// tables'.
-    pub(crate) fn planned(&self) -> WcolResult<Table<'_>> {
-        let (files, start) = (self.files(), self.places.start);
-        match &self.statistics {
-            Some(known) => Table::known(files, Cow::Borrowed(known), start),
-            None => Table::new(files, start),
-        }
-    }
-}
-
-impl Sources {
-    /// The next table, `name`, of `files` by id, of which a host has the first `hosted`.
-    fn push(
-        &mut self,
-        name: &str,
-        files: Vec<(String, TableFile)>,
-        hosted: usize,
-        statistics: Option<Arc<ParquetMetadataCatalog>>,
-        numbers: Option<Vec<NumberKind>>,
-    ) {
-        let start = self.tables.last().map_or(0, |table| table.places.end);
-        self.tables.push(SourceTable {
-            name: name.to_string(),
-            files,
-            places: start..start + hosted,
-            statistics,
-            numbers,
-        });
-    }
-
-    /// The job's next table, `table`, its files `files` by id, and their `statistics` if the host
-    /// keeps them: each before any step's.
-    pub fn add_own(
-        &mut self,
-        table: &str,
-        files: Vec<(String, TableFile)>,
-        statistics: Option<Arc<ParquetMetadataCatalog>>,
-    ) {
-        let hosted = files.len();
-        self.push(table, files, hosted, statistics, None);
-    }
-
-    /// The job's next table, `table`, which has no data files, and `columns`' schema: a footer of
-    /// no rows.
-    pub fn add_empty(&mut self, table: &str, columns: Plan) {
-        let file = TableFile::Parquet(Arc::new(columns));
-        self.push(table, vec![(table.to_string(), file)], 0, None, None);
-    }
-
-    /// What a query's rewrites know of the job's own tables.
-    pub fn shapes(&self) -> Vec<TableShape<'_>> {
-        let own = self.tables.iter().filter(|table| table.is_own());
-        own.filter_map(|table| {
-            let files = &table.files;
-            let leaves = files.first()?.1.leaves();
-            Some(TableShape {
-                name: &table.name,
-                columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
-                joins_on: leaves.iter().map(|leaf| joins_on(leaf.physical)).collect(),
-                #[cfg(feature = "trino")]
-                alike: leaves.iter().map(alike).collect(),
-                rows: files.iter().map(|(_, file)| file.rows()).sum(),
-                values: Box::new(|leaf| integers_between(files, leaf)),
-            })
-        })
-        .collect()
-    }
-
-    /// Table `from`.
-    pub fn table(&self, from: &str) -> WcolResult<&SourceTable> {
-        let table = self
-            .tables
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(from));
-        table.ok_or_else(|| {
-            let message = format!("FROM {from} is not a table in sources");
-            bad_input(message)
-        })
-    }
-
-    /// The table nested query `id` wrote of its `columns`, from `step`, the footers its
-    /// host read of the objects it kept: its name. Its next objects, where the step before this
-    /// one wrote it too.
-    fn add(&mut self, id: usize, mut step: &[u8], columns: StepColumns) -> WcolResult<String> {
-        let name = format!("#{id}");
-        let footers = take_footers(&mut step)?;
-        if !step.is_empty() {
-            return Err("trailing bytes after a table step's footers".into());
-        }
-        let typed = footers.into_iter().map(|footer| {
-            let typed = typed_step(Arc::unwrap_or_clone(footer), &columns.results);
-            TableFile::Parquet(Arc::new(typed))
-        });
-        let last = self.tables.last_mut().filter(|last| last.name == name);
-        let first = last.as_ref().map_or(0, |table| table.files.len());
-        let ids = (first..).map(|at| format!("{name}#{at}"));
-        let files: Vec<_> = ids.zip(typed).collect();
-        match last {
-            Some(table) => {
-                table.places.end += files.len();
-                table.files.extend(files);
-            }
-            None => {
-                let hosted = files.len();
-                self.push(&name, files, hosted, None, Some(columns.numbers));
-            }
-        }
-        Ok(name)
-    }
-}
+const MAX_SET_BYTES: usize = MAX_LISTED as usize * wcol_predicate::in_value_bytes(None);
 
 /// What a query job's nested queries answered, from the steps run so far.
 pub enum Answered<'s, 'a> {
@@ -239,8 +47,8 @@ pub enum Answered<'s, 'a> {
     Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
 }
 
-/// A nested query's graph, its physical plan and the columns it gives.
-type Step = (ExecutionPlan, WcolPhysicalPlan, StepColumns);
+/// A nested query's graph, its estimated group-state bytes and the columns it gives.
+type Step = (ExecutionPlan, GroupBytes, StepColumns);
 
 /// Why no more nested queries are answered.
 enum Stop {
@@ -287,8 +95,7 @@ pub fn answer_subqueries<'s, 'a>(
     match answer_each(written, sources, &mut given, batch_rows, config) {
         Ok((written, answers)) => Ok(Answered::All(Box::new(written), answers, given.0)),
         Err(Stop::Run(step)) => {
-            let (exec, plan, columns) = *step;
-            let group_bytes = plan.estimated_group_bytes();
+            let (exec, group_bytes, columns) = *step;
             Ok(Answered::Next(exec, columns.results, group_bytes))
         }
         Err(Stop::Failed(error)) => Err(error),
@@ -315,20 +122,36 @@ fn answer_each<'a>(
             answers.push(Answer::Merged);
             continue;
         }
-        let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_VALUES);
-        let step = match nesting {
-            Nesting::Operand { first, count } => {
-                let operand = |id| {
-                    let found = subquery(&written, id, &answers).map_err(sql_error)?;
-                    found.ok_or_else(|| WcolError::from("a UNION's operands are not numbered"))
-                };
-                let operands = (first..first + count).map(operand);
-                let operands = operands.collect::<WcolResult<_>>()?;
-                plan_operand(operands, id - first, sources, batch_rows, config)?
+        if let Some(most) = implied_most(&written, id) {
+            answers.push(
+                match answer_implied(nested, most, sources, given, batch_rows, config)? {
+                    Some(values) => Answer::Values(values),
+                    None => {
+                        left_out(&mut written, id);
+                        Answer::Merged
+                    }
+                },
+            );
+            continue;
+        }
+        if let Nesting::Operand { first, count } = nesting {
+            let operand = |id| {
+                let found = subquery(&written, id, &answers).map_err(sql_error)?;
+                found.ok_or_else(|| WcolError::from("a UNION's operands are not numbered"))
+            };
+            let operands = (first..first + count).map(operand);
+            let operands = operands.collect::<WcolResult<_>>()?;
+            for (id, step) in (first..).zip(plan_union(operands, sources, batch_rows, config)?) {
+                let (footers, columns) = given.take(step)?;
+                let table = sources.add(first, &footers, columns)?;
+                check_excluded(&written, id, sources.table(&table)?)?;
+                answers.push(Answer::Table(table));
             }
-            _ => plan_nested(nested, sources, batch_rows, config)?,
-        };
-        if nesting == Nesting::Listed && !cut && may_be_past_cap(&step.1) {
+            continue;
+        }
+        let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_LISTED);
+        let step = plan_nested(nested, sources, batch_rows, config)?;
+        if nesting == Nesting::Listed && !cut && may_be_past_cap(step.1) {
             if let Some(joined) = set_joined(&written, id) {
                 let answer = answer_set(&joined, &answers, sources, given, batch_rows, config)?;
                 if matches!(answer, Answer::Table(_)) {
@@ -339,29 +162,52 @@ fn answer_each<'a>(
             }
         }
         let (rows, columns) = given.take(step)?;
-        let table = match nesting {
-            Nesting::Table => Some(id),
-            Nesting::Operand { first, .. } => Some(first),
-            _ => None,
-        };
-        if let Some(table) = table {
-            let table = sources.add(table, &rows, columns)?;
+        if nesting == Nesting::Table {
+            let table = sources.add(id, &rows, columns)?;
             check_excluded(&written, id, sources.table(&table)?)?;
             answers.push(Answer::Table(table));
             continue;
         }
         match values(&rows, &columns)? {
-            Ok(values) => answers.push(Answer::Values(values)),
+            Ok(mut values) => {
+                if nesting == Nesting::Value && values.is_empty() {
+                    values.push(null_value(&columns));
+                }
+                answers.push(Answer::Values(values));
+            }
             Err(unlisted) => written = set_joined(&written, id).ok_or(unlisted)?,
         }
     }
 }
 
-/// Whether `plan`, a set's, may give more than [`MAX_VALUES`], for all the footers tell.
-fn may_be_past_cap(plan: &WcolPhysicalPlan) -> bool {
-    let (GroupBytes::Estimate(bytes) | GroupBytes::UpperBound(bytes)) =
-        plan.estimated_group_bytes();
-    bytes > MAX_VALUES * ESTIMATED_GROUP_BYTES
+/// The values of `set`, which a join implies: `None` where they are more than `most`, or no list
+/// has them, or no step of its own can give them, or the host has no room for them, as the join
+/// runs without it. Its step has run by then all the same, and is one of those `given`.
+fn answer_implied(
+    mut set: Inlined<'_>,
+    most: u64,
+    sources: &Sources,
+    given: &mut Given<'_>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<Option<Vec<Value>>, Stop> {
+    set.query.limit = Some(most + 1);
+    let step = match plan_nested(set, sources, batch_rows, config) {
+        Err(error) if error.class() == ErrorClass::Refused => return Ok(None),
+        step => step?,
+    };
+    let (rows, columns) = given.take(step)?;
+    if !config.implied_sets {
+        return Ok(None);
+    }
+    let listed = values(&rows, &columns)?.ok();
+    Ok(listed.filter(|values| values.len() as u64 <= most))
+}
+
+/// Whether a set of `group_bytes` may give more than [`MAX_LISTED`], for all the footers tell.
+fn may_be_past_cap(group_bytes: GroupBytes) -> bool {
+    let (GroupBytes::Estimate(bytes) | GroupBytes::UpperBound(bytes)) = group_bytes;
+    bytes > MAX_LISTED * ESTIMATED_GROUP_BYTES
 }
 
 /// The set that `joined`, the query joined to it, reads as its next nested query, run once: the
@@ -379,7 +225,7 @@ fn answer_set(
     let set = set.ok_or("a set joined to its reader is not numbered as it was")?;
     let (footers, columns) = given.take(plan_nested(set, sources, batch_rows, config)?)?;
     let table = sources.add(id, &footers, columns)?;
-    if sources.table(&table)?.files().rows() <= MAX_VALUES {
+    if sources.table(&table)?.files().rows() <= MAX_LISTED {
         let listed = listed(&table).map_err(sql_error)?;
         let (rows, columns) = given.take(plan_nested(listed, sources, batch_rows, config)?)?;
         if let Ok(values) = values(&rows, &columns)? {
@@ -394,7 +240,9 @@ fn answer_set(
 /// and that has a NULL.
 fn check_excluded(written: &Written<'_>, id: usize, table: &SourceTable) -> WcolResult<()> {
     let null = |column: &CatalogColumn| column.may_be_null();
-    if excluded(written, id) && table.files().catalog()?.iter().any(null) {
+    // A set has one column, which spares a look through the whole query for any other table.
+    let one = table.files().leaves()?.len() == 1;
+    if one && excluded(written, id) && table.files().catalog()?.iter().any(null) {
         return Err(refused(
             "NOT IN of a set past an IN list's cap that has a NULL, which keeps no row",
         ));
@@ -402,46 +250,68 @@ fn check_excluded(written: &Written<'_>, id: usize, table: &SourceTable) -> Wcol
     Ok(())
 }
 
-/// The graph of operand `at` of a UNION ALL's `operands`, which writes its rows as they all write
-/// theirs, to one table ([`union_columns`]).
-fn plan_operand(
+/// The step of each of a UNION ALL's `operands`, which write their rows to one table
+/// ([`union_columns`]). Each is planned to learn what it writes, and again where that makes its
+/// query another: its NULLs typed, or its integers cast to the table's floats.
+/// A job's steps keep no plan, so this runs again for each of them.
+fn plan_union(
     mut operands: Vec<Inlined<'_>>,
-    at: usize,
     sources: &Sources,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<Step> {
-    let plan = |operand: &Inlined<'_>| plan_nested(operand.clone(), sources, batch_rows, config);
-    let mut files = Vec::with_capacity(operands.len());
-    let mut numbers = Vec::new();
-    for operand in &operands {
-        let (mut exec, _, columns) = plan(operand)?;
-        numbers.push(columns.numbers);
-        let written = written_columns(&mut exec).into_iter().next();
-        let written = std::mem::take(written.ok_or("an operand of a UNION writes no file")?);
-        let prints = columns.results.into_iter().map(|column| column.print);
-        files.push(written.into_iter().zip(prints).collect::<Vec<_>>());
+) -> WcolResult<Vec<Step>> {
+    let plan = |operand: &Inlined<'_>| -> WcolResult<(Step, Vec<(ExportColumn, Print)>)> {
+        let mut step = plan_nested(operand.clone(), sources, batch_rows, config)?;
+        let written = written_columns(&mut step.0).into_iter().next();
+        let written = written.ok_or("an operand of a UNION writes no file")?;
+        let prints = step.2.results.iter().map(|column| column.print);
+        let file = written.iter().cloned().zip(prints).collect();
+        Ok((step, file))
+    };
+    let plan_all = |operands: &[Inlined<'_>]| -> WcolResult<(Vec<_>, Vec<_>)> {
+        let planned: Vec<_> = operands.iter().map(plan).collect::<WcolResult<_>>()?;
+        Ok(planned.into_iter().unzip())
+    };
+    let (mut steps, mut files) = plan_all(&operands)?;
+    let types: Vec<Vec<_>> = (files.iter().zip(&steps))
+        .map(|(file, (_, _, columns))| {
+            let columns = file.iter().zip(&columns.numbers);
+            columns
+                .map(|((_, print), number)| null_among(*print, *number))
+                .collect()
+        })
+        .collect();
+    let mut queries: Vec<_> = operands
+        .iter_mut()
+        .map(|operand| &mut operand.query)
+        .collect();
+    if type_nulls(&mut queries, &types) {
+        (steps, files) = plan_all(&operands)?;
     }
     let table = union_columns(&files)?;
-    let operand = &mut operands[at];
-    cast_floats(&mut operand.query, &files[at], &table)?;
-    let (mut exec, physical, mut columns) = plan(operand)?;
-    for (at, number) in columns.numbers.iter_mut().enumerate() {
-        let of_each = numbers
-            .iter()
-            .filter_map(|numbers| numbers.get(at).copied());
-        *number = of_each.max().unwrap_or(*number);
+    let numbers: Vec<_> = (0..table.len())
+        .map(|at| {
+            let of_each = steps.iter().filter_map(|step| step.2.numbers.get(at));
+            of_each.max().copied()
+        })
+        .collect();
+    for ((operand, step), file) in operands.iter_mut().zip(&mut steps).zip(&files) {
+        if cast_floats(&mut operand.query, file, &table)? {
+            (*step, _) = plan(operand)?;
+        }
+        for (number, widest) in step.2.numbers.iter_mut().zip(&numbers) {
+            *number = widest.unwrap_or(*number);
+        }
+        for columns in written_columns(&mut step.0) {
+            *columns = table.iter().map(|(column, _)| column.clone()).collect();
+        }
     }
-    let table: Vec<_> = table.into_iter().map(|(column, _)| column).collect();
-    for columns in written_columns(&mut exec) {
-        columns.clone_from(&table);
-    }
-    Ok((exec, physical, columns))
+    Ok(steps)
 }
 
-/// The graph of `nested`, a query of one table among `sources`, or a JOIN of two. A subquery's
-/// root prints its one column, at most one row past what is taken: past [`MAX_VALUES`] for IN,
-/// past one for a value, so that more are refused. A table step's tasks write its rows as
+/// The graph of `nested`, a query of one table among `sources`, a JOIN of two or a VALUES. A
+/// subquery's root prints its one column, at most one row past what is taken: past [`MAX_LISTED`]
+/// for IN, past one for a value, so that more are refused. A table step's tasks write its rows as
 /// Parquet.
 fn plan_nested(
     nested: Inlined<'_>,
@@ -458,7 +328,7 @@ fn plan_nested(
     match nesting {
         Nesting::Listed | Nesting::Value => {
             let cap = if nesting == Nesting::Listed {
-                MAX_VALUES + 1
+                MAX_LISTED + 1
             } else {
                 2
             };
@@ -467,7 +337,7 @@ fn plan_nested(
             config.sink = Sink::ROWS;
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
-            config.sink = Sink::Parquet(ExportFormat::plain(TARGET_ROW_GROUP_ROWS));
+            config.sink = Sink::Parquet(table_format(&config));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,
@@ -475,6 +345,10 @@ fn plan_nested(
         }
     }
     let (exec, plan, columns) = match query.from {
+        Reads::Made(rows) => {
+            let (exec, columns) = plan_made_rows(&rows, &written, &config)?;
+            return Ok((exec, GroupBytes::NONE, columns));
+        }
         Reads::Join(_) => plan_join(query, &written, sources)?.place(batch_rows, &config)?,
         Reads::Table(table) => {
             let table = sources.table(table.0)?;
@@ -490,23 +364,50 @@ fn plan_nested(
     if matches!(nesting, Nesting::Listed | Nesting::Value) && width != 1 {
         return Err(bad_input(format!("a subquery of {width} columns, not one")));
     }
-    Ok((exec, plan, columns))
+    Ok((exec, plan.estimated_group_bytes(), columns))
+}
+
+/// The type of a NULL among values that print as `print`, `number`s in DuckDB if not texts. How
+/// they are held only tells apart those that print plain, and a DECIMAL held as an integer of its
+/// digits prints as a DECIMAL: every other number but an integer is held in a double.
+fn null_among(print: Print, number: Option<NumberKind>) -> CastKind {
+    let held = match number {
+        None => Type::Text,
+        Some(NumberKind::Integer) => Type::Int,
+        Some(_) => Type::Float,
+    };
+    null_type(print, held)
+}
+
+/// A NULL of the first of `columns` as a literal, of the type its values' literals have: a
+/// TIMESTAMP's is in microseconds ([`integer`]).
+fn null_value(columns: &StepColumns) -> Value {
+    let print = match columns.results[0].print {
+        Print::Timestamp { utc, .. } => Print::Timestamp {
+            unit: TimeUnit::Micros,
+            utc,
+        },
+        print => print,
+    };
+    Value::Null(null_among(print, columns.numbers[0]))
 }
 
 /// The values of the first of `columns` in row frames `rows`, as literals, or why no list has
 /// them: one is no literal, or together they are past [`MAX_SET_BYTES`].
 fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, WcolError>> {
     let (column, number) = (&columns.results[0], columns.numbers[0]);
-    let date = match column.print {
-        Print::Plain => false,
-        Print::Date => true,
-        Print::Decimal { .. } => false,
-        _ => {
-            return Ok(Err(refused(
-                "a subquery of a TIME, TIMESTAMP or UUID column",
-            )))
-        }
-    };
+    // A literal's time is in microseconds.
+    if let Print::Time { .. }
+    | Print::Uuid
+    | Print::Timestamp {
+        unit: TimeUnit::Nanos,
+        ..
+    } = column.print
+    {
+        return Ok(Err(refused(
+            "a subquery of a TIME or UUID column, or of a TIMESTAMP in nanoseconds",
+        )));
+    }
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
     ingress.finish_feed()?;
@@ -517,39 +418,37 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
         let found = (view.columns.iter())
             .find(|found| found.column() == column.column)
             .ok_or("a subquery's rows lack its column")?;
-        let mask = batch.effective_selection_mask();
-        for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
+        for row in 0..view.row_count {
             let value = match found.entry(row)? {
-                None => Value::Null,
-                Some(Entry::Int(days)) if date => {
-                    let (year, month, day) = wcol_data::date::civil_from_days(days);
-                    if !(1..=9999).contains(&year) {
-                        return Ok(Err(refused("a subquery's DATE outside years 1 to 9999")));
+                None => null_value(columns),
+                Some(Entry::Int(value)) => match integer(value, column.print) {
+                    Some(value) => value,
+                    None => {
+                        return Ok(Err(refused(
+                            "a subquery's DATE or TIMESTAMP outside years 1 to 9999",
+                        )))
                     }
-                    Value::Date(format!("{year:04}-{month:02}-{day:02}"))
-                }
-                Some(Entry::Int(value)) => match column.print {
-                    Print::Decimal { scale } => Value::Decimal {
-                        units: value.into(),
-                        scale,
-                    },
-                    _ => Value::Int(value),
                 },
-                Some(Entry::Float(value)) => Value::float(value, number)
-                    .ok_or_else(|| refused("a subquery's NaN or infinity"))?,
+                Some(Entry::Float(value)) => {
+                    Value::float(value, number.unwrap_or(NumberKind::Double))
+                        .ok_or_else(|| refused("a subquery's NaN or infinity"))?
+                }
                 Some(Entry::Bytes(bytes)) => {
                     let Ok(text) = std::str::from_utf8(bytes) else {
                         return Ok(Err(refused("a subquery's text that is not UTF-8")));
                     };
-                    match column.print {
-                        // A SUM past `i64`, as the finaliser writes it.
-                        Print::Decimal { scale } => {
-                            let units = text.parse().map_err(|err: std::num::ParseIntError| {
-                                format!("a subquery's DECIMAL: {err}")
-                            })?;
-                            Value::Decimal { units, scale }
-                        }
-                        _ => Value::Text(text.to_owned()),
+                    // A SUM past `i64`, as the finaliser writes it.
+                    let units = || {
+                        let units = text.parse::<i128>();
+                        units.map_err(|err| format!("a subquery's SUM: {err}"))
+                    };
+                    match (column.print, number) {
+                        (Print::Decimal { scale }, _) => Value::Decimal {
+                            units: units()?,
+                            scale,
+                        },
+                        (_, Some(_)) => Value::Sum(units()?),
+                        (_, None) => Value::Text(text.to_owned()),
                     }
                 }
             };
@@ -570,76 +469,49 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
     Ok(Ok(values))
 }
 
-/// The one row of `written` without FROM, each SELECT item a subquery's value from `answers`, as a
-/// graph of no tasks and its result columns; `None` for a query with FROM.
-pub fn one_row(
-    written: &Written<'_>,
-    answers: &[Answer],
-) -> WcolResult<Option<(ExecutionPlan, Vec<ResultColumn>)>> {
-    if written.from.source != Source::OneRow {
-        return Ok(None);
-    }
-    let clauses = written.where_.is_some() || !written.group_by.is_empty();
-    if clauses || written.having.is_some() || written.limit.is_some() || written.offset.is_some() {
-        return Err(refused(
-            "a SELECT without FROM with WHERE, GROUP BY, HAVING or LIMIT",
-        ));
-    }
-    let mut made = Vec::new();
-    let mut columns = Vec::with_capacity(written.select.len());
-    for (column, item) in (0..).zip(&written.select) {
-        let Expr::Subquery(subquery) = &item.expr else {
-            return Err(refused("a SELECT without FROM of other than subqueries"));
-        };
-        let Some(Answer::Values(values)) = answers.get(subquery.id) else {
-            return Err("a subquery used as a value has no answer".into());
-        };
-        let mut print = Print::Plain;
-        let text = |text: &str| {
-            let offsets = vec![0, text.len() as u32];
-            OwnedColumn::utf8(column, offsets, text.as_bytes().to_vec(), vec![1])
-        };
-        let int = |value: i64| OwnedColumn::i64(column, vec![value], vec![1]);
-        made.push(match one_value(values).map_err(sql_error)? {
-            Some(Value::Int(value)) => int(*value),
-            Some(Value::Float(value, _)) => OwnedColumn::f64(column, vec![*value], vec![1]),
-            Some(&Value::Decimal { units, scale }) => {
-                print = Print::Decimal { scale };
-                match i64::try_from(units) {
-                    Ok(units) => int(units),
-                    Err(_) => text(&units.to_string()),
-                }
-            }
-            Some(Value::Date(date)) => {
-                print = Print::Date;
-                int(days_from_text(date.as_bytes()).ok_or("a subquery's DATE")?)
-            }
-            Some(Value::Text(value)) => text(value),
-            Some(Value::Null) | None => OwnedColumn::i64(column, vec![0], vec![0]),
-        });
-        columns.push(ResultColumn {
-            name: item.alias.map_or("?column?", |alias| alias.0).to_string(),
-            column,
-            print,
-        });
-    }
-    let batch = OwnedWcolBatch::of_columns(made)?;
-    Ok(Some((ExecutionPlan::Footer(row_frames(batch)?), columns)))
+/// What `value`, of a column that prints as `print`, stands for: `None` of a day or time outside
+/// the years 1 to 9999, which no literal names.
+fn integer(value: i64, print: Print) -> Option<Value> {
+    let named = |days| {
+        let (year, month, day) = civil_from_days(days);
+        (1..=9999)
+            .contains(&year)
+            .then(|| format!("{year:04}-{month:02}-{day:02}"))
+    };
+    Some(match print {
+        Print::Date => Value::Date(named(value)?),
+        Print::Timestamp { unit, utc } => {
+            named(value.div_euclid(Ticks::Of(unit).per_day()))?;
+            let digits = TimeUnit::Micros.digits().checked_sub(unit.digits())?;
+            let micros = value.checked_mul(10i64.pow(digits.into()))?;
+            Value::Timestamp { micros, utc }
+        }
+        Print::Decimal { scale } => Value::Decimal {
+            units: value.into(),
+            scale,
+        },
+        Print::Boolean => Value::Truth(value != 0),
+        Print::Plain | Print::Time { .. } | Print::Uuid => Value::Int(value),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::sql_parser::parse_query;
-    use wcol_data::error::ErrorClass;
 
-    /// More than one row for a value is the request's mistake without FROM, as it is with one.
+    /// In microseconds, whatever its column counts, and none outside the years a literal names.
     #[test]
-    fn a_value_of_more_than_one_row_is_bad_input() {
-        let written = parse_query("SELECT (SELECT a FROM t) AS a").unwrap();
-        let row = |values| one_row(&written, &[Answer::Values(values)]);
-        assert!(matches!(row(vec![Value::Int(1)]), Ok(Some(_))));
-        let error = row(vec![Value::Int(1), Value::Int(2)]).unwrap_err();
-        assert_eq!(error.class(), ErrorClass::BadInput, "{error}");
+    fn a_time_is_a_value_in_the_years_a_literal_names() {
+        let read = |value, unit| integer(value, Print::Timestamp { unit, utc: true });
+        let instant = |micros| Some(Value::Timestamp { micros, utc: true });
+        assert_eq!(read(-1, TimeUnit::Millis), instant(-1000));
+        assert_eq!(read(1, TimeUnit::Seconds), instant(1_000_000));
+        assert_eq!(read(1, TimeUnit::Micros), instant(1));
+        let last = 253_402_300_800_000_000;
+        assert_eq!(read(last - 1, TimeUnit::Micros), instant(last - 1));
+        for past in [last, i64::MAX, i64::MIN] {
+            assert_eq!(read(past, TimeUnit::Micros), None, "{past}");
+        }
+        assert_eq!(integer(-719_163, Print::Date), None);
     }
 }

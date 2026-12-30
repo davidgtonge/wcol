@@ -35,7 +35,7 @@ fn range_shards_match_global_order_across_row_groups() {
         let sorted = sort_rows(std::slice::from_ref(&batch), &case.row_keys).unwrap();
         let expected = read_i64(&sorted);
         let plan = plan_for(&sorted, &case.keys);
-        let parts = split_owned_batch(&plan, &batch).unwrap();
+        let parts = split_owned_batch(&plan, batch.clone()).unwrap();
         let mut concatenated = Vec::new();
         let mut previous_shard_end: Option<Row> = None;
         for (part_index, part) in parts.iter().enumerate() {
@@ -229,9 +229,11 @@ fn read_i64(batch: &OwnedWcolBatch) -> Vec<Vec<Cell>> {
     view.columns
         .iter()
         .map(|col| match col {
-            WcolColumn::I64 { values, nulls, .. } => values
+            WcolColumn::I64 {
+                values, present, ..
+            } => values
                 .iter()
-                .zip(nulls.iter())
+                .zip(present.iter())
                 .map(|(value, present)| if *present == 0 { None } else { Some(value) })
                 .collect(),
             _ => panic!("expected i64 columns"),

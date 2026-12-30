@@ -13,7 +13,7 @@ use wcol_aggregate::combine::{
 };
 use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 
@@ -161,20 +161,20 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
 #[test]
 fn a_combiner_allocates_its_bytes_once_and_never_after() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::schema::{Part, APPROX_DISTINCT};
+    use wcol_aggregate::schema::Part;
     let aggs = vec![
         AggSpec {
-            kind: 0,
+            kind: AggKind::CountStar,
             column: 1,
             agg: Agg::Count,
         },
         AggSpec {
-            kind: APPROX_DISTINCT,
+            kind: AggKind::ApproxDistinct,
             column: 1,
             agg: Agg::Sketch,
         },
     ];
-    let s = Schema::new(2, 0, 0b10, aggs).unwrap();
+    let s = Schema::new(&[KeyKind::Int, KeyKind::String], aggs).unwrap();
     // 3000 rows over 500 groups with string keys, and a value each to sketch.
     let (mut offsets, mut keys, mut values) = (vec![0u32], Vec::new(), Vec::new());
     let mut hashes = Vec::new();
@@ -248,16 +248,16 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
     const WINDOW: usize = 1 << 18;
     const BATCH: usize = 1 << 12;
     let count = AggSpec {
-        kind: 0,
+        kind: AggKind::CountStar,
         column: 1,
         agg: Agg::Count,
     };
     let sum = AggSpec {
-        kind: 2,
+        kind: AggKind::Sum,
         agg: Agg::SumInt,
         ..count
     };
-    let s = Schema::new(2, 0, 0b10, vec![count, sum]).unwrap();
+    let s = Schema::new(&[KeyKind::Int, KeyKind::String], vec![count, sum]).unwrap();
     let mut c = Combiner::new(CombinerConfig {
         key_bytes: 2 * s.max_key_bytes(),
         sketch_bytes: s.max_sketch_bytes(),

@@ -4,10 +4,12 @@ use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use wcol_data::catalog::{PhysicalType, TimeUnit};
+use wcol_data::date::add_days;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
 use wcol_parquet::footer::PageRanges;
+use wcol_parquet::footer_plan::SplitHint;
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +29,7 @@ pub struct ChunkMeta {
     pub dictionary_bytes: Option<u64>,
     /// Whether its page headers' ranges are believed ([`wcol_parquet::footer::Chunk::page_ranges`]).
     pub page_ranges: PageRanges,
-    /// Footer integer `(min, max)` of the chunk's non-null values (see [`int_range`]).
+    /// [`wcol_parquet::footer_plan::Chunk::int_range`].
     pub int_range: Option<(i64, i64)>,
 }
 
@@ -35,15 +37,6 @@ impl ChunkMeta {
     /// As [`wcol_parquet::footer::Chunk::weight`].
     pub fn weight(&self) -> u64 {
         self.uncompressed.map_or(self.length, NonZeroU64::get)
-    }
-}
-
-/// A chunk's integer bounds, read as signed, as the scanner widens INT32 and INT64: `None`
-/// when the footer lacks one, or gives a max below the min.
-pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)> {
-    match (min, max) {
-        (Some(min), Some(max)) if min <= max => Some((min, max)),
-        _ => None,
     }
 }
 
@@ -79,7 +72,7 @@ impl ParquetObject {
 
 /// What the footers say of one column's values over a whole table. Each is `None` where they
 /// do not say, or the planner should not trust what they say.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct LeafStats {
     /// Its Parquet physical type; `None` for a column between the leaves and a computed one.
     pub physical: Option<PhysicalType>,
@@ -89,14 +82,10 @@ pub struct LeafStats {
     /// column's would take ([`ParquetMetadataCatalog::computed_dictionary_bytes`]). See
     /// [`few_valued_key`].
     pub dictionary_bytes: Option<u64>,
-    /// Its least integer.
-    pub min_i64: Option<i64>,
-    /// Its greatest integer.
-    pub max_i64: Option<i64>,
-    /// Its lexicographic least value.
-    pub min_bytes: Option<Vec<u8>>,
-    /// Its lexicographic greatest value.
-    pub max_bytes: Option<Vec<u8>>,
+    /// Its least and greatest integer, as proof: no row's is outside them.
+    pub int_range: Option<IntRange>,
+    /// Where to split a range sort by it, if it is no integer: never proof of what its rows hold.
+    pub split_hint: SplitHint,
 }
 
 impl LeafStats {
@@ -107,15 +96,10 @@ impl LeafStats {
             ..Self::default()
         }
     }
-
-    /// Its integer bounds, where the footers give both.
-    fn int_range(&self) -> Option<IntRange> {
-        self.min_i64.zip(self.max_i64)
-    }
 }
 
 /// What planning reads of one table's files, or of a join's two.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ParquetMetadataCatalog {
     /// Its Parquet objects, in job-source order: a CSV file, a table in memory and a join's
     /// rows have none.
@@ -138,7 +122,7 @@ fn min_known(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// An integer column's least and greatest values.
-type IntRange = (i64, i64);
+pub(crate) type IntRange = (i64, i64);
 
 /// The integers a scan computes a value in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +185,9 @@ fn cast_statistics(
         }
         CastTo::Int64 | CastTo::TryInt64 => (distinct, range),
         CastTo::Float | CastTo::TryFloat => (distinct, None),
+        // Those it keeps are the column's own.
+        CastTo::Digits(_) | CastTo::TryDigits(_) => (distinct, range),
+        CastTo::Shortened(_) => (distinct, None),
     }
 }
 
@@ -210,7 +197,11 @@ fn day_statistics(
     distinct: Option<u64>,
     range: Option<IntRange>,
 ) -> (Option<u64>, Option<IntRange>) {
-    let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
+    let ticks = Ticks::Of(unit);
+    let day = |value: i64| match ticks.is_infinite(value) {
+        true => value.signum() * Ticks::Days.infinity(),
+        false => value.div_euclid(ticks.per_day()),
+    };
     let range = range.map(|(min, max)| (day(min), day(max)));
     let days = range.and_then(|(min, max)| u64::try_from(max - min + 1).ok());
     (min_known(distinct, days), range)
@@ -229,10 +220,10 @@ fn trunc_minute_statistics(
     (min_known(distinct, minutes), range)
 }
 
-/// The least and greatest values a date's `field` may have: a year has neither.
+/// The least and greatest values a date's `field` may have: none of one that counts on.
 fn date_part_range(field: DateField) -> Option<IntRange> {
     match field {
-        DateField::Year => None,
+        DateField::Year | DateField::MonthNumber | DateField::QuarterNumber => None,
         DateField::Month => Some((1, 12)),
         DateField::Day => Some((1, 31)),
         DateField::Week => Some((1, 53)),
@@ -246,9 +237,36 @@ fn date_part_range(field: DateField) -> Option<IntRange> {
     }
 }
 
+/// Whether column `id`, which counts `ticks`, may hold an infinite date or time: one of `computed`
+/// may if what it is made of may, and a file's unless its `range` rules them out.
+pub(crate) fn may_be_infinite(
+    id: u32,
+    ticks: Ticks,
+    computed: &[Computed],
+    range: &impl Fn(u32) -> Option<IntRange>,
+) -> bool {
+    match computed.iter().find(|column| column.id == id) {
+        None => {
+            range(id).is_none_or(|(min, max)| min <= -ticks.infinity() || max >= ticks.infinity())
+        }
+        Some(column) => match column.expr {
+            ColumnExpr::Constant(Value::Int(value)) => ticks.is_infinite(value),
+            ColumnExpr::DateTrunc { column, ticks, .. }
+            | ColumnExpr::AddInterval { column, ticks, .. } => {
+                may_be_infinite(column, ticks, computed, range)
+            }
+            ColumnExpr::AddDays { column, .. } => may_be_infinite(column, ticks, computed, range),
+            ColumnExpr::Day { column, unit } => {
+                may_be_infinite(column, Ticks::Of(unit), computed, range)
+            }
+            _ => true,
+        },
+    }
+}
+
 /// The column a scan fills with each row's id: the one after the last of a table's `leaves`.
 /// `None` when the leaves are unknown.
-pub fn row_id_column(leaves: usize) -> Option<u32> {
+pub(crate) fn row_id_column(leaves: usize) -> Option<u32> {
     (leaves > 0).then_some(leaves as u32)
 }
 
@@ -270,8 +288,7 @@ impl ParquetMetadataCatalog {
             let leaf = &mut out.leaves[at];
             leaf.physical = Some(physical);
             leaf.distinct_upper = distinct;
-            leaf.min_i64 = range.map(|(min, _)| min);
-            leaf.max_i64 = range.map(|(_, max)| max);
+            leaf.int_range = range;
             leaf.dictionary_bytes = dictionary;
         }
         Cow::Owned(out)
@@ -311,7 +328,7 @@ impl ParquetMetadataCatalog {
         computed: &[Computed],
     ) -> (PhysicalType, Option<u64>, Option<IntRange>) {
         let distinct = |id: u32| self.leaf(id)?.distinct_upper;
-        let range = |id: u32| self.leaf(id)?.int_range();
+        let range = |id: u32| self.leaf(id)?.int_range;
         let (distinct, range) = match *expr {
             ColumnExpr::Case {
                 ref branches,
@@ -364,10 +381,26 @@ impl ParquetMetadataCatalog {
             }
             ColumnExpr::DateTrunc { column: id, .. }
             | ColumnExpr::AddInterval { column: id, .. }
-            | ColumnExpr::Strftime { column: id, .. } => (distinct(id), None),
-            ColumnExpr::DateSub { from, to, .. } => {
+            | ColumnExpr::Strftime { column: id, .. }
+            | ColumnExpr::Printed { column: id, .. } => (distinct(id), None),
+            ColumnExpr::DateSub {
+                from,
+                to,
+                field,
+                ticks,
+            } => {
                 let pairs = distinct(from).zip(distinct(to));
-                (pairs.and_then(|(from, to)| from.checked_mul(to)), None)
+                let days = (range(to).zip(range(from)))
+                    .filter(|_| field == DateField::Day && ticks == [Ticks::Days; 2])
+                    .and_then(|(to, from)| arith_range(ArithOp::Sub, to, from, IntWidth::Int64));
+                (pairs.and_then(|(from, to)| from.checked_mul(to)), days)
+            }
+            ColumnExpr::AddDays { column: id, days } => {
+                let pairs = distinct(id).zip(distinct(days));
+                let range = (range(id).zip(range(days))).and_then(|((min, max), (less, more))| {
+                    Some((add_days(min, less)?, add_days(max, more)?))
+                });
+                (pairs.and_then(|(day, days)| day.checked_mul(days)), range)
             }
             ColumnExpr::ByteLength { text }
             | ColumnExpr::CharLength { text }
@@ -417,7 +450,7 @@ impl ParquetMetadataCatalog {
 
     /// A table of `leaves` whose files say nothing of their values.
     #[cfg(any(feature = "csv", feature = "native"))]
-    pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
+    pub(crate) fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
         Self {
             leaves: (leaves.iter().map(|leaf| LeafStats::of(leaf.physical))).collect(),
             row_id: row_id_column(leaves.len()),
@@ -427,10 +460,10 @@ impl ParquetMetadataCatalog {
 
     /// One table backed by `objects` (same schema), in job-source order. Column statistics
     /// cover every object's chunks, so a table split into parts plans like the whole file.
-    pub fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
+    pub(crate) fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
         use wcol_parquet::footer_plan::Chunk;
         use wcol_parquet::{
-            leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds,
+            leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_ranges, leaf_split_hints,
         };
         let leaves = objects
             .first()
@@ -439,22 +472,20 @@ impl ParquetMetadataCatalog {
             .iter()
             .flat_map(|(_, footer)| &footer.chunks)
             .collect();
-        let (min_i64, max_i64) = leaf_int_bounds(leaves, &chunks);
         let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
-        let (mut min_bytes, mut max_bytes) = leaf_byte_bounds(leaves.len(), &plans);
+        let int_ranges = leaf_int_ranges(leaves.len(), &plans);
+        let mut split_hints = leaf_split_hints(leaves.len(), &plans);
         let distinct_upper = leaf_distinct_upper(leaves, &chunks);
         let dictionary_bytes = leaf_dictionary_bytes(leaves, &chunks);
         // Each of these is as long as `leaves`. By index, which a plan of a hundred columns
-        // builds in a fifth of the instructions a zip of the five vectors took.
+        // builds in a fifth of the instructions a zip of the vectors took.
         let stats = (leaves.iter().enumerate())
             .map(|(at, leaf)| LeafStats {
                 physical: Some(leaf.physical),
                 distinct_upper: distinct_upper[at],
                 dictionary_bytes: dictionary_bytes[at],
-                min_i64: min_i64[at],
-                max_i64: max_i64[at],
-                min_bytes: min_bytes[at].take(),
-                max_bytes: max_bytes[at].take(),
+                int_range: int_ranges[at],
+                split_hint: std::mem::take(&mut split_hints[at]),
             })
             .collect();
         Self {
@@ -477,7 +508,7 @@ impl ParquetMetadataCatalog {
                             encodings: chunk.pages.encodings,
                             dictionary_bytes: chunk.pages.dictionary,
                             page_ranges: chunk.pages.page_ranges,
-                            int_range: int_range(chunk.min_i64, chunk.max_i64),
+                            int_range: chunk.int_range,
                         })
                         .collect(),
                     deleted: footer.deleted.clone(),
@@ -500,13 +531,11 @@ mod tests {
         let catalog = ParquetMetadataCatalog {
             leaves: vec![
                 LeafStats {
-                    min_i64: Some(0),
-                    max_i64: Some(i64::from(i32::MAX)),
+                    int_range: Some((0, i64::from(i32::MAX))),
                     ..LeafStats::of(PhysicalType::Int32)
                 },
                 LeafStats {
-                    min_i64: Some(i64::MIN),
-                    max_i64: Some(119),
+                    int_range: Some((i64::MIN, 119)),
                     ..LeafStats::of(PhysicalType::Int64)
                 },
             ],
@@ -541,6 +570,52 @@ mod tests {
             ticks: Ticks::Of(TimeUnit::Seconds),
         };
         assert_eq!(range(minute), None);
+    }
+
+    /// A file's range rules an infinite date out, for what is cut or moved of it too.
+    #[test]
+    fn a_range_rules_an_infinite_date_out() {
+        let micros = Ticks::Of(TimeUnit::Micros);
+        let start = |column, ticks| ColumnExpr::DateTrunc {
+            column,
+            field: DateField::Hour,
+            ticks,
+        };
+        let day_of = |column| ColumnExpr::Day {
+            column,
+            unit: TimeUnit::Micros,
+        };
+        let computed = [
+            (10, start(0, Ticks::Days)),
+            (11, start(3, micros)),
+            (12, ColumnExpr::Constant(Value::Int(i64::MAX))),
+            (13, day_of(4)),
+            (14, day_of(3)),
+        ]
+        .map(|(id, expr)| Computed { id, expr });
+        let last = i64::from(i32::MAX);
+        let ranges = [
+            Some((-5, last - 1)),
+            Some((-5, last)),
+            Some((-last, 5)),
+            None,
+            Some((0, last)),
+        ];
+        let infinite =
+            |id, ticks| may_be_infinite(id, ticks, &computed, &|id: u32| ranges[id as usize]);
+        for (id, expected) in [
+            (0, false),
+            (1, true),
+            (2, true),
+            (3, true),
+            (13, false),
+            (14, true),
+        ] {
+            assert_eq!(infinite(id, Ticks::Days), expected, "{id}");
+        }
+        for (id, expected) in [(4, false), (3, true), (10, false), (11, true), (12, true)] {
+            assert_eq!(infinite(id, micros), expected, "{id}");
+        }
     }
 
     #[test]

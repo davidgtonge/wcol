@@ -16,6 +16,16 @@ fn column(name: &str, optional: bool, physical: PhysicalType) -> ParquetSinkColu
     }
 }
 
+/// Pages take no place of a dictionary's whose rows are not yet written: they would be lost.
+#[test]
+fn pages_over_a_gathering_dictionary_are_a_bug() {
+    let dictionary = Dictionary::new(&column("n", false, Int32)).unwrap();
+    let mut pages = Pages::Gathering(dictionary);
+    let error = pages.push((vec![0], Default::default())).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Bug);
+    assert!(pages.take_dictionary().is_some());
+}
+
 /// One partition's rows use a few entries of their batch's dictionary; writing all of it
 /// made `partitionBy` files five times the size of an unpartitioned export.
 #[test]
@@ -46,13 +56,13 @@ fn presence_goes_on_from_one_batch_to_the_next() {
     let batch = WcolColumn::I64 {
         column: 0,
         values: wcol_data::IntValues::I64(&[0, 1, 2, 3, 4, 5, 6]),
-        nulls: &[1, 0, 1, 1, 0, 1, 1],
+        present: &[1, 0, 1, 1, 0, 1, 1],
     };
-    held.extend(&schema, &batch, Selected::of(None, 7).first(5))
+    let mut mask = SelectionMask::all(7);
+    held.extend(&schema, &batch, Selected::of(&mask).first(5))
         .unwrap();
-    // Rows 0, 1, 4, 5 and 6.
-    held.extend(&schema, &batch, Selected::of(Some(&[0b111_0011]), 7))
-        .unwrap();
+    (2..4).for_each(|row| mask.set_selected(row, false));
+    held.extend(&schema, &batch, Selected::of(&mask)).unwrap();
     assert_eq!(held.present, [0b0010_1101, 0b11]);
     assert!(
         matches!(held.values, HeldValues::Plain(Values::I64(values)) if values == [0, 2, 3, 0, 5, 6])
@@ -120,6 +130,64 @@ fn footer_of(file: &[u8]) -> &[u8] {
     let (rest, trailer) = file.split_at(file.len() - 8);
     let len = u32::from_le_bytes(trailer[..4].try_into().unwrap());
     &rest[rest.len() - len as usize..]
+}
+
+/// What a sink of one text column, of at most `max_row_groups` row groups, writes from batches of
+/// dictionary ids: each batch's entries, and how many rows go through them in turn. Its row
+/// groups' rows, or why it stopped.
+fn rows_of_groups(
+    max_row_groups: usize,
+    batches: impl IntoIterator<Item = (Vec<String>, usize)>,
+) -> WcolResult<Vec<i64>> {
+    let config = ParquetEncodeConfig {
+        max_row_groups,
+        ..ParquetEncodeConfig::FULL_FILE
+    };
+    let mut sink =
+        ParquetEncode::open_typed(vec![column("s", false, PhysicalType::ByteArray)], config)?;
+    for (entries, rows) in batches {
+        let ids = (0..rows).map(|row| (row % entries.len()) as u32).collect();
+        let dictionary = DictEntries::byte_arrays(&entries);
+        let column = OwnedColumn::dict_id(0, ids, vec![1; rows], dictionary);
+        sink.push_rows(&OwnedWcolBatch::of_columns(vec![column])?)?;
+        assert!(sink.value_bytes() < MAX_ROW_GROUP_VALUE_BYTES, "held");
+    }
+    sink.finish_file()?;
+    let mut file = Vec::new();
+    sink.take_output(&mut file);
+    let groups = listed(footer_of(&file), 4).expect("a footer");
+    let rows = |group: Fields| group.into_iter().find_map(|(id, n)| n.filter(|_| id == 3));
+    Ok(groups.into_iter().filter_map(rows).collect())
+}
+
+/// A join's batches each have a dictionary of their own. A row group for each was past the limit
+/// of a file's row groups, which a model of a few million rows met.
+#[test]
+fn small_batches_of_other_dictionaries_share_a_row_group() {
+    let batch = |at: usize| (vec![format!("a{at}"), format!("b{at}")], 100);
+    let groups = rows_of_groups(3, (0..200).map(batch));
+    assert_eq!(groups, Ok(vec![8200, 8200, 3600]));
+}
+
+/// A dictionary of many rows stays one: a change of it ends their row group.
+#[test]
+fn a_change_of_dictionary_ends_a_row_group_of_many_rows() {
+    let batch = |at: usize| (vec![format!("a{at}")], LEAST_CODED_ROWS);
+    let groups = rows_of_groups(8, (0..3).map(batch));
+    assert_eq!(groups, Ok(vec![LEAST_CODED_ROWS as i64; 3]));
+}
+
+/// A long text that many rows share takes its bytes once as a dictionary's entry, and once a row
+/// as plain values: those are held only as far as any plain text is.
+#[test]
+fn a_long_text_of_many_rows_is_not_held_a_row_at_a_time() {
+    let batch = |at: usize| (vec![format!("{at}").repeat(30_000)], 1000);
+    let groups = rows_of_groups(8, (0..4).map(batch));
+    assert_eq!(groups, Ok(vec![1000; 4]));
+    // The second batch's rows, plain beside the first's, are written as they fill a row group.
+    let batches = [(vec!["a".into()], 1), (vec!["b".repeat(30_000)], 200)];
+    let groups = rows_of_groups(8, batches).unwrap();
+    assert_eq!((groups.len(), groups.iter().sum::<i64>()), (2, 201));
 }
 
 /// A struct's fields by id: an i64's value, and none for a field of another type.
@@ -357,7 +425,7 @@ fn opening_a_sink_reserves_no_row_group() {
     )
     .unwrap();
     assert_eq!(sink.out.pending.capacity(), 0);
-    assert!((sink.pages.iter()).all(|pages| pages.encoded.capacity() == 0));
+    assert!((sink.pages.iter()).all(|pages| matches!(pages, Pages::None)));
     for held in &sink.held {
         assert_eq!(held.present.capacity(), 0);
         match &held.values {
@@ -445,6 +513,22 @@ fn a_file_that_has_its_footer_takes_no_more_rows() {
     assert!(sink.take_pieces().is_empty());
 }
 
+/// A selection is of the batch's own rows: one of fewer or of more is the caller's fault, and
+/// none of the batch is written.
+#[test]
+fn a_selection_of_another_length_is_a_bug() {
+    let schema = vec![column("n", false, PhysicalType::Int64)];
+    let mut sink = ParquetEncode::open_typed(schema, ParquetEncodeConfig::default()).unwrap();
+    for rows in [1, 3] {
+        let error = sink
+            .push_selected(&ints(&[1, 2], &[1, 1]), &SelectionMask::all(rows))
+            .unwrap_err();
+        let text = format!("a selection of {rows} rows for a batch of 2");
+        assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, &*text));
+    }
+    assert_eq!(sink.rows, 0);
+}
+
 /// A deterministic generator for [`golden_batches`].
 struct Lcg(u64);
 
@@ -507,7 +591,7 @@ fn golden_schema() -> Vec<ParquetSinkColumn> {
 /// Sixteen batches of up to 1,500 rows: one of none, one of 30 KB texts, text short and
 /// long, ids of a dictionary that changes every fifth batch, and selections of every row,
 /// nine rows in ten, and one in 40.
-fn golden_batches(seed: u64) -> Vec<OwnedWcolBatch> {
+fn golden_batches(seed: u64) -> Vec<(OwnedWcolBatch, SelectionMask)> {
     let mut rng = Lcg(seed);
     let words: Vec<String> = (0..300)
         .map(|word| format!("entry-{}", word * 7919 % 1000))
@@ -560,50 +644,48 @@ fn golden_batches(seed: u64) -> Vec<OwnedWcolBatch> {
         ));
         let (ends, bytes) = rng.texts(rows, |_| 4);
         columns.push(OwnedColumn::utf8(9, ends, bytes, rng.present(rows, 4)));
-        let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
+        let mut mask = SelectionMask::all(rows);
         let keeps = [1, 10, 40][at % 3];
         if rows > 0 && keeps > 1 {
-            let mut mask = wcol_data::SelectionMask::with_rows(rows);
             for row in 0..rows {
                 let kept = rng.below(keeps) != 0;
                 mask.set_selected(row, kept == (keeps == 10));
             }
-            batch.set_selection_mask(mask);
         }
-        batch
+        (OwnedWcolBatch::of_columns(columns).unwrap(), mask)
     };
     (0..16).map(batch).collect()
 }
 
 /// The length and XXH3 of the file each configuration writes from [`golden_batches`], as
-/// the writer gave them before it walked selections, shared an encoder and sized its pages'
-/// room (PR 469): a change that is to write the same file leaves them as they are, and one
-/// that is not says so by changing them.
+/// the writer gave them once a change of dictionary no longer ended a short row group: a change
+/// that is to write the same file leaves them as they are, and one that is not says so by
+/// changing them.
 const GOLDEN: [(usize, u64); 24] = [
-    (1_703_853, 0x4a1d4f605a00cdc9),
-    (1_701_921, 0x32a4b87212d2c5b5),
-    (1_702_501, 0x12f0e20385bf1cea),
-    (1_702_101, 0x58c3aa497610e77c),
+    (1_703_158, 0x03576eb33bd90383),
+    (1_701_216, 0x55809a25659da738),
+    (1_701_834, 0x3bc1f653db94c0fa),
+    (1_700_838, 0xb665a28b577a11ac),
     (1_512_344, 0x7da1adeb8d10ba12),
-    (1_506_643, 0x57d2ab33079728e1),
-    (1_429_370, 0x6f986110f40012f1),
-    (1_378_842, 0x57a6dd85a729f027),
+    (1_523_310, 0xe5625d5f42be79cc),
+    (1_391_478, 0x16b697fe6e7c24c1),
+    (1_326_581, 0xd69f1c041399631e),
     (1_573_578, 0xbb1241cef1e5c073),
-    (1_557_647, 0xf34f2023def4bf94),
-    (1_505_966, 0x90576a4011a05135),
-    (1_504_851, 0xb4428a4b8e5e4878),
-    (1_256_004, 0x18f7caa9e1613297),
-    (1_254_002, 0x5093d18a4cc61c94),
-    (1_254_690, 0x0f45f0062a694edf),
-    (1_254_241, 0x50249949ba6eae13),
+    (1_575_786, 0xa95d39ba27d54e48),
+    (1_524_995, 0xbb67f2e00affc656),
+    (1_514_584, 0xe8dc8f3621243d49),
+    (1_255_344, 0xcb1f7fcff28dcac7),
+    (1_253_267, 0xe4ee00350476a075),
+    (1_253_834, 0x8b43f1d2584f2fe9),
+    (1_252_692, 0x886246b85136c4e3),
     (901_036, 0x498ecb0bd10791c3),
-    (895_635, 0xcaacccea4e2fa994),
-    (886_779, 0x09b6853d58f17858),
-    (880_764, 0x793ed826a6e83aad),
+    (895_623, 0x3bdecaa3bb81bd89),
+    (885_444, 0x3bcefd0b1d6a8a5d),
+    (876_774, 0x794a02c2d95b5a9a),
     (925_043, 0xfbf1ec82230e7b6d),
-    (913_941, 0x8919f18222c24967),
-    (905_698, 0xde54bc1075092964),
-    (902_997, 0x4fbc0a68b75b6810),
+    (914_257, 0xeba5196e9232c7ab),
+    (901_147, 0x1fe00d690f11412d),
+    (894_450, 0x71bac32ad8b03e48),
 ];
 
 #[test]
@@ -626,8 +708,9 @@ fn the_files_written_are_the_same_byte_for_byte() {
                 };
                 let mut sink = ParquetEncode::open_typed(golden_schema(), config).unwrap();
                 let mut file = Vec::new();
-                for (at, batch) in golden_batches(max_row_group_rows as u64).iter().enumerate() {
-                    sink.push_rows(batch).unwrap();
+                let batches = golden_batches(max_row_group_rows as u64);
+                for (at, (batch, mask)) in batches.iter().enumerate() {
+                    sink.push_selected(batch, mask).unwrap();
                     // A partitioned sink's flush, and output taken as the file goes.
                     if at % 4 == 1 {
                         sink.write_held_rows().unwrap();

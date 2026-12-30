@@ -4,7 +4,7 @@ use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 #[test]
 fn aggregate_parquet_sink_follows_final_reduction() {
     let plan = placed(
-        lower_to_physical(
+        lower_on(
             &example(),
             &catalog(nearby_groups()),
             2,
@@ -20,7 +20,7 @@ fn aggregate_parquet_sink_follows_final_reduction() {
 
 #[test]
 fn partition_by_rejects_a_grouped_export() {
-    let err = lower_to_physical(
+    let err = lower_on(
         &example(),
         &catalog(nearby_groups()),
         2,
@@ -36,7 +36,7 @@ fn partition_by_sinks_on_each_scan_node() {
         ..scan(vec![0])
     };
     let plan = placed(
-        lower_to_physical(
+        lower_on(
             &logical,
             &catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 10_000, 64)]),
             2,

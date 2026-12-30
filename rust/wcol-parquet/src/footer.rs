@@ -4,7 +4,7 @@
 //! in the file's data, row groups hold one chunk per column in schema order, and the file's rows
 //! are its row groups' rows. A column or codec the scanner cannot decode does not fail the file,
 //! since a scan may never read it: it is recorded as [`Unsupported`], and asking for its
-//! [`ColumnType`] says so before any page is read.
+//! `ColumnType` says so before any page is read.
 //!
 //! Reading a footer allocates (names, and a few words per column chunk); nothing after it does.
 
@@ -17,6 +17,7 @@ use std::ops::Range;
 use compact_parquet_thrift::parquet::{footer_range, scan_footer_with, ColumnChunkInfo};
 use compact_parquet_thrift::{Error as Thrift, Reader, WireType};
 use wcol_data::catalog::{Logical, PhysicalType};
+use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::codec::Codec;
 use crate::encoding::{Encoding, Physical};
@@ -71,6 +72,25 @@ impl std::fmt::Display for FooterError {
             Self::Rows => f.write_str("the file's rows are not the sum of its row groups' rows"),
             Self::ExternalFile => f.write_str("column chunks are stored in another file"),
         }
+    }
+}
+
+impl std::error::Error for FooterError {}
+
+/// The failure of whatever read the file.
+impl From<FooterError> for WcolError {
+    fn from(error: FooterError) -> Self {
+        let class = match error {
+            // A valid file, which WCOL does not read.
+            FooterError::ExternalFile => ErrorClass::Refused,
+            FooterError::Trailer
+            | FooterError::Thrift(_)
+            | FooterError::Schema
+            | FooterError::RowGroup(_)
+            | FooterError::Chunk { .. }
+            | FooterError::Rows => ErrorClass::BadInput,
+        };
+        Self::new(class, format!("Parquet footer: {error}"))
     }
 }
 
@@ -240,7 +260,7 @@ fn misstates_timestamps(created_by: &[u8]) -> bool {
 
 impl Chunk {
     /// The chunk of a column its file lacks, whose every row is NULL. It has no bytes, as no
-    /// chunk of a file's rows does: [`read`] refuses one.
+    /// chunk of a file's rows does: its footer is refused for one.
     pub const ABSENT: Self = Self {
         start: FIRST_PAGE,
         len: 0,
@@ -288,7 +308,7 @@ pub struct Footer {
     /// Each leaf's layout.
     layouts: Vec<Result<Layout, Unsupported>>,
     /// Each row group's rows.
-    pub row_groups: Vec<u64>,
+    row_groups: Vec<u64>,
     /// Row group `g`'s chunk of column `c` is at `g * leaves.len() + c`.
     chunks: Vec<Chunk>,
     /// Whether each of `chunks` has its decompressed size.
@@ -299,7 +319,7 @@ impl Footer {
     /// A footer from its parts, as a planner sends them in place of the file's metadata:
     /// `chunks` holds row group `g`'s chunk of column `c` at `g * leaves.len() + c`.
     ///
-    /// Checked as [`read`] checks what it can without the file: there are columns, none of
+    /// Checked as `read` checks what it can without the file: there are columns, none of
     /// fixed-length byte arrays of no width; there is a chunk for each column of each row group;
     /// chunks start after the file's magic; and chunks' ends and the rows add up without
     /// overflow. That each chunk lies in the file's data is for the sender to have checked: a
@@ -352,6 +372,7 @@ impl Footer {
     }
 
     /// Its parts, as [`Footer::new`] takes them.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn into_parts(self) -> (Vec<Leaf>, Vec<u64>, Vec<Chunk>) {
         (self.leaves, self.row_groups, self.chunks)
     }
@@ -364,6 +385,11 @@ impl Footer {
     /// Column `column`'s layout. Panics if it is out of range.
     pub fn layout(&self, column: usize) -> Result<Layout, Unsupported> {
         self.layouts[column]
+    }
+
+    /// Each row group's rows.
+    pub fn row_groups(&self) -> &[u64] {
+        &self.row_groups
     }
 
     pub fn rows(&self) -> u64 {
@@ -402,25 +428,11 @@ pub fn metadata_range(file_size: u64, tail: &[u8; 8]) -> Result<Range<u64>, Foot
 }
 
 /// Read and check the file's metadata, which starts at `data_end`: every column chunk must end
-/// by then.
+/// by then. For tests: a planner reads a footer with its statistics
+/// ([`plan_footer`](crate::plan_footer)), and a scan is sent its parts ([`Footer::new`]).
+#[cfg(any(test, feature = "test-support"))]
 pub fn read(metadata: &[u8], data_end: u64) -> Result<Footer, FooterError> {
-    read_each(metadata, data_end, |_, _| {})
-}
-
-/// [`read`], handing `each` every column chunk once it is checked, with its footer entry, in the
-/// footer's order: for what a planner keeps beside the footer, such as statistics.
-///
-/// One walk of the metadata reads the schema and checks the chunks, so the schema must come
-/// before the row groups, as `FileMetaData` numbers them and writers write them.
-pub fn read_each(
-    metadata: &[u8],
-    data_end: u64,
-    mut each: impl FnMut(&ColumnChunkInfo<'_>, &Chunk),
-) -> Result<Footer, FooterError> {
-    let mut parsed = map_chunks(metadata, data_end, |info, chunk| {
-        each(info, &chunk);
-        chunk
-    })?;
+    let mut parsed = map_chunks(metadata, data_end, |_, chunk| chunk)?;
     for leaf in parsed.misstated_leaves() {
         for chunk in parsed.chunks_of(leaf) {
             chunk.page_ranges = PageRanges::Ignored;
@@ -462,6 +474,9 @@ impl<C> ParsedFooter<C> {
 }
 
 /// Validate chunks in file order and retain only the caller's representation of each one.
+///
+/// One walk of the metadata reads the schema and checks the chunks, so the schema must come
+/// before the row groups, as `FileMetaData` numbers them and writers write them.
 pub(crate) fn map_chunks<C>(
     metadata: &[u8],
     data_end: u64,

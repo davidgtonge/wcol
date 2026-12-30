@@ -20,7 +20,7 @@ use wcol_predicate::CmpOp;
 /// The part of a table's rows an equality with a constant is taken to keep, and any other
 /// predicate.
 const EQUAL_KEEPS: f64 = 0.1;
-const FILTER_KEEPS: f64 = 0.3;
+pub(in crate::plan) const FILTER_KEEPS: f64 = 0.3;
 /// The rows a grouped query is taken to have for each it reads.
 const GROUPS: f64 = 0.1;
 

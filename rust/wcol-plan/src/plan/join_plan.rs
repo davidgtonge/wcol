@@ -1,8 +1,9 @@
 //! A JOIN's graph: each side's scans send the
 //! columns the join reads by their key's hash to the join's tasks, which join each partition
 //! and run the rest of the query over the joined rows through a scan's output stage, into the
-//! shape a scan's rows would feed. An INNER, FULL or LEFT JOIN builds its smaller side; a SEMI or
-//! ANTI JOIN its right side, and probes with the left, whose rows it keeps.
+//! shape a scan's rows would feed. An INNER, FULL or LEFT JOIN builds the side
+//! taken to send less once filtered; a SEMI or ANTI JOIN its right side, and probes with the left,
+//! whose rows it keeps.
 
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::WcolLogicalPlan;
@@ -32,7 +33,9 @@ use wcol_exec::tasks::scan::program::{
     Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource,
 };
 
+mod kept;
 mod split;
+use kept::kept_part;
 use split::{split, Split, Typed};
 
 /// A JOIN of two of a job's tables, planned but for where it runs and what takes its rows.
@@ -101,9 +104,10 @@ struct Roles {
 
 impl Roles {
     /// The join holds its build side's rows: the smaller by `sent_bytes`, what each side's scans
-    /// send. Of a SEMI or ANTI JOIN they are the right's: it stops at a left row's first match,
-    /// where with the left's held it would look for the rows of every right one. So are those of a
-    /// LEFT JOIN of equal sides, whose right side's filter these bytes leave out.
+    /// are taken to send ([`kept_part`]). Of a SEMI or ANTI JOIN they are the right's: it stops
+    /// at a left row's first match, where with the left's held it would look for the rows of every
+    /// right one. So are those of a LEFT JOIN of equal sides: it then keeps no build row of no
+    /// match to send at the end.
     fn of(kind: Kind, sent_bytes: [u64; 2]) -> Self {
         let [left, right] = sent_bytes;
         let build = match kind {
@@ -147,7 +151,11 @@ impl PlannedJoin<'_> {
         } = self;
         let bytes = [0, 1].map(|at| sent_bytes(&tables[at].files, &split.sides[at].plan));
         let rows = tables.each_ref().map(|table| table.files.rows());
-        let roles = Roles::of(self.kind, bytes);
+        let kept = [0, 1].map(|at| {
+            let part = kept_part(&split.sides[at].plan.filter, tables[at].files.objects());
+            (bytes[at] as f64 * part) as u64
+        });
+        let roles = Roles::of(self.kind, kept);
         let tasks = join_task_count(
             bytes[roles.build],
             rows[roles.probe],

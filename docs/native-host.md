@@ -714,8 +714,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     the copy of a batch's texts an export makes (`RowOutput::offer_from`), or a sorted export's
     rows.
 - **A join has tasks for the threads it runs on** (`join_task_count`). It needs one for each 8
-  million rows of its larger side, and gets one for each 512K, up to the threads: past them,
-  tasks only take turns. A budget that has no room for them takes fewer (above). **So a plan
+  million rows of the side it probes with, and gets one for each 256K, up to the threads: past
+  them, tasks only take turns. A budget that has no room for them takes fewer (above). **So a plan
   depends on the threads too:** what the number of tasks may change (above) may differ between two
   machines, or two `--threads`. The host says how many it has as it plans
   (`PlannerHints::threads`), and Workers and the browser say nothing.

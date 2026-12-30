@@ -152,7 +152,7 @@ impl PlannedJoin<'_> {
         let bytes = [0, 1].map(|at| sent_bytes(&tables[at].files, &split.sides[at].plan));
         let rows = tables.each_ref().map(|table| table.files.rows());
         let kept = [0, 1].map(|at| {
-            let part = kept_part(&split.sides[at].plan.filter, &tables[at].metadata);
+            let part = kept_part(&split.sides[at].plan.filter, tables[at].files.objects());
             (bytes[at] as f64 * part) as u64
         });
         let roles = Roles::of(self.kind, kept);

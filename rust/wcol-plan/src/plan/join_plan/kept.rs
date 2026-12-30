@@ -3,33 +3,93 @@
 
 use std::collections::BTreeMap;
 
-use crate::plan::physical_plan::{IntRange, ParquetMetadataCatalog};
+use crate::plan::physical_plan::IntRange;
 use crate::plan::sql_parser::FILTER_KEEPS;
+use wcol_parquet::Plan;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
-/// The part of its rows a conjunction keeps, its columns' integers taken to be spread evenly over
-/// the range the footers give, and each column to be independent of the others.
-pub(super) fn kept_part(filter: &[Predicate], metadata: &ParquetMetadataCatalog) -> f64 {
-    let range = |column: u32| metadata.leaf(column)?.int_range;
-    let mut within: BTreeMap<u32, IntRange> = BTreeMap::new();
-    let mut part = 1.0;
-    for predicate in filter {
-        match bounds(predicate).and_then(|(column, bounds)| Some((column, bounds, range(column)?)))
-        {
-            Some((column, (low, high), whole)) => {
-                let kept = within.entry(column).or_insert(whole);
-                *kept = (kept.0.max(low), kept.1.min(high));
-            }
-            None => part *= listed_or_guessed(predicate, range),
-        }
+/// The part of `files`' rows a conjunction keeps, its columns taken to be independent of each other.
+///
+/// A column's integers are taken to be spread evenly over each row group's own range, not the
+/// table's: a value far from the others, as a date of 9999 for none, then spoils the estimate of
+/// its own row group alone.
+pub(super) fn kept_part(filter: &[Predicate], files: &[(&str, &Plan)]) -> f64 {
+    let tests = Tests::of(filter);
+    let groups = files.iter().flat_map(|(_, file)| {
+        let groups = file.chunks.chunk_by(|a, b| a.row_group == b.row_group);
+        groups.map(|chunks| {
+            let rows = file.row_groups.get(chunks[0].row_group as usize);
+            let range = |column| chunks.iter().find(|chunk| chunk.leaf == column)?.int_range;
+            (rows.map_or(0.0, |&rows| rows as f64), tests.part(range))
+        })
+    });
+    let (rows, kept) = groups.fold((0.0, 0.0), |(all, kept), (rows, part)| {
+        (all + rows, kept + rows * part)
+    });
+    match rows > 0.0 {
+        true => kept / rows,
+        false => tests.part(|_| None),
     }
-    within.iter().fold(part, |part, (&column, &kept)| {
-        part * range(column).map_or(1.0, |whole| width(kept) / width(whole))
-    })
+}
+
+/// What a conjunction tests, apart from any row group.
+#[derive(Default)]
+struct Tests {
+    /// The run of integers its comparisons leave of each column.
+    runs: BTreeMap<u32, IntRange>,
+    /// Each column it lists integers of, and those, ascending.
+    lists: Vec<(u32, Vec<i64>)>,
+    /// Its other predicates that keep an unknown part.
+    guessed: i32,
+}
+
+impl Tests {
+    fn of(filter: &[Predicate]) -> Self {
+        let mut tests = Self::default();
+        for predicate in filter {
+            if let Some((column, (low, high))) = run(predicate) {
+                let run = tests.runs.entry(column).or_insert((i64::MIN, i64::MAX));
+                *run = (run.0.max(low), run.1.min(high));
+            } else if let Some(list) = list(predicate) {
+                tests.lists.push(list);
+            } else if !leaves_out(predicate) {
+                tests.guessed += 1;
+            }
+        }
+        tests
+    }
+
+    /// The part they keep of a row group whose columns' integers lie in `range`.
+    fn part(&self, range: impl Fn(u32) -> Option<IntRange>) -> f64 {
+        let runs =
+            (self.runs.iter()).map(|(&column, &run)| range(column).map(|all| run_part(run, all)));
+        let lists = self.lists.iter().map(|(column, values)| {
+            range(*column).map(|all| {
+                let below = values.partition_point(|&value| value < all.0);
+                let within = values.partition_point(|&value| value <= all.1) - below;
+                (within as f64 / width(all)).min(1.0)
+            })
+        });
+        let known = runs.chain(lists).map(|part| part.unwrap_or(FILTER_KEEPS));
+        known.product::<f64>() * FILTER_KEEPS.powi(self.guessed)
+    }
+}
+
+/// The part `run` keeps of a row group's integers, which lie in `all`.
+///
+/// A run without an end keeps the guess at least, if it keeps any: by an even spread it keeps next
+/// to nothing where `all` reaches to a date of 9999, though that is one value of many rows.
+fn run_part(run: IntRange, all: IntRange) -> f64 {
+    let part = width((all.0.max(run.0), all.1.min(run.1))) / width(all);
+    let endless = run.0 == i64::MIN || run.1 == i64::MAX;
+    match endless && part > 0.0 {
+        true => part.max(FILTER_KEEPS),
+        false => part,
+    }
 }
 
 /// The column a comparison keeps one run of integers of, and that run.
-fn bounds(predicate: &Predicate) -> Option<(u32, IntRange)> {
+fn run(predicate: &Predicate) -> Option<(u32, IntRange)> {
     let Predicate::Compare {
         column,
         op,
@@ -49,25 +109,34 @@ fn bounds(predicate: &Predicate) -> Option<(u32, IntRange)> {
     Some((column, run))
 }
 
-/// The part of the rows kept by a predicate that is no run of integers.
-fn listed_or_guessed(predicate: &Predicate, range: impl Fn(u32) -> Option<IntRange>) -> f64 {
+/// The column a predicate keeps listed integers of, and those, ascending.
+fn list(predicate: &Predicate) -> Option<(u32, Vec<i64>)> {
+    let Predicate::In {
+        column,
+        values,
+        negated: false,
+    } = predicate
+    else {
+        return None;
+    };
+    let integer = |value: &Literal| match value {
+        Literal::Int(value) => Some(*value),
+        Literal::Float(_) | Literal::Text(_) => None,
+    };
+    let mut values: Vec<i64> = values.iter().map(integer).collect::<Option<_>>()?;
+    values.sort_unstable();
+    Some((*column, values))
+}
+
+/// Whether a predicate only leaves some values out, and so is taken to keep every row.
+fn leaves_out(predicate: &Predicate) -> bool {
     match predicate {
-        // Each drops the rows of a few values, and is taken to keep them all.
-        Predicate::Compare {
-            op: CmpOp::NotEq, ..
-        }
-        | Predicate::In { negated: true, .. }
-        | Predicate::Like { negated: true, .. }
-        | Predicate::Regex { negated: true, .. }
-        | Predicate::IsNull { negated: true, .. } => 1.0,
-        Predicate::In { column, values, .. } => range(*column).map_or(FILTER_KEEPS, |whole| {
-            (values.len() as f64 / width(whole)).min(1.0)
-        }),
-        Predicate::Compare { .. }
-        | Predicate::Like { .. }
-        | Predicate::IsNull { .. }
-        | Predicate::Regex { .. }
-        | Predicate::Or(_) => FILTER_KEEPS,
+        Predicate::Compare { op, .. } => *op == CmpOp::NotEq,
+        Predicate::In { negated, .. }
+        | Predicate::Like { negated, .. }
+        | Predicate::IsNull { negated, .. }
+        | Predicate::Regex { negated, .. } => *negated,
+        Predicate::Or(_) => false,
     }
 }
 
@@ -79,19 +148,18 @@ fn width((low, high): IntRange) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::physical_plan::LeafStats;
 
-    /// Column 0 holds the integers 1 to 100; nothing is known of column 1's values.
+    const HUNDRED: IntRange = (1, 100);
+
+    /// Over row groups of equal rows whose column 0 holds `ranges`; nothing is known of column 1's.
+    fn part_of(filter: &[Predicate], ranges: &[IntRange]) -> f64 {
+        let tests = Tests::of(filter);
+        let part = |&range| tests.part(|column| (column == 0).then_some(range));
+        ranges.iter().map(part).sum::<f64>() / ranges.len() as f64
+    }
+
     fn part(filter: &[Predicate]) -> f64 {
-        let known = LeafStats {
-            int_range: Some((1, 100)),
-            ..LeafStats::default()
-        };
-        let metadata = ParquetMetadataCatalog {
-            leaves: vec![known, LeafStats::default()],
-            ..ParquetMetadataCatalog::default()
-        };
-        kept_part(filter, &metadata)
+        part_of(filter, &[HUNDRED])
     }
 
     fn compare(column: u32, op: CmpOp, value: i64) -> Predicate {
@@ -125,6 +193,11 @@ mod tests {
     fn a_list_keeps_a_value_each_and_what_is_left_out_keeps_the_rest() {
         assert_eq!(part(&[listed(0, 20, false)]), 0.2);
         assert_eq!(part(&[listed(0, 200, false)]), 1.0);
+        // Of a row group, only the values in its range count.
+        assert_eq!(
+            part_of(&[listed(0, 20, false)], &[HUNDRED, (101, 200)]),
+            0.1
+        );
         assert_eq!(part(&[listed(0, 20, true)]), 1.0);
         assert_eq!(part(&[compare(0, CmpOp::NotEq, 7)]), 1.0);
         let like = |negated| Predicate::Like {
@@ -142,5 +215,43 @@ mod tests {
         assert_eq!(part(&[listed(1, 2, false)]), FILTER_KEEPS);
         let both = [compare(0, CmpOp::LtEq, 50), compare(1, CmpOp::Gt, 7)];
         assert_eq!(part(&both), 0.5 * FILTER_KEEPS);
+    }
+
+    #[test]
+    fn a_run_without_an_end_keeps_the_guess_at_least() {
+        let odd = [(1, 1_000_000)];
+        assert_eq!(part_of(&[compare(0, CmpOp::Lt, 200)], &odd), FILTER_KEEPS);
+        // That a row group holds none of them is proof.
+        let apart = [HUNDRED, (201, 300)];
+        assert_eq!(part_of(&[compare(0, CmpOp::Lt, 200)], &apart), 0.5);
+    }
+
+    /// A date of 9999 for none makes nearly all of its own row group's range empty, and no other's.
+    #[test]
+    fn an_odd_value_spoils_the_estimate_of_its_own_row_group_alone() {
+        let mut ranges = [HUNDRED; 50];
+        ranges[7].1 = 1_000_000;
+        let every_row_but_it = [compare(0, CmpOp::LtEq, 200)];
+        let part = part_of(&every_row_but_it, &ranges);
+        assert!((0.98..1.0).contains(&part), "{part}");
+    }
+
+    #[test]
+    fn a_row_group_counts_by_its_rows() {
+        let tiny = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/features/tiny.parquet"
+        );
+        let mut file = wcol_parquet::open_plan(tiny.as_ref()).unwrap().1;
+        let mut id = file.chunks.swap_remove(0);
+        (id.leaf, id.row_group, id.int_range) = (0, 0, Some(HUNDRED));
+        let mut later = id.clone();
+        (later.row_group, later.int_range) = (1, Some((101, 200)));
+        file.chunks = vec![id, later];
+        file.row_groups = vec![30, 10];
+        let filter = [compare(0, CmpOp::LtEq, 100)];
+        assert_eq!(kept_part(&filter, &[("t", &file)]), 0.75);
+        // A CSV file has no footer.
+        assert_eq!(kept_part(&filter, &[]), FILTER_KEEPS);
     }
 }

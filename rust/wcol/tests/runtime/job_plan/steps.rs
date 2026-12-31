@@ -213,3 +213,26 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
                 .all(|group| group.source >= 1 && group.rows == 0)
     }));
 }
+
+/// The rows of a JOIN that an EXISTS asks of are merged into their reader until the keys it finds
+/// turn out too many to list. The reader then joins them, and reads the JOIN's rows from a step.
+#[test]
+fn an_exists_beside_a_join_may_find_more_keys_than_a_list_has() {
+    let count = |rest: &str| {
+        let sql = format!("SELECT COUNT(*) AS n FROM t AS a {rest}");
+        jobs::file_answer(hits_subset_path().as_ref(), &sql, 1024)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    };
+    // `WatchID` numbers the rows.
+    let found = |not: &str, some: &str| {
+        count(&format!(
+            "JOIN t AS b ON a.WatchID = b.WatchID WHERE {not} EXISTS \
+             (SELECT 1 FROM t AS c WHERE c.WatchID = b.WatchID AND {some})"
+        ))
+    };
+    for some in ["c.RegionID < 229", "c.RegionID = 229"] {
+        let test = some.replace("c.", "a.");
+        assert_eq!(found("", some), count(&format!("WHERE {test}")));
+        assert_eq!(found("NOT", some), count(&format!("WHERE NOT {test}")));
+    }
+}

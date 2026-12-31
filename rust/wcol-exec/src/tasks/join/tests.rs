@@ -893,8 +893,9 @@ fn only_one_side_s_rows_of_a_key_must_fit() {
     }
 }
 
-/// Build rows whose key matches nothing are sent as they come, not held: any number of them take
-/// no room and spill nothing. A key compared NULL-safe does match, so its rows are held.
+/// Build rows whose key matches nothing are not held, but sent as they come if the join keeps them:
+/// any number of them take no room and spill nothing. A key compared NULL-safe does match, so its
+/// rows are held.
 #[test]
 fn build_rows_of_no_key_take_no_room() {
     let build: SideRows = (0..100_000)
@@ -903,7 +904,7 @@ fn build_rows_of_no_key_take_no_room() {
     let probe: SideRows = (0..500).map(|i| ((i != 0).then_some(i * 100), i)).collect();
     let mut inputs = streams(&build, 2, 5);
     inputs.extend(streams(&probe, 2, 0));
-    for kind in [JoinKind::Outer(Side::Build), JoinKind::Full] {
+    for kind in KINDS {
         let mut program = of_kind(program(2, 2, 1024, RowSend::Coordinator), kind, false);
         let mut within = |null_safe| {
             program.keys[0].null_safe = null_safe;
@@ -917,7 +918,12 @@ fn build_rows_of_no_key_take_no_room() {
             "{kind:?}"
         );
         // The probe row of no key pairs with 99,900 build rows.
-        assert!(within(true).unwrap().1 > 0, "{kind:?}");
+        match (kind, within(true)) {
+            (JoinKind::Semi | JoinKind::Anti, held) => {
+                assert_eq!(held.unwrap_err().class(), ErrorClass::Refused, "{kind:?}");
+            }
+            (_, held) => assert!(held.unwrap().1 > 0, "{kind:?}"),
+        }
     }
 }
 

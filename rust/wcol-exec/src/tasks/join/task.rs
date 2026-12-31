@@ -417,11 +417,11 @@ impl JoinTask {
             Stage::Holding(held) => {
                 let mut views = Vec::new();
                 let view = rows.view_with(&mut views);
-                let (matching, unmatched) = match builds && self.kind.keeps_build() {
+                let (matching, unmatched) = match builds {
                     true => parted_by_match(&view, &self.key),
                     false => ((0..view.row_count).collect(), Vec::new()),
                 };
-                if !unmatched.is_empty() {
+                if self.kind.keeps_build() && !unmatched.is_empty() {
                     let mut alone = OwnedWcolBatch::empty();
                     alone.refill_resolved(&view, &unmatched)?;
                     self.unmatched.push_back((alone, 0));

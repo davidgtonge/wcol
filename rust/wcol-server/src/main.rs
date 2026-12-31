@@ -24,7 +24,8 @@
 //!   Athena's too, with `--athena`.
 //! - `--listen ADDRESS`: `127.0.0.1:8080` if not given. There is no authentication.
 //! - `--host NAME,...`: the names by which clients ask the server, besides its address and `localhost`.
-//! - `--at-once N`: queries that run at once, each within an equal share of the memory.
+//! - `--at-once N`: queries that run at once, each within an equal share of the memory; up to 4, as
+//!   the memory has room for, if not given.
 //! - `--heavy BYTES`: queries that scan more, of which half as many run at once, and in
 //!   the background; 128 MiB if not given.
 //! - `--threads N`: each query's workers; the machine's cores if not given.
@@ -95,8 +96,16 @@ const USAGE: &str = "usage: wcol-server [--source NAME=FILE,... [--types COLUMN=
                      [--cache BYTES] [--cache-dir DIR]. Each from --athena on may be in the environment: \
                      WCOL_ATHENA=DATABASE, WCOL_AT_ONCE=N";
 const LISTEN: &str = "127.0.0.1:8080";
-/// On 10 cores, of 1 to 10 at once, this gave 16 clients the shortest waits at the 95th percentile.
+/// The most queries at once, unless told. On 10 cores, of 1 to 10 at once, this gave 16 clients the
+/// shortest waits at the 95th percentile.
 const AT_ONCE: NonZeroUsize = NonZeroUsize::new(4).expect("four");
+/// What a query is given for each of its threads, unless told how many run at once. Groupings of
+/// 20M and 100M rows of ClickBench's hits, by texts and with distinct counts, were refused in up to
+/// 24 MiB a thread, and none was in 28, on 1 to 12 threads.
+const THREAD_BYTES: u64 = 28 << 20;
+/// The least a query may have. On one thread, most over 1M of those rows are refused in 12 MiB, and
+/// all run in 16. On more they need more, by the row groups of their files.
+const LEAST_BYTES: u64 = 16 << 20;
 /// Of 100M rows of ClickBench's hits, on 10 cores: queries for a dashboard scanned up to 77 MiB, in
 /// about 0.1 s; those that took 0.7 to 2 s, 222 MiB and more.
 const HEAVY: u64 = 128 << 20;
@@ -140,6 +149,8 @@ const SERVING: [&str; 4] = ["--listen", "--host", "--at-once", "--heavy"];
 struct Args {
     dialect: Dialect,
     run: Run,
+    /// The queries that run at once.
+    at_once: NonZeroUsize,
     limits: Limits,
     /// How long a query may work, `None` for as long as it takes.
     time: Option<Duration>,
@@ -161,7 +172,6 @@ enum Run {
         of: Of,
         listen: String,
         callers: Callers,
-        at_once: NonZeroUsize,
         heavy: u64,
     },
 }
@@ -192,14 +202,6 @@ struct Part {
 }
 
 impl Run {
-    /// Its queries that run at once.
-    fn at_once(&self) -> NonZeroUsize {
-        match self {
-            Self::One { .. } => NonZeroUsize::MIN,
-            Self::Serve { at_once, .. } => *at_once,
-        }
-    }
-
     /// The most bytes of a lake's metadata and footers that are kept from one query to the next.
     fn kept(&self) -> u64 {
         match self {
@@ -212,8 +214,45 @@ impl Run {
         }
     }
 
-    /// The part of `memory` that each of its queries has.
-    fn part(&self, memory: Memory) -> Part {
+    /// How many of its queries run at once, and the part of `memory` that each has: as many as were
+    /// `told`, or up to [`AT_ONCE`] that have [`THREAD_BYTES`] for each of their `threads`.
+    fn share(
+        &self,
+        memory: Memory,
+        told: Option<NonZeroUsize>,
+        threads: NonZeroUsize,
+    ) -> Result<(NonZeroUsize, Part), String> {
+        // Its caller chose the memory, and hears of it if the query is refused.
+        if let Self::One { .. } = self {
+            return Ok((NonZeroUsize::MIN, self.part(memory, NonZeroUsize::MIN)));
+        }
+        let most_with = |least: u64, most: NonZeroUsize| {
+            (1..=most.get())
+                .rev()
+                .filter_map(NonZeroUsize::new)
+                .find(|&at_once| self.part(memory, at_once).graph >= least)
+        };
+        let at_once = told.unwrap_or_else(|| {
+            most_with(THREAD_BYTES * threads.get() as u64, AT_ONCE).unwrap_or(NonZeroUsize::MIN)
+        });
+        let part = self.part(memory, at_once);
+        if part.graph >= LEAST_BYTES {
+            return Ok((at_once, part));
+        }
+        let mib = |bytes: u64| bytes >> 20;
+        let remedy = match most_with(LEAST_BYTES, at_once) {
+            Some(most) => format!("--at-once can be {most} at most"),
+            None => "it needs more memory".into(),
+        };
+        Err(format!(
+            "with --at-once {at_once} each query has {} MiB, and needs {} at the least: {remedy}",
+            mib(part.graph),
+            mib(LEAST_BYTES),
+        ))
+    }
+
+    /// The part of `memory` that each of its queries has, of `at_once`.
+    fn part(&self, memory: Memory, at_once: NonZeroUsize) -> Part {
         let (Memory::Given(all) | Memory::Machine(all)) = memory;
         // One from an argument has no other beside it, and its caller chose its rows.
         let (answer, answers) = match self {
@@ -228,10 +267,9 @@ impl Run {
                 (answer, rooms * LARGEST * answer)
             }
         };
-        let share = self.at_once();
         let graph = match memory {
-            Memory::Given(all) => all / share.get() as u64,
-            Memory::Machine(all) => budget_of(all.saturating_sub(self.kept() + answers), share),
+            Memory::Given(all) => all / at_once.get() as u64,
+            Memory::Machine(all) => budget_of(all.saturating_sub(self.kept() + answers), at_once),
         };
         Part { graph, answer }
     }
@@ -267,7 +305,7 @@ fn run() -> Result<(), String> {
         return health(&set("WCOL_LISTEN").unwrap_or_else(|| LISTEN.into()));
     }
     let args = parse_args(&given)?;
-    alloc_track::fit_pages(Some(args.limits.memory * args.run.at_once().get() as u64));
+    alloc_track::fit_pages(Some(args.limits.memory * args.at_once.get() as u64));
     match args.run {
         Run::One { sql, tables } => {
             let engine = engine(&tables, &args.cache)?;
@@ -283,12 +321,12 @@ fn run() -> Result<(), String> {
             of,
             listen,
             callers,
-            at_once,
             heavy,
         } => {
+            let at_once = args.at_once.get();
             let settings = Settings {
                 dialect: args.dialect,
-                at_once: at_once.get(),
+                at_once,
                 limits: args.limits,
                 time: args.time,
                 heavy,
@@ -307,7 +345,7 @@ fn run() -> Result<(), String> {
                     (engine, Mode::Beside(Box::new(athena), Tables::Learned))
                 }
             };
-            if let Some(why) = open_files::make_room(at_once.get(), engine.remote.is_some()) {
+            if let Some(why) = open_files::make_room(at_once, engine.remote.is_some()) {
                 eprintln!("{why}");
             }
             let server = Server::new(engine, mode, settings).map_err(|why| why.to_string())?;
@@ -454,7 +492,6 @@ fn parse_args(given: &[String]) -> Result<Args, String> {
                 of,
                 listen: listen.unwrap_or_else(|| LISTEN.into()),
                 callers: Callers::of(hosts)?,
-                at_once: at_once.unwrap_or(AT_ONCE),
                 heavy: heavy.unwrap_or(HEAVY),
             }
         }
@@ -467,21 +504,22 @@ fn parse_args(given: &[String]) -> Result<Args, String> {
             Memory::Machine(machine)
         }
     };
-    let part = run.part(memory);
     let cores = || available_parallelism().unwrap_or(NonZeroUsize::MIN);
-    let workers = threads.unwrap_or_else(cores).get();
+    let threads = threads.unwrap_or_else(cores);
+    let (at_once, part) = run.share(memory, at_once, threads)?;
     let limits = Limits {
-        workers,
+        workers: threads.get(),
         memory: part.graph,
         row_cap,
         answer: part.answer,
         // Half the cache among them, so that what is fetched is there still when its scan comes
         // to it.
-        ahead: cache.bytes / 2 / run.at_once().get() as u64,
+        ahead: cache.bytes / 2 / at_once.get() as u64,
     };
     Ok(Args {
         dialect: dialect.unwrap_or(usual),
         run,
+        at_once,
         limits,
         time,
         cache,
@@ -597,13 +635,16 @@ mod tests {
             of,
             listen: LISTEN.into(),
             callers: Callers::of(Vec::new()).unwrap(),
-            at_once: AT_ONCE,
             heavy: HEAVY,
         }
     }
 
     fn part(run: &Run, memory: Memory) -> (u64, u64) {
-        let Part { graph, answer } = run.part(memory);
+        let at_once = match run {
+            Run::One { .. } => NonZeroUsize::MIN,
+            Run::Serve { .. } => AT_ONCE,
+        };
+        let Part { graph, answer } = run.part(memory, at_once);
         (graph, answer)
     }
 
@@ -635,5 +676,51 @@ mod tests {
 
         // Less than is kept leaves none.
         assert_eq!(part(&athena, Memory::Machine(MIB)).0, 0);
+    }
+
+    #[test]
+    fn as_many_run_at_once_as_have_room_for_their_threads() {
+        let files = serving(Of::Tables(Vec::new()));
+        let number = |count| NonZeroUsize::new(count).unwrap();
+        let at_once = |memory, threads| {
+            let (at_once, part) = files.share(memory, None, number(threads)).unwrap();
+            assert_eq!(part, files.part(memory, at_once));
+            at_once.get()
+        };
+        let machine = |mib| Memory::Machine(mib * MIB);
+        assert_eq!(at_once(machine(16 << 10), 12), 4);
+        assert_eq!(at_once(machine(2 << 10), 4), 4);
+        assert_eq!(at_once(machine(2 << 10), 12), 3);
+        assert_eq!(at_once(machine(1 << 10), 4), 3);
+        assert_eq!(at_once(machine(512), 4), 2);
+        // One runs with less than its threads would have, if no more is there.
+        assert_eq!(at_once(machine(256), 12), 1);
+        assert_eq!(at_once(Memory::Given(4 * 112 * MIB), 4), 4);
+        assert_eq!(at_once(Memory::Given(4 * 112 * MIB - 1), 4), 3);
+    }
+
+    #[test]
+    fn a_server_whose_queries_would_all_be_refused_does_not_start() {
+        let files = serving(Of::Tables(Vec::new()));
+        let told = |mib, at_once| {
+            let threads = NonZeroUsize::new(4).unwrap();
+            let shared = files.share(
+                Memory::Machine(mib * MIB),
+                NonZeroUsize::new(at_once),
+                threads,
+            );
+            shared.map(|(at_once, _)| at_once.get())
+        };
+        // Fewer than its threads would like, as told.
+        assert_eq!(told(1 << 10, 4), Ok(4));
+        assert_eq!(
+            told(512, 4).unwrap_err(),
+            "with --at-once 4 each query has 12 MiB, and needs 16 at the least: --at-once can be 3 at most",
+        );
+        assert_eq!(told(512, 3), Ok(3));
+        assert_eq!(
+            told(16, 0).unwrap_err(),
+            "with --at-once 1 each query has 10 MiB, and needs 16 at the least: it needs more memory",
+        );
     }
 }

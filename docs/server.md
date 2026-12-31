@@ -106,7 +106,7 @@ What a query fetches ahead of its scans takes up to 64 MiB beside its part of th
 
 If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
 
-A second or two after the last heavy query, the server gives the memory that queries freed back to the system. Until then it is kept for the next one.
+A second or two after the last heavy query, the server gives the memory that queries freed back to the system. Until then it is kept for the next one. On Linux it goes back sooner, before a query begins, if that query might not have room beside it.
 
 ## In a container
 

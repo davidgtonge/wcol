@@ -200,7 +200,7 @@ impl Server {
             turns: Turns::new(settings.at_once),
             heavy: Turns::new(settings.at_once.div_ceil(2)),
             heavy_texts: HeavyTexts::default(),
-            rest: Rest::default(),
+            rest: Rest::new(settings.limits.memory),
             room,
             settings,
         })
@@ -330,6 +330,7 @@ impl Server {
         if planned.scanned() <= self.settings.heavy {
             self.heavy_texts.remove(sql);
             drop(expected);
+            let _running = self.rest.begin();
             let answer = watch.over(|_| planned.run(limits.workers))??;
             return self.with_room(answer, waited);
         }
@@ -344,6 +345,7 @@ impl Server {
             }
         };
         let _running = self.rest.begin();
+        let _heavy = self.rest.begin_heavy();
         let answer = watch.over(|_| {
             let ran = background::run(|| planned.run(background::workers(limits.workers)));
             ran.map_err(|why| {

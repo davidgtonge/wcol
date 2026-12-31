@@ -132,7 +132,7 @@ impl OpenFile {
 /// Why nothing was opened or made at `path`, which the user named: their mistake if `err` is of
 /// that name or of what they may do there, and otherwise the system's, as where too many files are
 /// open, which may pass.
-pub(crate) fn path_failed(path: &Path, err: io::Error) -> WcolError {
+pub fn path_failed(path: &Path, err: io::Error) -> WcolError {
     let class = match err.kind() {
         ErrorKind::NotFound
         | ErrorKind::PermissionDenied
@@ -141,8 +141,11 @@ pub(crate) fn path_failed(path: &Path, err: io::Error) -> WcolError {
         | ErrorKind::NotADirectory
         | ErrorKind::InvalidFilename
         | ErrorKind::InvalidInput => ErrorClass::BadInput,
-        // A name in bytes that a file system of text, as macOS's is, does not take.
-        _ if cfg!(unix) && err.raw_os_error() == Some(libc::EILSEQ) => ErrorClass::BadInput,
+        // A name in bytes that a file system of text, as macOS's is, does not take, and a link that
+        // leads to itself.
+        _ if cfg!(unix) && matches!(err.raw_os_error(), Some(libc::EILSEQ | libc::ELOOP)) => {
+            ErrorClass::BadInput
+        }
         _ => ErrorClass::Retryable,
     };
     WcolError::new(class, err.to_string()).context(path.display())

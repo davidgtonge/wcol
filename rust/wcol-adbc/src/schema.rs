@@ -12,10 +12,11 @@ use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use wcol::package::path_failed;
 use wcol_data::error::WcolResult;
 
 use crate::change::{self, Existing, Put, Unchanged, MARK};
-use crate::folder::{entries, failed, named, tables, Table};
+use crate::folder::{entries, named, tables, Table};
 use crate::names::{SchemaName, TableName};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,13 +32,13 @@ pub fn make(database: &Path, name: &SchemaName) -> WcolResult<()> {
         database.join(unfinished(name.as_str())),
         database.join(name.as_str()),
     );
-    fs::create_dir(&hidden).map_err(|err| failed(&folder, &err))?;
+    fs::create_dir(&hidden).map_err(|err| path_failed(&folder, err))?;
     let mark = hidden.join(MARK);
     let made = fs::File::create(&mark).and_then(|_| fs::rename(&hidden, &folder));
     made.map_err(|err| {
         let _ = fs::remove_file(&mark);
         let _ = fs::remove_dir(&hidden);
-        failed(&folder, &err)
+        path_failed(&folder, err)
     })
 }
 
@@ -56,15 +57,23 @@ fn unfinished(name: &str) -> String {
 }
 
 impl Schema {
-    /// The schema that `folder`, called `name`, is: none of one without a mark. A link is no
-    /// schema, wherever it leads, and neither is a link a mark.
-    pub fn at(name: &str, folder: &Path) -> Option<Self> {
-        let is_marked = folder.symlink_metadata().ok()?.is_dir()
-            && folder.join(MARK).symlink_metadata().ok()?.is_file();
-        Some(Self {
-            name: SchemaName::new(name).ok().filter(|_| is_marked)?,
+    /// The schema that `folder`, called `name`, is: none of one without a mark, and a failure where
+    /// that cannot be told. A link is no schema, wherever it leads, and neither is a link a mark.
+    pub fn at(name: &str, folder: &Path) -> WcolResult<Option<Self>> {
+        let Ok(name) = SchemaName::new(name) else {
+            return Ok(None);
+        };
+        let is = |path: &Path, kind: fn(&fs::Metadata) -> bool| match path.symlink_metadata() {
+            Ok(it) => Ok(kind(&it)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(path_failed(folder, err)),
+        };
+        let is_marked =
+            is(folder, fs::Metadata::is_dir)? && is(&folder.join(MARK), fs::Metadata::is_file)?;
+        Ok(is_marked.then(|| Self {
+            name,
             folder: folder.into(),
-        })
+        }))
     }
 
     pub fn name(&self) -> &SchemaName {
@@ -75,6 +84,11 @@ impl Schema {
         tables(entries(&self.folder)?)
     }
 
+    /// The table that SQL calls `name`.
+    pub fn table(&self, name: &str) -> WcolResult<Option<Table>> {
+        named(entries(&self.folder)?, name)
+    }
+
     /// Make the table `name` of the rows that `export` writes to the path it is given: how many
     /// they are.
     pub fn create(
@@ -83,7 +97,7 @@ impl Schema {
         existing: Existing,
         export: impl FnOnce(&Path) -> WcolResult<u64>,
     ) -> Result<u64, Unchanged> {
-        let held = || Ok::<_, Unchanged>(named(self.tables()?, name.as_str()).map(|it| it.held));
+        let held = || Ok::<_, Unchanged>(self.table(name.as_str())?.map(|it| it.held));
         let new = self.folder.join(format!("{name}.parquet"));
         let to = match change::put(name, held()?, existing, new.clone())? {
             // An export takes no name that anything has, so of two at once one is refused.
@@ -99,17 +113,17 @@ impl Schema {
         let rows = export(&whole)?;
         fs::rename(&whole, &to).map_err(|err| {
             let _ = fs::remove_file(&whole);
-            failed(&to, &err)
+            path_failed(&to, err)
         })?;
         Ok(rows)
     }
 
     pub fn drop_table(&self, name: &TableName) -> Result<(), Unchanged> {
         let missing = || Unchanged::Missing(format!("table {}.{name}", self.name));
-        let table = named(self.tables()?, name.as_str()).ok_or_else(missing)?;
+        let table = self.table(name.as_str())?.ok_or_else(missing)?;
         let file = change::file(name, table.held)?;
         // Another client may be first.
-        fs::remove_file(&file).map_err(|err| gone(&file, &err, missing))
+        fs::remove_file(&file).map_err(|err| gone(&file, err, missing))
     }
 
     /// Remove its folder, if no more is in it than its mark and what was never finished.
@@ -123,29 +137,29 @@ impl Schema {
                 true => fs::remove_dir_all(&left),
                 false => fs::remove_file(&left),
             };
-            removed.map_err(|err| failed(&left, &err))?;
+            removed.map_err(|err| path_failed(&left, err))?;
         }
         let mark = self.folder.join(MARK);
-        fs::remove_file(&mark).map_err(|err| gone(&mark, &err, missing))?;
+        fs::remove_file(&mark).map_err(|err| gone(&mark, err, missing))?;
         fs::remove_dir(&self.folder).map_err(|err| {
             // It got a table since: it stays a schema.
             let _ = fs::File::create(&mark);
-            gone(&self.folder, &err, missing)
+            gone(&self.folder, err, missing)
         })
     }
 }
 
 /// Why `path` was not removed: `missing` where it is not there.
-fn gone(path: &Path, err: &io::Error, missing: impl Fn() -> Unchanged) -> Unchanged {
+fn gone(path: &Path, err: io::Error, missing: impl Fn() -> Unchanged) -> Unchanged {
     match err.kind() {
         io::ErrorKind::NotFound => missing(),
-        _ => failed(path, err).into(),
+        _ => path_failed(path, err).into(),
     }
 }
 
 /// The names of all that is in `folder`, hidden or not.
 fn all(folder: &Path) -> WcolResult<Vec<String>> {
-    let unread = |err: io::Error| failed(folder, &err);
+    let unread = |err: io::Error| path_failed(folder, err);
     let entries = fs::read_dir(folder).map_err(unread)?;
     let name = |entry: io::Result<fs::DirEntry>| {
         let name = entry.map_err(unread)?.file_name();

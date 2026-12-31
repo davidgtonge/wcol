@@ -100,7 +100,7 @@ impl<'a> Head<'a> {
         Ok(Statement::CreateTable {
             at,
             existing,
-            query: format!("{:at$}{}", "", &self.sql[self.at..], at = self.at),
+            query: " ".repeat(self.at) + &self.sql[self.at..],
         })
     }
 

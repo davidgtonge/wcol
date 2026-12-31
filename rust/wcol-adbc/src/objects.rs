@@ -16,7 +16,7 @@ use arrow_schema::{ArrowError, DataType, Field, Schema};
 use wcol_arrow::answer_schema;
 use wcol_data::error::{WcolError, WcolResult};
 
-use crate::folder::{Folder, Table};
+use crate::folder::{readable, Folder, Table};
 use crate::session::whole;
 
 const TABLE: &str = "table";
@@ -61,7 +61,9 @@ pub fn list(folder: &Folder, asked: &Asked<'_>) -> WcolResult<RecordBatch> {
 fn db_schemas(folder: &Folder, asked: &Asked<'_>) -> WcolResult<StructArray> {
     let mut all = vec![(None, folder.tables()?)];
     for schema in folder.schemas()? {
-        all.push((Some(schema.name().to_string()), schema.tables()?));
+        if let Some(tables) = readable(schema.tables())? {
+            all.push((Some(schema.name().to_string()), tables));
+        }
     }
     all.retain(|(name, _)| passes(asked.db_schema, name.as_deref().unwrap_or_default()));
     let rows = all.len();
@@ -151,19 +153,30 @@ fn passes(pattern: Option<&str>, name: &str) -> bool {
 
 /// Whether `text` is as `pattern` has it: `%` is any text, and `_` any character.
 fn is_like(text: &str, pattern: &str) -> bool {
-    let mut left = pattern.chars();
-    let first = left.next();
-    let left = left.as_str();
-    match first {
-        None => text.is_empty(),
-        Some('%') => {
-            let mut ends = text.char_indices().map(|(at, _)| at).chain([text.len()]);
-            ends.any(|at| is_like(&text[at..], left))
-        }
-        Some(wanted) => {
-            let mut text = text.chars();
-            let is_it = |c| wanted == '_' || c == wanted;
-            text.next().is_some_and(is_it) && is_like(text.as_str(), left)
+    let (mut text, mut pattern) = (text.chars(), pattern.chars());
+    // What to fit next if the rest does not: what follows the latest `%`, one character later. An
+    // earlier `%` need not take more, as the latest can.
+    let mut later = None;
+    loop {
+        let (mut text_after, mut pattern_after) = (text.clone(), pattern.clone());
+        match (pattern_after.next(), text_after.next()) {
+            (None, None) => return true,
+            (Some('%'), _) => {
+                later = Some((text.clone(), pattern_after.clone()));
+                pattern = pattern_after;
+            }
+            (Some(wanted), Some(c)) if wanted == '_' || wanted == c => {
+                (text, pattern) = (text_after, pattern_after);
+            }
+            _ => {
+                let Some((from, rest)) = &mut later else {
+                    return false;
+                };
+                if from.next().is_none() {
+                    return false;
+                }
+                (text, pattern) = (from.clone(), rest.clone());
+            }
         }
     }
 }
@@ -186,8 +199,23 @@ mod tests {
             ("orders", "order", false),
             ("orders", "%x%", false),
             ("é", "_", true),
+            ("aab", "%ab", true),
+            ("abab", "a%b", true),
+            ("orders", "%_%_%s", true),
+            ("orders", "o%d%x", false),
+            ("100%", "100%", true),
         ] {
             assert_eq!(is_like(text, pattern), passes, "{text} LIKE {pattern}");
         }
+    }
+
+    /// Neither the stack nor the time grows with the ways that a pattern may fit.
+    #[test]
+    fn a_pattern_of_any_length_ends() {
+        assert!(is_like("orders", &"%".repeat(1_000_000)));
+        assert!(!is_like(
+            &"a".repeat(200),
+            &format!("{}b", "%a".repeat(100))
+        ));
     }
 }

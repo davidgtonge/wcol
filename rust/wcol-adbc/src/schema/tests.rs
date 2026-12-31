@@ -47,7 +47,7 @@ fn table() -> TableName {
 fn export(rows: &'static str) -> impl FnOnce(&Path) -> WcolResult<u64> {
     move |to| {
         assert!(!to.exists(), "an export replaces nothing");
-        fs::write(to, rows).map_err(|err| failed(to, &err))?;
+        fs::write(to, rows).map_err(|err| path_failed(to, err))?;
         Ok(1)
     }
 }

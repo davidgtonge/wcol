@@ -13,9 +13,9 @@
 use crate::plan::refusal::{bad_input, refused};
 use std::borrow::Cow;
 
-use crate::plan::execution_graph::ExecutionPlan;
+use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::table_format;
-use crate::plan::join_plan::plan_join;
+use crate::plan::join_plan::{known_part, plan_join};
 use crate::plan::made_rows::plan_made_rows;
 use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, Sink, ESTIMATED_GROUP_BYTES};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
@@ -24,6 +24,7 @@ use crate::plan::sql_parser::{
     excluded, implied_most, left_out, listed, null_type, set_joined, subquery, Answer, CastKind,
     Expr, Inlined, Nesting, NumberKind, Query, Reads, Value, Written, MAX_LISTED,
 };
+use crate::plan::table_files::TableFiles;
 use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
 use wcol_data::date::civil_from_days;
@@ -192,7 +193,8 @@ fn answer_implied(
     config: &PhysicalPlannerConfig,
 ) -> Result<Option<Vec<Value>>, Stop> {
     set.query.limit = Some(most + 1);
-    if is_of_key(&set.query, sources)? {
+    let keyed = key_table(&set.query, sources)?;
+    if keyed.is_some() {
         // To group them would drop none, and read them all where the limit stops sooner.
         set.query.group_by.clear();
     }
@@ -200,6 +202,11 @@ fn answer_implied(
         Err(error) if error.class() == ErrorClass::Refused => return Ok(None),
         step => step?,
     };
+    // Each row it keeps is another value.
+    let known = keyed.and_then(|table| known_rows(&step.0, table.files()));
+    if known.is_some_and(|rows| rows > most as f64) {
+        return Ok(None);
+    }
     let (rows, columns) = given.take(step)?;
     if !config.implied_sets {
         return Ok(None);
@@ -208,17 +215,30 @@ fn answer_implied(
     Ok(listed.filter(|values| values.len() as u64 <= most))
 }
 
-/// Whether `set` reads what looks like its table's key ([`SourceTable::looks_like_key`]).
-fn is_of_key(set: &Query<'_>, sources: &Sources) -> WcolResult<bool> {
+/// The table `set` reads, where what it selects looks like its key
+/// ([`SourceTable::looks_like_key`]).
+fn key_table<'s>(set: &Query<'_>, sources: &'s Sources) -> WcolResult<Option<&'s SourceTable>> {
     let (Some(table), [item]) = (set.from.table(), &set.select[..]) else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(match &item.expr {
-        Expr::Ident(column) | Expr::Qualified { column, .. } => {
-            sources.table(table.0)?.looks_like_key(column.0)
-        }
-        _ => false,
-    })
+    let (Expr::Ident(column) | Expr::Qualified { column, .. }) = &item.expr else {
+        return Ok(None);
+    };
+    let table = sources.table(table.0)?;
+    Ok(table.looks_like_key(column.0).then_some(table))
+}
+
+/// The rows of `files` that `step`, a graph of their scans, keeps, where the footers tell
+/// ([`known_part`]).
+fn known_rows(step: &ExecutionPlan, files: TableFiles<'_>) -> Option<f64> {
+    let ExecutionPlan::Graph(graph) = step else {
+        return None;
+    };
+    let filter = graph.tasks.iter().find_map(|task| match &task.program {
+        TaskProgram::Scan(scan) => Some(&scan.filter),
+        _ => None,
+    })?;
+    Some(known_part(filter, files.objects())? * files.rows() as f64)
 }
 
 /// Whether a set of `group_bytes` may give more than [`MAX_LISTED`], for all the footers tell.

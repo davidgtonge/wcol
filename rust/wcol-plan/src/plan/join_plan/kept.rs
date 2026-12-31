@@ -1,5 +1,5 @@
 //! The part of a table's rows a filter is taken to keep, to tell by which side of a join is the
-//! smaller. An estimate, never proof: nothing may be sized by it.
+//! smaller, and which set is too large to list. An estimate, never proof: nothing may be sized by it.
 
 use std::collections::BTreeMap;
 
@@ -32,6 +32,28 @@ pub(super) fn kept_part(filter: &[Predicate], files: &[(&str, &Plan)]) -> f64 {
     }
 }
 
+/// [`kept_part`], where footers tell of all that `filter` tests, and none of it is a guess: each
+/// is a run of integers with both its ends, or a list of them.
+pub(in crate::plan) fn known_part(filter: &[Predicate], files: &[(&str, &Plan)]) -> Option<f64> {
+    let mut tests = Tests::default();
+    for predicate in filter {
+        match (run(predicate), list(predicate)) {
+            (Some(run), _) => tests.keep_run(run),
+            (_, Some(list)) => tests.lists.push(list),
+            _ => return None,
+        }
+    }
+    let has_ends = |run: &IntRange| run.0 > i64::MIN && run.1 < i64::MAX;
+    let listed = tests.lists.iter().map(|(column, _)| *column);
+    let columns: Vec<_> = tests.runs.keys().copied().chain(listed).collect();
+    let chunks = || files.iter().flat_map(|(_, file)| &file.chunks);
+    let ranged = |column: &u32| {
+        (chunks().filter(|chunk| chunk.leaf == *column)).all(|chunk| chunk.int_range.is_some())
+    };
+    let known = tests.runs.values().all(has_ends) && columns.iter().all(ranged);
+    known.then(|| kept_part(filter, files))
+}
+
 /// What a conjunction tests, apart from any row group.
 #[derive(Default)]
 struct Tests {
@@ -47,9 +69,8 @@ impl Tests {
     fn of(filter: &[Predicate]) -> Self {
         let mut tests = Self::default();
         for predicate in filter {
-            if let Some((column, (low, high))) = run(predicate) {
-                let run = tests.runs.entry(column).or_insert((i64::MIN, i64::MAX));
-                *run = (run.0.max(low), run.1.min(high));
+            if let Some(run) = run(predicate) {
+                tests.keep_run(run);
             } else if let Some(list) = list(predicate) {
                 tests.lists.push(list);
             } else if !leaves_out(predicate) {
@@ -57,6 +78,11 @@ impl Tests {
             }
         }
         tests
+    }
+
+    fn keep_run(&mut self, (column, (low, high)): (u32, IntRange)) {
+        let run = self.runs.entry(column).or_insert((i64::MIN, i64::MAX));
+        *run = (run.0.max(low), run.1.min(high));
     }
 
     /// The part they keep of a row group whose columns' integers lie in `range`.
@@ -253,5 +279,33 @@ mod tests {
         assert_eq!(kept_part(&filter, &[("t", &file)]), 0.75);
         // A CSV file has no footer.
         assert_eq!(kept_part(&filter, &[]), FILTER_KEEPS);
+    }
+
+    #[test]
+    fn no_part_is_known_where_any_of_it_is_a_guess() {
+        let tiny = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/features/tiny.parquet"
+        );
+        let mut file = wcol_parquet::open_plan(tiny.as_ref()).unwrap().1;
+        let mut ranged = file.chunks.swap_remove(0);
+        (ranged.leaf, ranged.row_group, ranged.int_range) = (0, 0, Some(HUNDRED));
+        let mut other = ranged.clone();
+        (other.leaf, other.int_range) = (1, None);
+        file.chunks = vec![ranged, other];
+        file.row_groups = vec![30];
+        let known = |filter: &[Predicate]| known_part(filter, &[("t", &file)]);
+        let run = [compare(0, CmpOp::GtEq, 41), compare(0, CmpOp::Lt, 51)];
+        assert_eq!(known(&run), Some(0.1));
+        assert_eq!(known(&[listed(0, 2, false)]), Some(0.02));
+        for guess in [
+            compare(0, CmpOp::NotEq, 7),
+            compare(1, CmpOp::Eq, 7),
+            listed(0, 2, true),
+        ] {
+            assert_eq!(known(&[&run[..], &[guess]].concat()), None);
+        }
+        // Nothing tells how many rows are past an end it lacks.
+        assert_eq!(known(&run[..1]), None);
     }
 }

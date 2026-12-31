@@ -36,6 +36,7 @@ use wcol_exec::tasks::scan::program::{
 mod kept;
 mod split;
 use kept::kept_part;
+pub(super) use kept::known_part;
 use split::{split, Split, Typed};
 
 /// A JOIN of two of a job's tables, planned but for where it runs and what takes its rows.

@@ -95,7 +95,7 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
         implied(&joins, 0..joins.leaves.len(), JOINED, rows)
     });
     if let Some(graph_rows) = scope.graph_rows {
-        narrow_values(query, &scope, graph_rows);
+        narrow_nested(query, &scope, graph_rows);
     }
     let reordered = (joined > 2).then(|| reorder(query, &scope)).flatten();
     let rows = reordered.unwrap_or_else(|| {
@@ -116,16 +116,22 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
         .max(1.0)
 }
 
-/// Each value's subquery in `query`'s WHERE tested for the keys it is correlated on that `query`'s
+/// Each value's subquery and EXISTS in `query`'s WHERE tested for the keys it is correlated on that `query`'s
 /// other predicates keep ([`keys_within`]), where that pays.
-fn narrow_values<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>, graph_rows: u64) {
+fn narrow_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>, graph_rows: u64) {
     let outer = query.clone();
     if let Some(expr) = &mut query.where_ {
         visit_mut(expr, &mut |expr| {
-            let Expr::Subquery(value) = expr else {
-                return !matches!(expr, Expr::Exists { .. } | Expr::InQuery { .. });
+            let inner = match expr {
+                Expr::Subquery(value) => &mut value.query,
+                Expr::Exists { query, .. }
+                    if keys_within::finds_keys_apart(&query.query, &outer) =>
+                {
+                    &mut query.query
+                }
+                Expr::Exists { .. } | Expr::InQuery { .. } => return false,
+                _ => return true,
             };
-            let inner = &mut value.query;
             if let Some(both) = keys_within::joined(inner, &outer, scope.names) {
                 let mut joins = JoinGraph::of(&both, scope);
                 let own = leaves(&inner.from.source);
@@ -225,6 +231,8 @@ fn asked_of<'a>(table: Ident<'a>, either: &Expr<'a>) -> Option<Expr<'a>> {
 pub(super) fn is_plain(test: &Expr<'_>) -> bool {
     match test {
         Expr::Qualified { .. } | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => true,
+        // `DATE '1994-01-01'`: a constant, which planning folds or refuses.
+        Expr::Cast { expr, .. } => matches!(**expr, Expr::Int(_) | Expr::Number(_) | Expr::Str(_)),
         Expr::Compare { .. }
         | Expr::Like { .. }
         | Expr::Between { .. }

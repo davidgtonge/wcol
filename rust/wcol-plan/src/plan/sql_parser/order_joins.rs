@@ -7,13 +7,14 @@
 //! inner join a step.
 
 use super::fuse::{conjunction, conjuncts};
-use super::implied::implied;
+use super::implied::{implied, GROUPED, JOINED};
 use super::inline::grouped;
+use super::keys_within;
 use super::lower::same_name;
 use super::nest_join::{reads_only, tables, tables_of};
 use super::walk::{children, exprs_mut, ons_mut, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, MadeRows, SetOpKind, Source, TableShape, Written,
+    Expr, Ident, Join, JoinKind, Joined, MadeRows, Names, SetOpKind, Source, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -34,7 +35,8 @@ struct Known<'s> {
 
 /// What the joins of a query are ordered by.
 #[derive(Clone)]
-struct Scope<'s> {
+struct Scope<'a, 's> {
+    names: &'a Names,
     known: Vec<Known<'s>>,
     /// What one more graph is worth, in rows sent to a join.
     graph_rows: Option<u64>,
@@ -42,9 +44,10 @@ struct Scope<'s> {
 
 /// `query`, a job's, of `tables`, its INNER JOINs of three or more tables in the order their
 /// rows are fewest, and those of each query nested in it.
-pub(super) fn order_joins(
-    query: &mut Written<'_>,
+pub(super) fn order_joins<'a>(
+    query: &mut Written<'a>,
     tables: &[TableShape<'_>],
+    names: &'a Names,
     graph_rows: Option<u64>,
 ) {
     let known = (tables.iter())
@@ -54,11 +57,16 @@ pub(super) fn order_joins(
             shape: Some(table),
         })
         .collect();
-    order(query, &Scope { known, graph_rows });
+    let scope = Scope {
+        names,
+        known,
+        graph_rows,
+    };
+    order(query, &scope);
 }
 
 /// [`order_joins`] of `query`: the rows it is estimated to have.
-fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'s>) -> f64 {
+fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
     let mut scope = scope.clone();
     for cte in &mut query.from.with {
         let rows = order(&mut cte.query, &scope);
@@ -82,8 +90,13 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'s>) -> f64 {
         (ons.into_iter().chain(&mut query.where_)).for_each(|on| ask_each_table(on, &joined));
     }
     let joined = leaves(&query.from.source);
-    let sets = (scope.graph_rows.filter(|_| joined > 1))
-        .map(|rows| implied(&JoinGraph::of(query, &scope), rows));
+    let sets = (scope.graph_rows.filter(|_| joined > 1)).map(|rows| {
+        let joins = JoinGraph::of(query, &scope);
+        implied(&joins, 0..joins.leaves.len(), JOINED, rows)
+    });
+    if let Some(graph_rows) = scope.graph_rows {
+        narrow_values(query, &scope, graph_rows);
+    }
     let reordered = (joined > 2).then(|| reorder(query, &scope)).flatten();
     let rows = reordered.unwrap_or_else(|| {
         rows_of(&mut query.from.source, &scope) * filter.iter().map(keeps).product::<f64>()
@@ -103,8 +116,31 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'s>) -> f64 {
         .max(1.0)
 }
 
+/// Each value's subquery in `query`'s WHERE tested for the keys it is correlated on that `query`'s
+/// other predicates keep ([`keys_within`]), where that pays.
+fn narrow_values<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>, graph_rows: u64) {
+    let outer = query.clone();
+    if let Some(expr) = &mut query.where_ {
+        visit_mut(expr, &mut |expr| {
+            let Expr::Subquery(value) = expr else {
+                return !matches!(expr, Expr::Exists { .. } | Expr::InQuery { .. });
+            };
+            let inner = &mut value.query;
+            if let Some(both) = keys_within::joined(inner, &outer, scope.names) {
+                let mut joins = JoinGraph::of(&both, scope);
+                let own = leaves(&inner.from.source);
+                // What the inner tables imply of each other is asked already.
+                (joins.links).retain(|link| link.leaves.iter().any(|&at| at >= own));
+                let sets = implied(&joins, 0..own, GROUPED, graph_rows);
+                inner.where_ = conjunction(inner.where_.take().into_iter().chain(sets).collect());
+            }
+            false
+        });
+    }
+}
+
 /// Orders the joins of the queries in `query`'s expressions, an ON's among them.
-fn order_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'s>) {
+fn order_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) {
     for expr in exprs_mut(query) {
         visit_mut(expr, &mut |expr| {
             if let Expr::Subquery(query)
@@ -213,7 +249,7 @@ fn leaves(source: &Source<'_>) -> usize {
 
 /// The rows `source` is estimated to have, the joins of the queries in it ordered: a join's, those
 /// of its larger side, as where each of its rows matches one of the other.
-fn rows_of<'a: 's, 's>(source: &mut Source<'a>, scope: &Scope<'s>) -> f64 {
+fn rows_of<'a: 's, 's>(source: &mut Source<'a>, scope: &Scope<'a, 's>) -> f64 {
     match source {
         Source::OneRow => 1.0,
         Source::Made(MadeRows::Values(rows)) => rows.len() as f64,
@@ -276,7 +312,7 @@ pub(super) struct JoinGraph<'a, 's> {
 }
 
 impl<'a: 's, 's> JoinGraph<'a, 's> {
-    fn of(query: &Written<'a>, scope: &Scope<'s>) -> Self {
+    fn of(query: &Written<'a>, scope: &Scope<'a, 's>) -> Self {
         let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);
         let mut leaves = Vec::new();
         let joined = Joined {
@@ -313,7 +349,7 @@ impl<'a: 's, 's> JoinGraph<'a, 's> {
 /// it is, and a join of leaves before it would be one more. A leaf that nothing equates with those
 /// before it comes last, unless every join has an ON as written, which may equate it with several:
 /// `None` then, and `query` as it was. The rows it is estimated to have.
-fn reorder<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'s>) -> Option<f64> {
+fn reorder<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> Option<f64> {
     let on_each = on_each(&query.from.source);
     let JoinGraph {
         leaves,
@@ -459,7 +495,7 @@ fn on_each(source: &Source<'_>) -> bool {
 /// the predicates of their ONs onto `predicates`.
 fn flatten<'a: 's, 's>(
     mut joined: Joined<'a>,
-    scope: &Scope<'s>,
+    scope: &Scope<'a, 's>,
     found: &mut Vec<Leaf<'a, 's>>,
     predicates: &mut Vec<Expr<'a>>,
 ) {

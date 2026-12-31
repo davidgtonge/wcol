@@ -207,6 +207,167 @@ fn a_file_that_cannot_be_read_is_in_no_way_of_a_with_query_of_its_name() {
     }
 }
 
+/// `flat` beside three folders that hold a table and that [`shut`] shuts: `private`, a person's, in
+/// the database's own folder, `staging/inner`, in a schema, and the schema `closed`.
+#[cfg(unix)]
+fn beside_shut_folders(test: &str) -> (Folder, ManagedConnection) {
+    let files = [("flat.parquet", FLAT), ("private/one.parquet", FLAT)];
+    let folder = Folder::new(test, &files);
+    let mut connection = folder.connection();
+    for sql in [
+        "CREATE SCHEMA staging",
+        "CREATE SCHEMA closed",
+        "CREATE TABLE closed.t AS SELECT 1 AS a",
+    ] {
+        update(&mut connection, sql).expect(sql);
+    }
+    folder.copy("staging/inner/one.parquet", FLAT);
+    (folder, connection)
+}
+
+/// Allow `mode` of each of them: whether that keeps this user, who may be root, out.
+#[cfg(unix)]
+fn shut(folder: &Folder, mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let shut = ["private", "staging/inner", "closed"].map(|name| folder.0.join(name));
+    for folder in &shut {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fs::read(shut[0].join("one.parquet")).is_err() || fs::read_dir(&shut[0]).is_err()
+}
+
+/// Not to be read at all, of which only the names are, and of which all but the names is.
+#[cfg(unix)]
+const SHUT: [u32; 3] = [0o000, 0o400, 0o100];
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_is_in_no_other_tables_way() {
+    let (folder, mut connection) = beside_shut_folders("unread");
+    // Nor is a link that leads to itself.
+    std::os::unix::fs::symlink("round", folder.0.join("round")).unwrap();
+    let round = why(ask(&mut connection, "SELECT * FROM round"));
+    assert_eq!(round.0, Status::InvalidArguments, "{}", round.1);
+    let all = number(&mut connection, "SELECT COUNT(*) FROM flat");
+    for mode in SHUT {
+        if !shut(&folder, mode) {
+            return;
+        }
+        assert_eq!(number(&mut connection, "SELECT COUNT(*) FROM flat"), all);
+        assert!(connection.get_table_schema(None, None, "flat").is_ok());
+        let sql = "CREATE TABLE staging.made AS SELECT a FROM flat";
+        assert_eq!(update(&mut connection, sql).unwrap(), Some(all));
+        let listed = connection.get_objects(ObjectDepth::All, None, None, None, None, None);
+        let listed = table_names(only(listed.unwrap()));
+        assert_eq!(listed, ["flat", "made"], "{mode:o}");
+        update(&mut connection, "DROP TABLE staging.made").unwrap();
+    }
+    shut(&folder, 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_is_not_taken_for_nothing() {
+    let (folder, mut connection) = beside_shut_folders("unread-changes");
+    let mut in_closed = folder.connection();
+    let current = (OptionConnection::CurrentSchema, "closed".into());
+    in_closed.set_option(current.0, current.1).unwrap();
+    let before = persons(&folder);
+    for mode in SHUT {
+        if !shut(&folder, mode) {
+            return;
+        }
+        for (connection, tables) in [
+            (
+                &mut connection,
+                &["private", "staging.inner", "closed.t"][..],
+            ),
+            (&mut in_closed, &["t", "missing"]),
+        ] {
+            for table in tables {
+                let (status, message) = why(ask(connection, &format!("SELECT * FROM {table}")));
+                assert_eq!(
+                    status,
+                    Status::InvalidArguments,
+                    "{mode:o} {table}: {message}"
+                );
+                assert!(
+                    message.contains("Permission denied"),
+                    "{mode:o} {table}: {message}"
+                );
+            }
+        }
+        let (status, message) = why(connection.get_table_schema(None, None, "private"));
+        assert_eq!(status, Status::InvalidArguments, "{mode:o}: {message}");
+        for (connection, changes) in [
+            (
+                &mut connection,
+                &[
+                    "CREATE SCHEMA private",
+                    "CREATE SCHEMA IF NOT EXISTS private",
+                    "DROP SCHEMA IF EXISTS private",
+                    "DROP TABLE IF EXISTS private",
+                    "CREATE TABLE staging.inner AS SELECT 1 AS a",
+                    "CREATE OR REPLACE TABLE staging.inner AS SELECT 1 AS a",
+                    "DROP TABLE IF EXISTS staging.inner",
+                    "CREATE TABLE closed.t AS SELECT 1 AS a",
+                    "CREATE OR REPLACE TABLE closed.t AS SELECT 1 AS a",
+                    "DROP TABLE IF EXISTS closed.t",
+                    "DROP SCHEMA IF EXISTS closed",
+                ][..],
+            ),
+            (
+                &mut in_closed,
+                &[
+                    "CREATE OR REPLACE TABLE t AS SELECT 1 AS a",
+                    "DROP TABLE IF EXISTS t",
+                ],
+            ),
+        ] {
+            for sql in changes {
+                let ran = update(connection, sql);
+                assert!(ran.is_err(), "{mode:o} {sql}: {ran:?}");
+            }
+        }
+    }
+    shut(&folder, 0o700);
+    assert_eq!(persons(&folder), before);
+}
+
+#[test]
+fn a_name_too_long_for_the_disk_is_a_mistake_and_no_failure_of_the_machine() {
+    let folder = Folder::new("long", &[]);
+    let mut connection = folder.connection();
+    update(&mut connection, "CREATE SCHEMA s").unwrap();
+    let name = "n".repeat(300);
+    for sql in [
+        format!("CREATE SCHEMA {name}"),
+        format!("CREATE TABLE s.{name} AS SELECT 1 AS a"),
+        format!("CREATE OR REPLACE TABLE s.{name} AS SELECT 1 AS a"),
+    ] {
+        let (status, message) = why(update(&mut connection, &sql));
+        assert_eq!(status, Status::InvalidArguments, "{message}");
+    }
+    assert_eq!(folder.files(), ["s"]);
+}
+
+/// A panic would end the driver for the whole process, and a stack that is full the process.
+#[test]
+fn a_long_text_ends_nothing_but_its_own_call() {
+    let folder = Folder::new("texts", &[("flat.parquet", FLAT)]);
+    let mut connection = folder.connection();
+    update(&mut connection, "CREATE SCHEMA s").unwrap();
+    let sql = format!(
+        "CREATE TABLE s.t /* {} */ AS SELECT 1 AS a",
+        "x".repeat(70_000)
+    );
+    assert_eq!(why(update(&mut connection, &sql)).0, Status::NotImplemented);
+    let pattern = "%".repeat(1_000_000);
+    let listed =
+        connection.get_objects(ObjectDepth::Tables, None, None, Some(&pattern), None, None);
+    assert_eq!(table_names(only(listed.unwrap())), ["flat"]);
+}
+
 #[test]
 fn an_answer_waits_for_its_reader_and_ends_when_that_lets_go() {
     let folder = Folder::new("endless", &[("endless.parquet", ENDLESS)]);
@@ -685,6 +846,14 @@ fn texts(rows: &dyn Array, name: &str) -> Vec<String> {
     let column = rows.as_struct().column_by_name(name).unwrap();
     let texts: &StringArray = column.as_string();
     texts.iter().map(|text| text.unwrap().into()).collect()
+}
+
+/// The names of the tables that `GetObjects` listed, one schema's after another's.
+fn table_names(listed: RecordBatch) -> Vec<String> {
+    let listed = arrow_array::StructArray::from(listed);
+    let schemas = within(&listed, "catalog_db_schemas").unwrap();
+    let tables = schemas.as_struct().column_by_name("db_schema_tables");
+    texts(tables.unwrap().as_list::<i32>().values(), "table_name")
 }
 
 #[test]

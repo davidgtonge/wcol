@@ -32,6 +32,7 @@ pub fn code(class: ErrorClass) -> &'static str {
 pub const CLOSED: &str = "WCOL_CLOSED";
 
 pub use crate::answer::PANICKED;
+pub use crate::open_file::path_failed;
 
 /// One of `parts` parts of the memory that the process may use: a query's, if it is not told, as
 /// it shares that with a program and with other queries. No parts is the caller's mistake, said

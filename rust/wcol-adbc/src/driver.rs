@@ -325,17 +325,39 @@ enum Ran {
     Changed(Option<u64>),
 }
 
+impl Ran {
+    fn reader(self) -> Reader {
+        match self {
+            Self::Answer(reader) => reader,
+            Self::Changed(_) => one(RecordBatch::new_empty(Arc::new(Schema::empty()))),
+        }
+    }
+
+    /// The rows it wrote, once it is done.
+    fn rows(self) -> Result<Option<i64>> {
+        match self {
+            Self::Changed(rows) => Ok(rows.and_then(|rows| rows.try_into().ok())),
+            // It has nobody to read it, but may still fail.
+            Self::Answer(mut reader) => match reader.find_map(|batch| batch.err()) {
+                Some(why) => Err(unread(why)),
+                None => Ok(None),
+            },
+        }
+    }
+}
+
 impl Statement {
     fn sql(&self) -> Result<&str> {
         let unset = || Error::with_message_and_status("no SQL is set", Status::InvalidState);
         self.sql.as_deref().ok_or_else(unset)
     }
 
-    fn run(&self) -> Result<Ran> {
+    /// Run it, and make of what it came to what `end` does.
+    fn run<T>(&self, end: impl FnOnce(Ran) -> Result<T>) -> Result<T> {
         let stop = self.latest.begin();
-        let ran = self.run_until(&stop);
+        let ended = self.run_until(&stop).and_then(end);
         // Whoever stopped it is told so, and not what that broke.
-        ran.map_err(|why| match stop.load(Ordering::Relaxed) {
+        ended.map_err(|why| match stop.load(Ordering::Relaxed) {
             true => Error::with_message_and_status("the query was cancelled", Status::Cancelled),
             false => why,
         })
@@ -385,21 +407,11 @@ impl adbc_core::Statement for Statement {
     }
 
     fn execute(&mut self) -> Result<Reader> {
-        Ok(match self.run()? {
-            Ran::Answer(reader) => reader,
-            Ran::Changed(_) => one(RecordBatch::new_empty(Arc::new(Schema::empty()))),
-        })
+        self.run(|ran| Ok(ran.reader()))
     }
 
     fn execute_update(&mut self) -> Result<Option<i64>> {
-        match self.run()? {
-            Ran::Changed(rows) => Ok(rows.and_then(|rows| rows.try_into().ok())),
-            // It has nobody to read it, but may still fail.
-            Ran::Answer(mut reader) => match reader.find_map(|batch| batch.err()) {
-                Some(why) => Err(unread(why)),
-                None => Ok(None),
-            },
-        }
+        self.run(Ran::rows)
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
@@ -437,7 +449,28 @@ impl adbc_core::Statement for Statement {
 
 #[cfg(test)]
 mod tests {
+    use adbc_core::{Connection as _, Database as _, Driver as _, Statement as _};
+
     use super::*;
+
+    /// As `execute_update` runs it, but for the cancel, which comes when the answer has begun.
+    #[test]
+    fn a_query_cancelled_after_its_first_batch_says_so() {
+        // 28 billion rows.
+        let rows = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/rows");
+        let uri = (OptionDatabase::Uri, rows.into());
+        let database = Driver.new_database_with_opts([uri]).unwrap();
+        let mut statement = database.new_connection().unwrap().new_statement().unwrap();
+        statement
+            .set_sql_query("SELECT v FROM billions_of_rows")
+            .unwrap();
+        let ended = statement.run(|ran| {
+            assert!(matches!(ran, Ran::Answer(_)));
+            statement.get_cancel_handle().try_cancel()?;
+            ran.rows()
+        });
+        assert_eq!(ended.unwrap_err().status, Status::Cancelled);
+    }
 
     #[test]
     fn each_class_of_failure_has_its_status_and_its_words() {

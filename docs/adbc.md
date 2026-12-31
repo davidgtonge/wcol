@@ -29,6 +29,8 @@ The one option is `uri`, the path of a folder on this machine. Its tables are:
 
 Names are the same in any case. A name that starts with `.` is no table's. There are no catalogs.
 
+A folder that cannot be read is in no other table's way: `GetObjects` leaves it out, and a statement that names it fails and says why. As it may hold a table, nothing is made in its place, and `DROP ... IF EXISTS` of it fails too.
+
 A connection has a current schema, `main` until ADBC's option `adbc.connection.db_schema` says another. A table named alone is looked for there, and then in the database's own folder. A query may read tables of any schemas together.
 
 ## Statements
@@ -54,7 +56,7 @@ If the process ends while it writes, the old table stays, and a hidden file or f
 | ADBC's status | What it means |
 |---|---|
 | `NOT_IMPLEMENTED` | WCOL does not run this SQL, or read this file, or the driver has not this function, or does not change this table |
-| `INVALID_ARGUMENT` | The SQL or the file is wrong |
+| `INVALID_ARGUMENT` | The SQL or the file is wrong, a name is too long for the disk, or a file or folder may not be read |
 | `IO` | The machine failed: another try may work |
 | `INTERNAL` | A bug in WCOL |
 | `NOT_FOUND`, `ALREADY_EXISTS` | A table or schema to drop, or to make |

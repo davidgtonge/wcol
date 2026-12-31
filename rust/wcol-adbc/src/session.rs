@@ -14,7 +14,7 @@ use wcol_data::stop::Until;
 use wcol_plan::plan::iceberg_table::{tables_read, NamedTable};
 
 use crate::change::{in_own_folder, Existing, Held, There, Unchanged};
-use crate::folder::{named, Folder, Table};
+use crate::folder::{Folder, Table};
 use crate::names::SchemaName;
 use crate::statement::At;
 
@@ -34,11 +34,11 @@ impl Session {
     pub fn table(&self, schema: Option<&str>, name: &str) -> WcolResult<Option<Table>> {
         let of_schema = |schema: &SchemaName| {
             Ok::<_, WcolError>(match self.folder.there(schema)? {
-                There::Schema(schema) => named(schema.tables()?, name),
+                There::Schema(schema) => schema.table(name)?,
                 There::Nothing | There::Other => None,
             })
         };
-        let own = || Ok(named(self.folder.tables()?, name));
+        let own = || self.folder.table(name);
         match schema {
             Some("") => own(),
             // One that no schema can have is of none.
@@ -98,7 +98,7 @@ impl Session {
                 dropped => return dropped,
             }
         }
-        Err(match named(self.folder.tables()?, name.as_str()) {
+        Err(match self.folder.table(name.as_str())? {
             Some(_) => in_own_folder(name),
             None => Unchanged::Missing(format!("table {name}")),
         })

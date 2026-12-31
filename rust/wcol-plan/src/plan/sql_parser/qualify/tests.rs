@@ -65,6 +65,26 @@ fn a_subquerys_column_of_an_outer_table_is_named_with_it() {
     qualifies(own, own);
 }
 
+/// A query without a name that a subquery's column may be of is given one.
+#[test]
+fn a_subquerys_column_of_an_unnamed_query_is_named_with_it() {
+    let sql =
+        "SELECT COUNT(*) FROM (SELECT ak, x FROM a) WHERE EXISTS (SELECT 1 FROM c WHERE ck = ak)";
+    let names = Names::default();
+    let mut query = parse_query(sql).unwrap();
+    qualify(&mut query, &tables(), &names).expect(sql);
+    let name = query.alias.expect("a name").0;
+    let expected = format!(
+        "SELECT COUNT(*) FROM (SELECT ak, x FROM a) AS \"{name}\" \
+         WHERE EXISTS (SELECT 1 FROM c WHERE ck = \"{name}\".ak)"
+    );
+    assert_eq!(query, parse_query(&expected).unwrap());
+    qualifies(
+        "SELECT x FROM (SELECT x FROM a)",
+        "SELECT x FROM (SELECT x FROM a)",
+    );
+}
+
 #[test]
 fn an_alias_is_not_a_column() {
     qualifies(

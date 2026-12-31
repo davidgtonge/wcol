@@ -293,15 +293,15 @@ fn is_null(column: &WcolColumn<'_>, row: usize) -> bool {
 /// `rows`' rows that may match by `key`'s build side, and those that match nothing.
 pub(super) fn parted_by_match(rows: &WcolBatch<'_>, key: &[KeyPair]) -> (Vec<usize>, Vec<usize>) {
     let columns: Vec<_> = (key.iter())
-        .filter_map(|pair| {
-            let column = rows.columns.iter().find(|c| c.column() == pair.build);
-            column.map(|column| (column, pair.null_safe))
-        })
+        .filter(|pair| !pair.null_safe)
+        .filter_map(|pair| rows.columns.iter().find(|c| c.column() == pair.build))
+        .filter(|column| !column.present().is_empty())
         .collect();
-    let may_match = |&row: &usize| {
-        (columns.iter()).all(|&(column, null_safe)| null_safe || !is_null(column, row))
-    };
     let all = 0..rows.row_count;
+    if columns.is_empty() {
+        return (all.collect(), Vec::new());
+    }
+    let may_match = |&row: &usize| !(columns.iter()).any(|column| is_null(column, row));
     let unmatched: Vec<usize> = all.clone().filter(|row| !may_match(row)).collect();
     let matching = match unmatched.is_empty() {
         true => all.collect(),

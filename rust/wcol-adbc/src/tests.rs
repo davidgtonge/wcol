@@ -207,6 +207,28 @@ fn a_file_that_cannot_be_read_is_in_no_way_of_a_with_query_of_its_name() {
     }
 }
 
+/// It has rows that nobody would miss, as where a disk is not mounted.
+#[cfg(unix)]
+#[test]
+fn a_folder_with_a_link_that_leads_nowhere_is_not_read_without_it() {
+    let files = [("flat.parquet", FLAT), ("orders/jan.parquet", FLAT)];
+    let folder = Folder::new("dangling", &files);
+    let mut connection = folder.connection();
+    let feb = folder.0.join("orders/feb.parquet");
+    std::os::unix::fs::symlink(folder.0.join("away/feb.parquet"), &feb).unwrap();
+    let (status, message) = why(ask(&mut connection, "SELECT COUNT(*) FROM orders"));
+    assert_eq!(status, Status::InvalidArguments, "{message}");
+    assert!(message.contains("orders/feb.parquet: "), "{message}");
+    let listed = connection.get_objects(ObjectDepth::All, None, None, None, None, None);
+    assert_eq!(table_names(only(listed.unwrap())), ["flat"]);
+
+    // With what it leads to, it is a file as any other.
+    folder.copy("away/feb.parquet", FLAT);
+    let one = number(&mut connection, "SELECT COUNT(*) FROM flat");
+    let both = number(&mut connection, "SELECT COUNT(*) FROM orders");
+    assert_eq!(both, 2 * one);
+}
+
 /// `flat` beside three folders that hold a table and that [`shut`] shuts: `private`, a person's, in
 /// the database's own folder, `staging/inner`, in a schema, and the schema `closed`.
 #[cfg(unix)]

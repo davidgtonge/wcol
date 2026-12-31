@@ -173,11 +173,19 @@ fn files(folder: &Path) -> WcolResult<Vec<PathBuf>> {
         match path.metadata() {
             Ok(it) if it.is_file() => held.push(path),
             Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            // Gone since the folder was listed. A link that leads nowhere is still there, and what
+            // it led to would be missing from the table.
+            Err(_) if is_gone(&path) => {}
             Err(err) => return Err(path_failed(&path, err)),
         }
     }
     Ok(held)
+}
+
+/// Whether nothing is at `path`, not even a link.
+fn is_gone(path: &Path) -> bool {
+    let found = path.symlink_metadata();
+    found.is_err_and(|err| err.kind() == ErrorKind::NotFound)
 }
 
 /// What is in `folder` and not hidden, by name.

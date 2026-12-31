@@ -29,7 +29,7 @@ The one option is `uri`, the path of a folder on this machine. Its tables are:
 
 Names are the same in any case. A name that starts with `.` is no table's. There are no catalogs.
 
-A folder that cannot be read is in no other table's way: `GetObjects` leaves it out, and a statement that names it fails and says why. As it may hold a table, nothing is made in its place, and `DROP ... IF EXISTS` of it fails too.
+A folder that cannot be read, or that has a link to a Parquet file that is not there, is in no other table's way: `GetObjects` leaves it out, and a statement that names it fails and says why. As it may hold a table, nothing is made in its place, and `DROP ... IF EXISTS` of it fails too.
 
 A connection has a current schema, `main` until ADBC's option `adbc.connection.db_schema` says another. A table named alone is looked for there, and then in the database's own folder. A query may read tables of any schemas together.
 

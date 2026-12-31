@@ -87,7 +87,7 @@ Each can be a flag, or be set in the environment. A flag goes first.
 | `--listen` | `WCOL_LISTEN` | `127.0.0.1:8080` | The address |
 | `--host` | `WCOL_HOST` | none | Names by which clients may ask, separated by commas alone, without ports |
 | `--dialect` | `WCOL_DIALECT` | `duckdb` | Whose SQL the queries are: `duckdb` or [`trino`](sql.md) |
-| `--at-once` | `WCOL_AT_ONCE` | 4 | Queries that run at once, which share the memory equally |
+| `--at-once` | `WCOL_AT_ONCE` | up to 4, by the memory | Queries that run at once, which share the memory equally |
 | `--threads` | `WCOL_THREADS` | the machine's cores | Each query's threads |
 | `--memory` | `WCOL_MEMORY` | most of the machine's, or the container's limit | Bytes for all queries that run at once. Answers are held beside it |
 | `--heavy` | `WCOL_HEAVY` | 128 MiB | Bytes a query scans to be a heavy one |
@@ -95,6 +95,8 @@ Each can be a flag, or be set in the environment. A flag goes first.
 | `--row-cap` | `WCOL_ROW_CAP` | 100,000 | The most rows of an answer |
 | `--cache` | `WCOL_CACHE` | 1 GiB | Bytes of disk for [the cache](#the-cache) |
 | `--cache-dir` | `WCOL_CACHE_DIR` | `TMPDIR`, or `/tmp` | The folder on disk for the cache |
+
+Without `--at-once`, up to 4 queries run at once: as many as have 28 MiB for each of their threads, and at least one. With 4 threads that is 2 queries in 512 MiB, 3 in 1 GiB and 4 in 2 GiB. With `--at-once` the server runs as many as you say, and a query that needs more than its part is refused. It does not start if that part is under 16 MiB, and says how many would fit.
 
 Heavy queries run in the background on half the cores, half as many at once, so that short ones stay fast beside them. The server learns that a query is heavy by planning it, and remembers the last 1,024 that were, by their text. One of those waits for its turn as a heavy one before it is planned again, so a crowd that repeats heavy queries, or asks them again after status 503, does not hold up the short ones.
 

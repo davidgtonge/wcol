@@ -97,9 +97,9 @@ impl Query {
                     &planned
                 }
             };
-            let check = |job: &JobPlan| match last_graph(job) {
-                Ok(last) => Room::of(on.memory, &last.exec).runner(on).check(job),
-                Err(_) => on.check(job),
+            let check = |job: &JobPlan, held| match last_graph(job) {
+                Ok(last) => Room::of(on.memory, &last.exec).runner(on).check(job, held),
+                Err(_) => on.check(job, held),
             };
             let steps = run_steps(job, next, check, |exec, tables| on.run_graph(exec, tables))?;
             let last = last_graph(steps.last.as_ref().unwrap_or(job))?;
@@ -367,8 +367,8 @@ mod tests {
                 let job = plan_rows(&request, &[], most_tasks).unwrap();
                 let room = Room::of(*memory, job.exec());
                 (
-                    on.check(&job).unwrap().fits(),
-                    room.runner(&on).check(&job).unwrap().fits(),
+                    on.check(&job, 0).unwrap().fits(),
+                    room.runner(&on).check(&job, 0).unwrap().fits(),
                 )
             };
             fits(None) == (true, false) && fits(Some(1)).1

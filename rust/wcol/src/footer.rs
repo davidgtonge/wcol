@@ -92,8 +92,16 @@ pub(crate) fn not_parquet() -> WcolError {
 /// A Parquet file's size and footer bytes, read from its tail.
 pub(crate) fn footer_bytes(file: &File) -> WcolResult<(u64, Vec<u8>)> {
     let failed = |err| storage_failed("footer", err);
-    let read = |buf: &mut [u8], offset: u64| read_exact_at(file, buf, offset).map_err(failed);
     let n = file.metadata().map_err(failed)?.len();
+    let read = |buf: &mut [u8], offset: u64| read_exact_at(file, buf, offset).map_err(failed);
+    Ok((n, footer_of(n, read)?))
+}
+
+/// The footer bytes of a Parquet file of `n` bytes, which `read` fills a buffer with from an offset.
+pub(crate) fn footer_of(
+    n: u64,
+    read: impl Fn(&mut [u8], u64) -> WcolResult<()>,
+) -> WcolResult<Vec<u8>> {
     let mut trailer = [0u8; 8];
     let Some(trailer_at) = n.checked_sub(trailer.len() as u64) else {
         return Err(not_parquet());
@@ -102,7 +110,7 @@ pub(crate) fn footer_bytes(file: &File) -> WcolResult<(u64, Vec<u8>)> {
     let at = footer_range(&trailer, n)?;
     let mut bytes = vec![0; (at.end - at.start) as usize];
     read(&mut bytes, at.start)?;
-    Ok((n, bytes))
+    Ok(bytes)
 }
 
 #[cfg(test)]

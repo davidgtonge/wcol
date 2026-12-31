@@ -129,6 +129,12 @@ fn qualify_in<'a: 't, 't>(
         let own = told_apart(&mut cte.query.select, own, &cte.columns, names);
         known.push((cte.name, own));
     }
+    // A subquery's column of it has no other name to be told by.
+    let unnamed = query.alias.is_none() && query.from.source.name().is_none();
+    let rows = !matches!(query.from.source, Source::Join(_) | Source::OneRow);
+    if unnamed && rows && exprs(query).into_iter().any(holds_query) {
+        query.alias = Some(names.fresh(Stem::Unnamed));
+    }
     let sides = sides(&mut query.from.source, query.alias, &known, outer, names)?;
     let joined = matches!(query.from.source, Source::Join(_));
     let scope = Scope {

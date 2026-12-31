@@ -19,7 +19,10 @@ const SAVED_FOR_EACH_READ: f64 = 4.0;
 /// What keeping a row from the join is worth.
 pub(super) const JOINED: f64 = 1.0;
 /// What it is worth where the row would be grouped first, and its group then joined.
-pub(super) const GROUPED: f64 = 3.0;
+pub(super) const GROUPED: f64 = 4.0;
+/// The rows that a set has to be tested on for each value it lists. A list is built by one thread,
+/// at about 0.7 ms for 1,000 values, while the rows it spares are shared among them all.
+const ROWS_FOR_EACH_VALUE: f64 = 50.0;
 /// The part of a column's values past which testing for them drops too few rows to be worth it.
 const MOST_OF_VALUES: f64 = 0.5;
 /// The most sets one in another, each a step that waits for the last: a sale's supplier, by its
@@ -102,6 +105,8 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
             tests.push(set.test);
         }
         let most = values * MOST_OF_VALUES;
+        // A set in another spares rows of the table that the outermost is tested on.
+        let repaid = leaves[around[0]].kept / ROWS_FOR_EACH_VALUE;
         let keys = kept.min(keys).max(1.0);
         if tests.is_empty() || keys > most {
             return None;
@@ -116,7 +121,7 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
             query: Subquery {
                 // The step holds the set to a list's cap, not `keys`: that is a guess, and far
                 // above what a LIKE or `=` of a text often keeps.
-                most: Some((most as u64).min(MAX_LISTED)),
+                most: Some((most.min(repaid) as u64).min(MAX_LISTED)),
                 ..Subquery::made(rows)
             },
             negated: false,

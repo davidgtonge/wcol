@@ -8,13 +8,13 @@ fn implies(sql: &str, tests: &[&str]) {
     gains(sql, arranged(sql, &names), tests);
 }
 
-/// The same of the first value's subquery in the WHERE of `sql`.
+/// The same of the first value's subquery, or EXISTS, in the WHERE of `sql`.
 fn implies_within(sql: &str, tests: &[&str]) {
     let names = Names::default();
     let mut query = arranged(sql, &names);
     let mut value = None;
     visit_mut(query.where_.as_mut().unwrap(), &mut |expr| {
-        if let Expr::Subquery(found) = expr {
+        if let Expr::Subquery(found) | Expr::Exists { query: found, .. } = expr {
             value = Some((*found.query).clone());
         }
         value.is_none()
@@ -243,4 +243,67 @@ fn a_value_gains_no_test_that_its_reader_does_not_make_of_every_row() {
     ] {
         implies_within(&sql, &[]);
     }
+}
+
+/// TPC-H's query 4: only the orders of its dates are looked for among the lines.
+#[test]
+fn an_exists_rows_are_tested_for_the_keys_it_is_asked_of() {
+    let test = "lineitem.lp IN (SELECT \"#o0\".pk FROM part AS \"#o0\" WHERE \"#o0\".pn = 7)";
+    let lines = "EXISTS (SELECT * FROM lineitem WHERE lp = pk AND ls < lo)";
+    for sql in [
+        format!("SELECT COUNT(*) FROM part WHERE pn = 7 AND {lines}"),
+        format!("SELECT COUNT(*) FROM part WHERE pn = 7 AND NOT {lines}"),
+        format!("SELECT COUNT(*) FROM part WHERE pn = 7 AND (pk = 1 OR {lines})"),
+    ] {
+        implies_within(&sql, &[test]);
+    }
+    let day = "DATE '1993-07-01'";
+    let test =
+        format!("lineitem.lp IN (SELECT \"#o0\".pk FROM part AS \"#o0\" WHERE \"#o0\".pn = {day})");
+    let sql = format!("SELECT COUNT(*) FROM part WHERE pn = {day} AND {lines}");
+    implies_within(&sql, &[&test]);
+}
+
+#[test]
+fn an_exists_gains_no_test_that_would_drop_an_answer_or_a_fused_read() {
+    for sql in [
+        // A part that `pn = 7` drops may be asked for.
+        "SELECT COUNT(*) FROM part WHERE pn = 7 OR EXISTS (SELECT * FROM lineitem WHERE lp = pk)",
+        // Its rows are looked for by more than their keys.
+        "SELECT COUNT(*) FROM part WHERE pn = 7 AND EXISTS \
+         (SELECT * FROM lineitem WHERE lp = pk AND ls <> pn)",
+        // One read of the table finds both queries' rows.
+        "SELECT COUNT(*) FROM lineitem AS a WHERE a.ls = 7 AND EXISTS \
+         (SELECT * FROM lineitem AS b WHERE b.lp = a.lp AND b.lo = 1)",
+    ] {
+        implies_within(sql, &[]);
+    }
+}
+
+/// The step that finds a set stops past what the rows it would spare repay.
+#[test]
+fn a_set_lists_no_more_values_than_its_rows_repay() {
+    let most = |lines: &str| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM orders WHERE od = 7 AND EXISTS \
+             (SELECT * FROM lineitem WHERE lo = ok {lines})"
+        );
+        let names = Names::default();
+        let query = arranged(&sql, &names);
+        (0..4).find_map(|id| implied_most(&query, id))
+    };
+    let (every, some) = (most("").unwrap(), most("AND ls < 9").unwrap());
+    assert!(some < every, "{some} of {every}");
+}
+
+/// Nor is a set in another held to what its own small table's rows would repay: of 25 nations that
+/// would be none.
+#[test]
+fn a_set_in_another_may_list_what_the_outermost_repays() {
+    let sql = "SELECT COUNT(*) FROM lineitem, supplier, nation, region \
+               WHERE ls = sk AND sn = nk AND nr = rk AND rname = 1";
+    let names = Names::default();
+    let query = arranged(sql, &names);
+    let mosts: Vec<_> = (0..8).filter_map(|id| implied_most(&query, id)).collect();
+    assert!(!mosts.is_empty() && !mosts.contains(&0), "{mosts:?}");
 }

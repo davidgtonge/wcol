@@ -4,7 +4,9 @@
 //! that ([`super::implied`]), as it would of any tables.
 
 use super::fuse::{conjunction, conjuncts};
+use super::lower::same_name;
 use super::nest_join::{named, tables_of};
+use super::unnest::reads;
 use super::walk::visit_mut;
 use super::{Expr, Ident, Join, JoinKind, Joined, Names, Source, Stem, Written};
 use wcol_predicate::CmpOp;
@@ -67,6 +69,28 @@ pub(super) fn joined<'a>(
     Some(Written {
         where_: conjunction(tests),
         ..Written::plain(Vec::new(), source.source)
+    })
+}
+
+/// Whether an EXISTS of `inner` finds its keys by themselves, in a graph a set may spare rows of:
+/// all it asks of `outer` is that columns are equal, and the two read no table in common, as one
+/// read of it then finds both's rows.
+pub(super) fn finds_keys_apart(inner: &Written<'_>, outer: &Written<'_>) -> bool {
+    let [read, read_by_outer] =
+        [inner, outer].map(|query| inner_joined(&query.from.source, None, &mut Vec::new()));
+    let shared = |(table, _): &(Ident<'_>, _)| {
+        (read_by_outer.iter()).any(|(other, _)| same_name(*table, *other))
+    };
+    if read.iter().any(shared) {
+        return false;
+    }
+    let own = tables_of(&inner.from.source, inner.alias);
+    let of_outer =
+        |expr: &Expr<'_>| matches!(expr, Expr::Qualified { table, .. } if !named(*table, &own));
+    let tests = inner.where_.clone().map_or_else(Vec::new, conjuncts);
+    tests.iter().all(|test| {
+        !reads(test, &of_outer)
+            || matches!(test, Expr::Compare { op: CmpOp::Eq, left, right } if of_outer(left) != of_outer(right))
     })
 }
 

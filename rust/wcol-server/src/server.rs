@@ -330,7 +330,7 @@ impl Server {
         if planned.scanned() <= self.settings.heavy {
             self.heavy_texts.remove(sql);
             drop(expected);
-            self.rest.make_room();
+            let _running = self.rest.begin();
             let answer = watch.over(|_| planned.run(limits.workers))??;
             return self.with_room(answer, waited);
         }
@@ -344,8 +344,8 @@ impl Server {
                 (heavy, self.turn(&self.turns, &mut waited, watch)?)
             }
         };
-        self.rest.make_room();
         let _running = self.rest.begin();
+        let _heavy = self.rest.begin_heavy();
         let answer = watch.over(|_| {
             let ran = background::run(|| planned.run(background::workers(limits.workers)));
             ran.map_err(|why| {

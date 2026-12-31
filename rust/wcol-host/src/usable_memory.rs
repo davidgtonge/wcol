@@ -141,9 +141,9 @@ mod tests {
         const BYTES: usize = 256 << 20;
         let before = super::held_memory().expect("Linux says");
         let written = std::hint::black_box(vec![1_u8; BYTES]);
-        let held = super::held_memory().expect("Linux says") - before;
+        let held = super::held_memory().expect("Linux says");
         // Other tests of this process allocate and free meanwhile.
-        assert!(held > BYTES as u64 / 2, "{held}");
+        assert!(held > before + BYTES as u64 / 2, "{before}, then {held}");
         drop(written);
     }
 

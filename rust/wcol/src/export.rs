@@ -438,7 +438,7 @@ pub(crate) fn write_export(
     let steps = run_steps(
         job,
         |steps, most_tasks| plan_next_within(request, steps, most_tasks),
-        |job| on.check(job),
+        |job, held| on.check(job, held),
         |exec, tables| on.run_graph(exec, tables),
     )?;
     let JobPlan::Parquet(job_plan::Stage::Last, ParquetGraph { exec, .. }) =

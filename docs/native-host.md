@@ -903,6 +903,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   budget. It goes under `TMPDIR`: where that is a tmpfs, as `/tmp` is on many Linux hosts,
   spill is memory after all, charged to a cgroup as shared memory, so such a host needs
   `TMPDIR` on a disk.
+- **A step's table is in memory while it fits.** What a job's step writes for its later graphs, as
+  each join of several does, stays in memory up to an eighth of the job's memory, shared evenly by
+  the files of the step, and a file past its share goes under `TMPDIR` whole. The graphs after it
+  run within what is left. A job of less than 1 GiB keeps none, as a graph may need all it has
+  (`wcol/src/native_job/step_tables.rs`).
 - **A task's memory goes when it ends.** Its session, edge ends and spill file are dropped, and
   only its measurements and its flushed sink writer stay. A buffer given back to an ended
   producer is freed.

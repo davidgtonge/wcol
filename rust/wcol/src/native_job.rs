@@ -7,7 +7,6 @@
 //! whose answer is Parquet files runs its steps here too, and its last graph in
 //! [`export`](crate::export).
 
-use std::fs::File;
 use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,22 +17,23 @@ use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::execution_graph::RootOutputKind;
 use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{
     plan_next, plan_next_within, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage,
 };
-use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
+use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
-use crate::footer::footer_bytes;
 pub use crate::footer::{footer, table_file};
-use wcol_host::file_at::{storage_failed, temp_file, write_next};
+pub use step_tables::StepTables;
+use step_tables::{table_graph, StepFile};
 use wcol_host::run_native::{
     check_budget, room_to_grow, run_until_stopped, Executor, NativeError, NativeRun, SinkOutput,
     Source,
 };
+
+mod step_tables;
 
 /// The stop of a run that nothing ends early.
 pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
@@ -65,20 +65,21 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// The floors of `job`'s graph beside its memory: none without a limit, nor of a graph with
-    /// another fault, which a run of it says.
-    pub(crate) fn check(&self, job: &JobPlan) -> Option<Checked> {
+    /// The floors of `job`'s graph beside its memory, of which steps' tables hold `held`: none
+    /// without a limit, nor of a graph with another fault, which a run of it says.
+    pub(crate) fn check(&self, job: &JobPlan, held: u64) -> Option<Checked> {
         if self.memory == u64::MAX {
             return None;
         }
-        let floors = match check_budget(job.exec(), self.executor, self.memory) {
+        let memory = self.memory - held;
+        let floors = match check_budget(job.exec(), self.executor, memory) {
             Ok(floors) | Err(NativeError::OverBudget { floors, .. }) => floors,
             Err(_) => return None,
         };
         Some(Checked {
             tasks: widest_stage(job.exec()),
             floors,
-            memory: self.memory,
+            memory,
         })
     }
 
@@ -90,9 +91,14 @@ impl<'a> Runner<'a> {
         tables: &StepTables,
         sink: impl FnMut(u32) -> WcolResult<W>,
     ) -> Result<NativeRun<W>, NativeError> {
-        let written = tables.files.iter().map(Source::File);
-        let sources: Vec<Source> = self.sources.iter().copied().chain(written).collect();
-        run_until_stopped(exec, &sources, self.executor, self.memory, self.stop, sink)
+        let sources: Vec<Source> = (self.sources.iter().copied())
+            .chain(tables.sources())
+            .collect();
+        let memory = match self.memory {
+            u64::MAX => u64::MAX,
+            memory => memory - tables.held(),
+        };
+        run_until_stopped(exec, &sources, self.executor, memory, self.stop, sink)
     }
 
     /// Run `exec`, a step's graph or the one a JSON job ends with, each task's run beside its kind.
@@ -104,12 +110,23 @@ impl<'a> Runner<'a> {
         let ExecutionPlan::Graph(graph) = exec else {
             return Err("a footer answer has no graph".into());
         };
-        let mut outs = tables.outs(exec, self.answer)?;
-        let run = match self.run(exec, tables, |task| Ok(outs(task))) {
+        let is_table = table_graph(exec).is_some();
+        let room = tables.room(graph.sinks().count(), self.memory);
+        let out = || match is_table {
+            true => Out::Table(StepFile::new(room)),
+            false => Out::Rows {
+                rows: Vec::new(),
+                most: self.answer,
+            },
+        };
+        let mut run = match self.run(exec, tables, |_| Ok(out())) {
             // An [`Out`] has no other error of its own.
             Err(NativeError::Sink(_)) => return Ok(Err(TooLarge(self.answer))),
             ran => ran?,
         };
+        if is_table {
+            tables.keep(run.sinks.drain(..).map(|sink| sink.out))?;
+        }
         Ok(Ok(GraphRun {
             kinds: (graph.tasks.iter())
                 .map(|task| task_kind(&task.program))
@@ -121,8 +138,8 @@ impl<'a> Runner<'a> {
 }
 
 /// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
-/// job's root writes into memory, as its answer is decoded whole; a table step's tasks write
-/// their files.
+/// job's root writes into memory, as its answer is decoded whole. What a table step's tasks wrote is
+/// not here, but in the job's [`StepTables`].
 pub struct GraphRun {
     pub kinds: Vec<&'static str>,
     /// The most tasks a stage of it but its scans was planned with, where more had no room to open.
@@ -148,11 +165,11 @@ impl GraphRun {
 }
 
 /// Where a sink writes: rows into memory, `most` bytes of them, for the host to read, or a table
-/// step's Parquet into its file. That there are more rows ([`TooLarge`]) is the one error of its
-/// own: a file's are the system's.
+/// step's Parquet. That there are more rows ([`TooLarge`]) is the one error of its own: a table's
+/// are the system's.
 pub enum Out {
     Rows { rows: Vec<u8>, most: u64 },
-    Table(File),
+    Table(StepFile),
 }
 
 impl Write for Out {
@@ -164,7 +181,7 @@ impl Write for Out {
                 }
                 rows.write(buf)
             }
-            Self::Table(file) => write_next(file, buf).map(|()| buf.len()),
+            Self::Table(file) => file.write(buf),
         }
     }
 
@@ -173,62 +190,6 @@ impl Write for Out {
             Self::Rows { .. } => Ok(()),
             Self::Table(file) => file.flush(),
         }
-    }
-}
-
-/// The tables a job's steps wrote, one temporary file for each object, in the order written:
-/// the job's graphs read them after its own sources. They go when the job ends ([`temp_file`]).
-#[derive(Default)]
-pub struct StepTables {
-    files: Vec<File>,
-}
-
-impl StepTables {
-    /// Where each sink of `exec` writes, by task id: for a table step a new file each, kept
-    /// here, else memory, up to `most` bytes.
-    fn outs(&mut self, exec: &ExecutionPlan, most: u64) -> WcolResult<impl FnMut(u32) -> Out> {
-        let mut files = Vec::new();
-        if let Some(graph) = table_graph(exec) {
-            for task in graph.sinks() {
-                let failed = |err| storage_failed("a step's file", err);
-                let file = temp_file().map_err(failed)?;
-                files.push((task.id, file.try_clone().map_err(failed)?));
-                self.files.push(file);
-            }
-        }
-        Ok(
-            move |task| match files.iter().position(|(id, _)| *id == task) {
-                Some(at) => Out::Table(files.swap_remove(at).1),
-                None => Out::Rows {
-                    rows: Vec::new(),
-                    most,
-                },
-            },
-        )
-    }
-
-    /// The files from `from` on, as the planner reads a table step's: their count, then each
-    /// one's size and footer.
-    fn footers(&self, from: usize) -> WcolResult<Vec<u8>> {
-        let files = &self.files[from..];
-        let mut out = (files.len() as u32).to_le_bytes().to_vec();
-        for file in files {
-            let (size, footer) = footer_bytes(file)?;
-            out.extend(size.to_le_bytes());
-            out.extend((footer.len() as u32).to_le_bytes());
-            out.extend(footer);
-        }
-        Ok(out)
-    }
-}
-
-/// `exec`, a step's, if it writes a table: a graph that writes Parquet.
-fn table_graph(exec: &ExecutionPlan) -> Option<&ExecutionGraph> {
-    match exec {
-        ExecutionPlan::Graph(graph) if graph.root_output() == Ok(RootOutputKind::Parquet) => {
-            Some(graph)
-        }
-        ExecutionPlan::Graph(_) | ExecutionPlan::Footer(_) => None,
     }
 }
 
@@ -359,7 +320,7 @@ pub fn run_job_on(
     } = run_steps(
         job,
         |steps, most_tasks| plan_next_within(request, steps, most_tasks),
-        |job| on.check(job),
+        |job, held| on.check(job, held),
         &mut run_graph,
     )?;
     let JsonGraph {
@@ -408,11 +369,12 @@ pub(crate) struct Steps {
 
 /// Run `job`'s steps, each through `run_graph`, and `plan` after each the job's next graph from
 /// the rows they printed and the tables they wrote, until the job's last is planned. Each graph,
-/// the last too, is one that `check` finds room for, if one of fewer tasks has it ([`fewer`]).
+/// the last too, is one that `check` finds room for beside the bytes the steps' tables hold, if one
+/// of fewer tasks has it ([`fewer`]).
 pub(crate) fn run_steps(
     job: &JobPlan,
     plan: impl Fn(&[&[u8]], Option<u32>) -> WcolResult<JobPlan>,
-    check: impl Fn(&JobPlan) -> Option<Checked>,
+    check: impl Fn(&JobPlan, u64) -> Option<Checked>,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Steps> {
     let mut tables = StepTables::default();
@@ -422,7 +384,8 @@ pub(crate) fn run_steps(
     loop {
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
         let planned = next.as_ref().unwrap_or(job);
-        let most_tasks = match fewer(planned, &ran, |most| plan(&ran, Some(most)), &check)? {
+        let check = |job: &JobPlan| check(job, tables.held());
+        let most_tasks = match fewer(planned, &ran, |most| plan(&ran, Some(most)), check)? {
             Some((smaller, most)) => {
                 next = Some(smaller);
                 Some(most.max(1))
@@ -439,12 +402,12 @@ pub(crate) fn run_steps(
                 most_tasks,
             });
         };
-        let kept = tables.files.len();
+        let before = tables.count();
         let mut graph = run_graph(exec, &mut tables)?
             .map_err(|too_large| WcolError::from(too_large).context("a subquery"))?;
         graph.most_tasks = most_tasks;
         steps.push(if table_graph(exec).is_some() {
-            tables.footers(kept)?
+            tables.footers(before)?
         } else {
             graph.take_root()?
         });
@@ -559,6 +522,7 @@ pub fn task_kind(program: &TaskProgram) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::fs::File;
     use std::path::Path;
     use std::sync::Arc;
 

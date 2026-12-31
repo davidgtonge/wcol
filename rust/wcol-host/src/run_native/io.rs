@@ -15,8 +15,8 @@ use wcol_exec::transport::spill::{Grant, RunBlock};
 use super::spill::SpillIo;
 use crate::file_at::{read_exact_at, storage_failed};
 
-/// Bytes that any thread reads by ranges, such as a file elsewhere than on this machine. An I/O
-/// thread waits in the call.
+/// Bytes that any thread reads by ranges, such as a file elsewhere than on this machine, or bytes
+/// its host keeps in memory. An I/O thread waits in the call.
 pub trait RangeRead: Send + Sync + std::fmt::Debug {
     /// Fill `buf` with the bytes from `offset`. A range past their end is
     /// [`ErrorClass::BadInput`]: the input's footer names bytes it does not have.
@@ -56,7 +56,7 @@ impl RangeRead for &[u8] {
 pub enum Source<'a> {
     /// A file, read in place by any thread ([`file_at`](crate::file_at)).
     File(&'a File),
-    /// A file its host reads from elsewhere, as from S3.
+    /// A file its host reads its own way: from elsewhere, as from S3, or in memory.
     Remote(&'a dyn RangeRead),
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     #[cfg(feature = "test-support")]

@@ -114,6 +114,13 @@ fn answer_each<'a>(
 ) -> Result<(Written<'a>, Vec<Answer>), Stop> {
     let mut answers: Vec<Answer> = Vec::new();
     loop {
+        while let Some(id) = no_longer_merged(&written, &answers)? {
+            let nested = subquery(&written, id, &answers).map_err(sql_error)?;
+            let nested = nested.ok_or("a query merged before is not numbered as it was")?;
+            let step = plan_nested(nested, sources, batch_rows, config)?;
+            let (footers, columns) = given.take(step)?;
+            answers[id] = Answer::Table(sources.add(id, &footers, columns)?);
+        }
         let id = answers.len();
         let Some(nested) = subquery(&written, id, &answers).map_err(sql_error)? else {
             return Ok((written, answers));
@@ -179,6 +186,20 @@ fn answer_each<'a>(
             Err(unlisted) => written = set_joined(&written, id).ok_or(unlisted)?,
         }
     }
+}
+
+/// The first nested query of `written` that was answered as merged into its reader, and cannot be
+/// now: its reader was joined since to a set past a list's cap, and a JOIN reads no JOIN.
+fn no_longer_merged(written: &Written<'_>, answers: &[Answer]) -> WcolResult<Option<usize>> {
+    for (id, answer) in answers.iter().enumerate() {
+        if matches!(answer, Answer::Merged) {
+            let nested = subquery(written, id, answers).map_err(sql_error)?;
+            if nested.is_some_and(|nested| nested.nesting == Nesting::Table) {
+                return Ok(Some(id));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The values of `set`, which a join implies: `None` where they are more than `most`, or no list

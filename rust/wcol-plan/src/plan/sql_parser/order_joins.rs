@@ -116,8 +116,8 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
         .max(1.0)
 }
 
-/// Each value's subquery and EXISTS in `query`'s WHERE tested for the keys it is correlated on that `query`'s
-/// other predicates keep ([`keys_within`]), where that pays.
+/// Each value's subquery and EXISTS in `query`'s WHERE tested for the keys it is correlated on that
+/// `query`'s other predicates keep ([`keys_within`]), where that pays.
 fn narrow_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>, graph_rows: u64) {
     let outer = query.clone();
     if let Some(expr) = &mut query.where_ {

@@ -651,6 +651,54 @@ mod tests {
         );
     }
 
+    /// The step that finds a set groups its values, so that each counts once towards the most a
+    /// set may have, but not a key's, which are each another already: those it can stop reading.
+    #[test]
+    fn a_sets_step_groups_no_values_of_a_key() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let hits = File::open(root.join("data/hits_subset_500k.parquet")).unwrap();
+        let groups = |file: &str, column: &str| {
+            let small = root.join("tests/fixtures/features").join(file);
+            let small = File::open(small).unwrap();
+            let tables = [NativeTable::one("hits"), NativeTable::one("small")];
+            let sql = format!(
+                "SELECT COUNT(*) FROM hits JOIN small ON hits.WatchID = small.{column} \
+                 WHERE small.{column} <> 3"
+            );
+            let hints = PlannerHints {
+                graph_rows: Some(LOCAL_GRAPH_ROWS),
+                ..PlannerHints::native(None)
+            };
+            let request = PlanRequest {
+                max_nodes: 4,
+                batch_rows: 1024,
+                job: json_job(&tables, &sql, 10, hints),
+                files: [&hits, &small]
+                    .map(|file| TableFile::Parquet(footer(file).unwrap()))
+                    .into(),
+                iceberg: Vec::new(),
+                append: None,
+                statistics: Vec::new(),
+                min_bytes_per_node: None,
+                hash_reducers: None,
+            };
+            let JobPlan::Json(Stage::Step, step) = plan(&request).unwrap() else {
+                panic!("no step finds the set of {column}");
+            };
+            let ExecutionPlan::Graph(graph) = step.exec else {
+                panic!("the footer gives the set of {column}");
+            };
+            graph.tasks.iter().any(|task| match &task.program {
+                TaskProgram::Scan(scan) => !scan.output.combines().is_empty(),
+                _ => false,
+            })
+        };
+        assert!(!groups("decimals.parquet", "id"));
+        // 22 counters in 200 rows, and ids drawn at random, which many rows may share.
+        assert!(groups("codec_snappy.parquet", "CounterID"));
+        assert!(groups("codec_snappy.parquet", "UserID"));
+    }
+
     /// After a step, whose values its scans may hold, a graph refused with one task a stage is
     /// planned once more, for no set that a join implies.
     #[test]

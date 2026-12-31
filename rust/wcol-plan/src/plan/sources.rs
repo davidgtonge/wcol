@@ -77,6 +77,17 @@ impl SourceTable {
         &self.places
     }
 
+    /// Whether integer column `name` looks like the table's key, each row's another, by its
+    /// footers: it has room for as many integers as there are rows, and not for many times more,
+    /// as ids drawn at random do, which many rows may share.
+    pub(crate) fn looks_like_key(&self, name: &str) -> bool {
+        let leaves = (self.files.first()).map_or(&[][..], |(_, file)| file.leaves());
+        let at = (leaves.iter()).position(|leaf| leaf.name.eq_ignore_ascii_case(name));
+        let integers = at.and_then(|at| integers_between(&self.files, at));
+        let rows = self.files().rows();
+        integers.is_some_and(|integers| (rows..=rows.saturating_mul(8)).contains(&integers))
+    }
+
     /// Whether it is one of the job's own, not one a step wrote.
     pub fn is_own(&self) -> bool {
         self.numbers.is_none()

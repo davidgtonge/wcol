@@ -26,6 +26,7 @@ mod implied;
 mod in_schema;
 mod inline;
 mod kept_rows;
+mod keys_within;
 mod lexer;
 mod lift;
 mod lower;
@@ -152,7 +153,7 @@ pub fn arrange<'a>(
     graph_rows: Option<u64>,
 ) -> Result<(), PlanError> {
     qualify::qualify(query, tables, names)?;
-    order_joins::order_joins(query, tables, graph_rows);
+    order_joins::order_joins(query, tables, names, graph_rows);
     Ok(())
 }
 

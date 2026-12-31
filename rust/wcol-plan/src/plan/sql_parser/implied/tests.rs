@@ -5,7 +5,24 @@ use super::*;
 /// The tests the WHERE of `sql` gains, `sql` a query of TPC-H's shapes: each as SQL of its own.
 fn implies(sql: &str, tests: &[&str]) {
     let names = Names::default();
-    let query = arranged(sql, &names);
+    gains(sql, arranged(sql, &names), tests);
+}
+
+/// The same of the first value's subquery in the WHERE of `sql`.
+fn implies_within(sql: &str, tests: &[&str]) {
+    let names = Names::default();
+    let mut query = arranged(sql, &names);
+    let mut value = None;
+    visit_mut(query.where_.as_mut().unwrap(), &mut |expr| {
+        if let Expr::Subquery(found) = expr {
+            value = Some((*found.query).clone());
+        }
+        value.is_none()
+    });
+    gains(sql, value.expect(sql), tests);
+}
+
+fn gains(sql: &str, query: Written<'_>, tests: &[&str]) {
     let mut found = query.where_.map_or_else(Vec::new, conjuncts);
     found.retain(|one| matches!(one, Expr::InQuery { query, .. } if query.most.is_some()));
     let sqls: Vec<_> = (tests.iter())
@@ -172,4 +189,58 @@ fn a_set_left_out_leaves_the_rest_as_it_was() {
     assert_eq!(implied_most(&query, 0), None);
     let without = query.where_.map_or_else(Vec::new, conjuncts);
     assert_eq!(without, with[..with.len() - 1]);
+}
+
+/// TPC-H's query 17: the average is asked of the parts kept, and no other part's rows are grouped
+/// for it, though both queries read `lineitem`.
+#[test]
+fn a_values_rows_are_tested_for_the_keys_it_is_asked_of() {
+    let test = "lineitem.lp IN (SELECT \"#o2\".pk FROM part AS \"#o2\" WHERE \"#o2\".pn = 7)";
+    let average = "(SELECT AVG(ls) FROM lineitem WHERE lp = pk)";
+    for from in [
+        "lineitem JOIN part ON lp = pk WHERE pn = 7",
+        "lineitem, part WHERE lp = pk AND pn = 7",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {from} AND ls < {average}");
+        implies_within(&sql, &[test]);
+        // It is worth no less where an OR reads it: a row that `pn = 7` drops asks for none.
+        let sql = format!("SELECT COUNT(*) FROM {from} AND (lo = 1 OR ls < {average})");
+        implies_within(&sql, &[test]);
+    }
+}
+
+/// TPC-H's query 20: what the outer query tests its key for, the inner's equal key is in too.
+#[test]
+fn a_values_rows_are_tested_for_the_set_its_key_is_in() {
+    let test = "lineitem.lp IN (SELECT \"#o1\".pk FROM part AS \"#o1\" WHERE \"#o1\".pn = 7)";
+    let of = |set: &str| {
+        format!(
+            "SELECT COUNT(*) FROM customer WHERE ck IN (SELECT pk FROM part WHERE {set}) \
+             AND cn > (SELECT SUM(ls) FROM lineitem WHERE lp = ck)"
+        )
+    };
+    implies_within(&of("pn = 7"), &[test]);
+    implies_within(&of("pn = 7 LIMIT 5"), &[]);
+}
+
+#[test]
+fn a_value_gains_no_test_that_its_reader_does_not_make_of_every_row() {
+    let average = "(SELECT AVG(ls) FROM lineitem WHERE lp = pk)";
+    for sql in [
+        // No key is dropped.
+        format!("SELECT COUNT(*) FROM part WHERE pn < {average}"),
+        // A part that `pn = 7` drops may be asked for.
+        format!("SELECT COUNT(*) FROM part WHERE pn = 7 OR pn < {average}"),
+        format!("SELECT COUNT(*) FROM part WHERE NOT (pn = 7 AND pn < {average})"),
+        // The average is of every key.
+        "SELECT COUNT(*) FROM part WHERE pn = 7 AND pn < (SELECT AVG(ls) FROM lineitem)".into(),
+        "SELECT COUNT(*) FROM part WHERE pn = 7 AND pn < (SELECT AVG(ls) FROM lineitem WHERE lp <> pk)"
+            .into(),
+        // It reads a key of its own WITH.
+        "SELECT COUNT(*) FROM part WHERE pn = 7 AND pn < \
+         (WITH part AS (SELECT * FROM lineitem) SELECT AVG(ls) FROM part WHERE lp = pk)"
+            .into(),
+    ] {
+        implies_within(&sql, &[]);
+    }
 }

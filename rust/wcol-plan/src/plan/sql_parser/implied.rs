@@ -10,11 +10,16 @@ use super::nest_join::reads_only;
 use super::order_joins::{is_plain, keeps, JoinGraph, Leaf, Link};
 use super::walk::{children, exprs, exprs_mut, nested, nested_mut, visit_mut};
 use super::{Expr, Ident, KeyKind, Source, Subquery, Written, MAX_LISTED};
+use std::ops::Range;
 use wcol_predicate::CmpOp;
 
 /// The rows a set has to keep from the join for each row its steps read, beside what waiting for
 /// those steps is worth: a row sent to a join costs a few times one read.
 const SAVED_FOR_EACH_READ: f64 = 4.0;
+/// What keeping a row from the join is worth.
+pub(super) const JOINED: f64 = 1.0;
+/// What it is worth where the row would be grouped first, and its group then joined.
+pub(super) const GROUPED: f64 = 3.0;
 /// The part of a column's values past which testing for them drops too few rows to be worth it.
 const MOST_OF_VALUES: f64 = 0.5;
 /// The most sets one in another, each a step that waits for the last: a sale's supplier, by its
@@ -30,19 +35,25 @@ struct Set<'a> {
     reads: f64,
 }
 
-/// The tests worth making of each leaf's rows for the sets that `joins` imply, where waiting for one
-/// more graph is worth `graph_rows` rows sent to a join.
-pub(super) fn implied<'a>(joins: &JoinGraph<'a, '_>, graph_rows: u64) -> Vec<Expr<'a>> {
+/// The tests worth making of the rows of each leaf in `of` for the sets that `joins` imply, where
+/// keeping a row out is `worth` so many rows sent to a join, and waiting for one more graph
+/// `graph_rows`.
+pub(super) fn implied<'a>(
+    joins: &JoinGraph<'a, '_>,
+    of: Range<usize>,
+    worth: f64,
+    graph_rows: u64,
+) -> Vec<Expr<'a>> {
     let of_leaf = |at: usize| {
         let sets = sets(at, &[], joins);
         let pays = move |set: &Set<'_>| {
-            let saved = joins.leaves[at].kept * (1.0 - set.keeps);
+            let saved = worth * joins.leaves[at].kept * (1.0 - set.keeps);
             let waited = graph_rows as f64 * f64::from(set.steps);
             saved >= waited.max(SAVED_FOR_EACH_READ * set.reads)
         };
         sets.into_iter().filter(pays).map(|set| set.test)
     };
-    (0..joins.leaves.len()).flat_map(of_leaf).collect()
+    of.flat_map(of_leaf).collect()
 }
 
 /// The sets of the keys that leaf `at` is joined on to each leaf but those `before`, of that leaf's

@@ -305,7 +305,9 @@ fn what_an_or_asks_of_each_table_leaves_the_estimate() {
                 shape: Some(table),
             })
             .collect();
+        let names = Names::default();
         let scope = Scope {
+            names: &names,
             known,
             graph_rows: None,
         };

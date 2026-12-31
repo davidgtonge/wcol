@@ -192,8 +192,8 @@ fn text_bytes_known(columns: &[u32], metadata: &ParquetMetadataCatalog) -> bool 
 /// one, and its window tasks, at least two; `None` keeps them at one root, as a window with no
 /// PARTITION BY, windows partitioned by no column in common, and a host other than the native
 /// one do. A window task holds its rows until they have all come, or spills them by partition: its
-/// tasks are counted as an aggregate's reducers are ([`window_task_count`]), or given by the job's
-/// reducer count or its host's. `row_bytes`: what a row held takes ([`window_row_bytes`]).
+/// tasks are counted by their rows ([`window_task_count`]), or given by the job's reducer count or
+/// its host's. `row_bytes`: what a row held takes ([`window_row_bytes`]).
 pub(super) fn window_exchange_for(
     windows: &[Window],
     source_rows: u64,
@@ -226,10 +226,10 @@ pub(super) fn window_row_bytes(columns: usize, windows: &[Window]) -> u64 {
 }
 
 /// The window tasks for `rows` rows of `row_bytes` each: one, the root, while they fit what
-/// a gather holds ([`GATHER_GROUP_BYTES`]); else enough for each to ingest a reducer's rows
-/// ([`ROWS_PER_REDUCER`]) and, where the plan sizes each task's memory, to hold a reducer's
-/// target; a power of two, within the reducers the plan may have. Tasks that share their host's
-/// memory, as the native host's do, need no more to fit it: more cost floors, not peak.
+/// a gather holds ([`GATHER_GROUP_BYTES`]); else enough for each to hold and sort at most
+/// [`ROWS_PER_WINDOW_TASK`] and, where the plan sizes each task's memory, a reducer's target; a
+/// power of two, within the reducers the plan may have. Tasks that share their host's memory, as
+/// the native host's do, need no more to fit it: more cost floors, not peak.
 pub(crate) fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) -> u32 {
     let bytes = rows.saturating_mul(row_bytes);
     if bytes <= GATHER_GROUP_BYTES {
@@ -240,7 +240,7 @@ pub(crate) fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateC
         SpillTarget::Bytes(target) => bytes.div_ceil(target.max(1)),
         SpillTarget::HostShare => 1,
     };
-    let input = rows.div_ceil(ROWS_PER_REDUCER);
+    let input = rows.div_ceil(ROWS_PER_WINDOW_TASK);
     let need = memory.max(input).next_power_of_two();
     u32::try_from(need).unwrap_or(u32::MAX).min(largest)
 }

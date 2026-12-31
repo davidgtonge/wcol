@@ -523,8 +523,8 @@ fn window_tasks_scale_with_rows_and_bytes() {
     assert_eq!(window_task_count(500_000, 100, &planned), 1);
     // 16M rows of 100 bytes: 1.6 GB over 16 MiB targets.
     assert_eq!(window_task_count(16_000_000, 100, &planned), 128);
-    // 100M rows of 1 byte: by rows alone, 8 Mi rows a task.
-    assert_eq!(window_task_count(100_000_000, 1, &planned), 16);
+    // 100M rows of 1 byte: by rows alone, 2 Mi rows a task.
+    assert_eq!(window_task_count(100_000_000, 1, &planned), 64);
     let capped = HashAggregateConfig {
         max_reducers: 32,
         ..planned.clone()
@@ -535,6 +535,6 @@ fn window_tasks_scale_with_rows_and_bytes() {
         spill_target: SpillTarget::HostShare,
         ..planned
     };
-    assert_eq!(window_task_count(16_000_000, 100, &shared), 2);
-    assert_eq!(window_task_count(100_000_000, 100, &shared), 16);
+    assert_eq!(window_task_count(16_000_000, 100, &shared), 8);
+    assert_eq!(window_task_count(100_000_000, 100, &shared), 64);
 }

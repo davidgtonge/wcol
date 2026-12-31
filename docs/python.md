@@ -45,6 +45,26 @@ table = pyarrow.table(wcol.query(tables, sql))
 
 Nothing runs until you read the answer, and you can read each answer once. `DataFrame.from_arrow` needs pandas 3 or newer.
 
+## Use it beside DataFusion
+
+If you have a session of the [`datafusion`](https://datafusion.apache.org/python/) package, `from_arrow` makes a table there of a WCOL answer:
+
+```python
+from datafusion import SessionContext
+
+ctx = SessionContext()
+with wcol.connect(tables) as db:
+    ctx.from_arrow(db.query("""
+      SELECT RegionID AS region, COUNT(*) AS n
+      FROM hits GROUP BY RegionID"""), name="regions")
+
+print(ctx.sql("SELECT region, n FROM regions ORDER BY n DESC LIMIT 5"))
+```
+
+You choose which queries go to WCOL: DataFusion does the rest itself, over tables you name to it separately, even if they are of the same files. The answer is held in memory for as long as it is a table there, so have WCOL do the grouping or filtering first. DataFusion reads names in lower case unless you quote them, which `AS region` avoids.
+
+There is no plug-in that has WCOL speed up a DataFusion session in Python, as [there is in Rust](datafusion.md): [why not](diary/experiments/datafusion-python-plug-in.md).
+
 ## Write an answer as Parquet
 
 ```python

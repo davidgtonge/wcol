@@ -22,7 +22,7 @@ use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
     excluded, implied_most, left_out, listed, null_type, set_joined, subquery, Answer, CastKind,
-    Inlined, Nesting, NumberKind, Reads, Value, Written, MAX_LISTED,
+    Expr, Inlined, Nesting, NumberKind, Query, Reads, Value, Written, MAX_LISTED,
 };
 use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
@@ -192,6 +192,10 @@ fn answer_implied(
     config: &PhysicalPlannerConfig,
 ) -> Result<Option<Vec<Value>>, Stop> {
     set.query.limit = Some(most + 1);
+    if is_of_key(&set.query, sources)? {
+        // To group them would drop none, and read them all where the limit stops sooner.
+        set.query.group_by.clear();
+    }
     let step = match plan_nested(set, sources, batch_rows, config) {
         Err(error) if error.class() == ErrorClass::Refused => return Ok(None),
         step => step?,
@@ -202,6 +206,19 @@ fn answer_implied(
     }
     let listed = values(&rows, &columns)?.ok();
     Ok(listed.filter(|values| values.len() as u64 <= most))
+}
+
+/// Whether `set` reads what looks like its table's key ([`SourceTable::looks_like_key`]).
+fn is_of_key(set: &Query<'_>, sources: &Sources) -> WcolResult<bool> {
+    let (Some(table), [item]) = (set.from.table(), &set.select[..]) else {
+        return Ok(false);
+    };
+    Ok(match &item.expr {
+        Expr::Ident(column) | Expr::Qualified { column, .. } => {
+            sources.table(table.0)?.looks_like_key(column.0)
+        }
+        _ => false,
+    })
 }
 
 /// Whether a set of `group_bytes` may give more than [`MAX_LISTED`], for all the footers tell.

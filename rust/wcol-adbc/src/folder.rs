@@ -146,7 +146,7 @@ fn table(entry: &str, path: PathBuf, is_asked: impl Fn(&str) -> bool) -> WcolRes
         Ok(it) => it.is_dir(),
         // Its name says that it is a file, and to open it says why it cannot be read.
         Err(_) if file.is_some() => false,
-        Err(err) if err.kind() == ErrorKind::NotFound || !is_asked(entry) => return Ok(None),
+        Err(_) if !is_asked(entry) || is_gone(&path) => return Ok(None),
         Err(err) => return Err(path_failed(&path, err)),
     };
     let name = if is_folder { Some(entry) } else { file };
@@ -173,8 +173,6 @@ fn files(folder: &Path) -> WcolResult<Vec<PathBuf>> {
         match path.metadata() {
             Ok(it) if it.is_file() => held.push(path),
             Ok(_) => {}
-            // Gone since the folder was listed. A link that leads nowhere is still there, and what
-            // it led to would be missing from the table.
             Err(_) if is_gone(&path) => {}
             Err(err) => return Err(path_failed(&path, err)),
         }
@@ -182,7 +180,8 @@ fn files(folder: &Path) -> WcolResult<Vec<PathBuf>> {
     Ok(held)
 }
 
-/// Whether nothing is at `path`, not even a link.
+/// Whether what was listed at `path` is there no more. A link that leads nowhere still is: what it
+/// led to, a table or some of one's rows, is missing, and may come back.
 fn is_gone(path: &Path) -> bool {
     let found = path.symlink_metadata();
     found.is_err_and(|err| err.kind() == ErrorKind::NotFound)

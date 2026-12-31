@@ -229,6 +229,63 @@ fn a_folder_with_a_link_that_leads_nowhere_is_not_read_without_it() {
     assert_eq!(both, 2 * one);
 }
 
+/// It may be a folder's of a table, which is there again with its disk.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_nowhere_is_not_taken_for_nothing() {
+    let folder = Folder::new("dangling-folder", &[("flat.parquet", FLAT)]);
+    let mut connection = folder.connection();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE TABLE s.beside AS SELECT a FROM flat",
+    ] {
+        update(&mut connection, sql).expect(sql);
+    }
+    for link in ["s/orders", "orders", "marts"] {
+        let away = folder.0.join("away").join(link);
+        std::os::unix::fs::symlink(away, folder.0.join(link)).unwrap();
+    }
+    let before = (folder.files(), folder.files_of("s"));
+    for (sql, link) in [
+        ("SELECT * FROM s.orders", "s/orders"),
+        ("CREATE TABLE s.orders AS SELECT 1 AS a", "s/orders"),
+        (
+            "CREATE OR REPLACE TABLE s.orders AS SELECT 1 AS a",
+            "s/orders",
+        ),
+        ("DROP TABLE IF EXISTS s.orders", "s/orders"),
+        ("SELECT * FROM orders", "orders"),
+        ("DROP TABLE IF EXISTS orders", "orders"),
+    ] {
+        let (status, message) = why(update(&mut connection, sql));
+        assert_eq!(status, Status::InvalidArguments, "{sql}: {message}");
+        assert!(message.contains(&format!("/{link}: ")), "{sql}: {message}");
+    }
+    // One with a schema's name is someone's.
+    for sql in [
+        "CREATE SCHEMA marts",
+        "CREATE SCHEMA IF NOT EXISTS marts",
+        "CREATE TABLE marts.t AS SELECT 1 AS a",
+        "DROP SCHEMA IF EXISTS marts",
+    ] {
+        let (status, message) = why(update(&mut connection, sql));
+        assert_eq!(status, Status::NotImplemented, "{sql}: {message}");
+    }
+    assert_eq!((folder.files(), folder.files_of("s")), before);
+
+    // And none is in the way of what has another name.
+    let listed = connection.get_objects(ObjectDepth::All, None, None, None, None, None);
+    let listed = table_names(only(listed.unwrap()));
+    assert_eq!(listed, ["flat", "beside"]);
+    let all = number(&mut connection, "SELECT COUNT(*) FROM flat");
+    assert_eq!(
+        number(&mut connection, "SELECT COUNT(*) FROM s.beside"),
+        all
+    );
+    update(&mut connection, "CREATE TABLE s.more AS SELECT 1 AS a").unwrap();
+    update(&mut connection, "DROP TABLE s.more").unwrap();
+}
+
 /// `flat` beside three folders that hold a table and that [`shut`] shuts: `private`, a person's, in
 /// the database's own folder, `staging/inner`, in a schema, and the schema `closed`.
 #[cfg(unix)]

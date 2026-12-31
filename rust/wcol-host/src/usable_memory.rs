@@ -25,6 +25,24 @@ pub fn budget_of(limit: u64, share: NonZeroUsize) -> u64 {
     (limit / 4 * 3).max(limit.saturating_sub(1 << 30)) / share
 }
 
+/// The bytes of memory this process holds that are not a file's, those its allocator keeps after
+/// they were freed among them: `None` outside Linux.
+#[cfg(target_os = "linux")]
+pub fn held_memory() -> Option<u64> {
+    // In pages: the whole address space, what of it is in memory, and what of that is of files.
+    let pages = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let mut pages = pages.split(' ').skip(1).map(str::parse::<u64>);
+    let (resident, files) = (pages.next()?.ok()?, pages.next()?.ok()?);
+    // SAFETY: `sysconf` only reads the system's configuration.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    Some(resident.saturating_sub(files) * page)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn held_memory() -> Option<u64> {
+    None
+}
+
 /// The machine's physical memory in bytes, or `None` where the system does not say.
 #[cfg(unix)]
 fn physical_memory() -> Option<u64> {
@@ -115,6 +133,18 @@ mod tests {
         assert_eq!(shared(32 * GIB, 4), (31 * GIB - 3 * GIB / 8) / 4);
         assert_eq!(shared(2 * GIB, 4), (2 * GIB - 3 * GIB / 8) / 4 * 3 / 4);
         assert_eq!(shared(GIB / 4, 4), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_written_to_is_held() {
+        const BYTES: usize = 256 << 20;
+        let before = super::held_memory().expect("Linux says");
+        let written = std::hint::black_box(vec![1_u8; BYTES]);
+        let held = super::held_memory().expect("Linux says") - before;
+        // Other tests of this process allocate and free meanwhile.
+        assert!(held > BYTES as u64 / 2, "{held}");
+        drop(written);
     }
 
     /// A cgroup without a limit is held to those above it, and one with its own to the least.

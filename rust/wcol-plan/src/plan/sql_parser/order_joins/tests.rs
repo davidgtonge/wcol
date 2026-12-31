@@ -20,7 +20,7 @@ fn tables() -> Vec<TableShape<'static>> {
         table(
             "lineitem",
             6_000_000,
-            &[("lo", 6_000_000), ("ls", 10_000), ("lp", 200_000)],
+            &[("lo", 6_000_000), ("ls", 10_000), ("lp", 300_000)],
         ),
         table(
             "orders",
@@ -29,6 +29,7 @@ fn tables() -> Vec<TableShape<'static>> {
         ),
         table("customer", 150_000, &[("ck", 150_000), ("cn", 25)]),
         table("supplier", 10_000, &[("sk", 10_000), ("sn", 25)]),
+        table("part", 300_000, &[("pk", 300_000), ("pn", 290_000)]),
         table("nation", 25, &[("nk", 25), ("nr", 5)]),
         table("region", 5, &[("rk", 5), ("rname", 5)]),
     ]

@@ -90,7 +90,7 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
             reads += set.reads;
             tests.push(set.test);
         }
-        let most = (values * MOST_OF_VALUES).min(MAX_LISTED as f64);
+        let most = values * MOST_OF_VALUES;
         let keys = kept.min(keys).max(1.0);
         if tests.is_empty() || keys > most {
             return None;
@@ -103,7 +103,9 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
         let test = Expr::InQuery {
             left: own.clone(),
             query: Subquery {
-                most: Some(most as u64),
+                // The step holds the set to a list's cap, not `keys`: that is a guess, and far
+                // above what a LIKE or `=` of a text often keeps.
+                most: Some((most as u64).min(MAX_LISTED)),
                 ..Subquery::made(rows)
             },
             negated: false,

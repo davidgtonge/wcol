@@ -81,6 +81,25 @@ fn no_set_is_tested_for_that_would_not_pay() {
     }
 }
 
+/// TPC-H's query 9: a LIKE is taken to keep 90,000 parts, though it may keep few. The step that
+/// finds them counts them, and stops past a list's cap.
+#[test]
+fn a_guess_past_a_lists_cap_does_not_rule_a_set_out() {
+    let sql = "SELECT COUNT(*) FROM lineitem JOIN part ON lp = pk WHERE pn > 7";
+    implies(
+        sql,
+        &["lineitem.lp IN (SELECT part.pk FROM part WHERE part.pn > 7)"],
+    );
+    let names = Names::default();
+    let most = conjuncts(arranged(sql, &names).where_.unwrap())
+        .into_iter()
+        .find_map(|one| match one {
+            Expr::InQuery { query, .. } => query.most,
+            _ => None,
+        });
+    assert_eq!(most, Some(MAX_LISTED));
+}
+
 /// A VALUES has no footers to tell its keys' type and number by: no set is made of it, or tested on
 /// it. The other tables' are.
 #[test]

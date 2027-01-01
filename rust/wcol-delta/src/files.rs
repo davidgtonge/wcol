@@ -27,6 +27,9 @@ pub struct DataFile {
     pub deleted: Option<DeletionVector>,
 }
 
+/// What a deleted row takes once its vector is read: its number, in a list that grows by doubling.
+const DELETED_ROW_BYTES: u64 = 16;
+
 /// What tells a file of the log from another: its path, and its deletion vector's identity. One
 /// whose rows are deleted is removed and added again with another vector.
 type Key = (String, Option<String>);
@@ -131,7 +134,8 @@ impl DataFile {
 
 impl Table {
     /// The files of the version that `commits`, those [`Table::read`] read, make, in the order of
-    /// their paths, with the ranges of `ranged`'s columns, in `room`.
+    /// their paths, with the ranges of `ranged`'s columns, in `room`, as are the deleted rows that
+    /// their vectors say they have.
     pub fn files(
         &self,
         commits: &[Commit<'_>],
@@ -169,7 +173,13 @@ impl Table {
                 "its log has {path} twice, with other deleted rows"
             )));
         }
-        live.files.into_values().map(|added| added.file).collect()
+        let files: Result<Vec<DataFile>, Error> =
+            live.files.into_values().map(|added| added.file).collect();
+        let files = files?;
+        let deleted = files.iter().filter_map(|file| file.deleted.as_ref());
+        let rows = deleted.fold(0, |rows: u64, vector| rows.saturating_add(vector.records));
+        *room = take(*room, rows.saturating_mul(DELETED_ROW_BYTES))?;
+        Ok(files)
     }
 
     /// The file at `path` of `add`, an action's, with the ranges of `ranged`'s columns.

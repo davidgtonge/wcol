@@ -236,6 +236,20 @@ fn a_file_long_gone_is_not_judged_by_what_the_table_is_now() {
     assert!(error.to_string().contains("commit 0, line 1: "), "{error}");
 }
 
+/// Before any vector is read, a few bytes of which may stand for billions of rows.
+#[test]
+fn deleted_rows_take_of_the_room_that_metadata_has() {
+    let of = |records: u64| {
+        let mut action = with_vector(add("a"), "add", 1);
+        action["add"]["deletionVector"]["cardinality"] = records.into();
+        read(&[&[action]], &[])
+    };
+    assert!(of(2_000_000).is_ok());
+    for records in [3_000_000, u64::MAX] {
+        assert!(matches!(of(records), Err(Error::Unsupported(_))));
+    }
+}
+
 #[test]
 fn a_damaged_action_says_where_it_is() {
     let error = read(&[&[add("a")], &[add("b"), json!({"add": {}})]], &[]).unwrap_err();

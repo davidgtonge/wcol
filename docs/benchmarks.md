@@ -123,6 +123,21 @@ WCOL answered all 43 ClickBench queries on the full `hits.parquet` (100 million 
 - Each query ran once a pass, one at a time. The answers match DuckDB 2.0.1's. Q17 has an unordered `LIMIT`, so DuckDB counted the groups that WCOL named. Where a `LIMIT` cuts through tied rows, DuckDB was given WCOL's order for the ties.
 - Every query's time, memory and spill is in [docs/results/low-memory-5a0c1e4.csv](results/low-memory-5a0c1e4.csv).
 
+#### 21 engines in 96 MB
+
+On 1 January 2027, 21 engines ran ClickBench's 43 queries on the full `hits.parquet` in 96 MB each. WCOL 0.2.3 finished all 43. None of the 20 other engines tried did. The [Benchmarks page](https://wcol.dev/benchmarks/#engines-in-96-mb) has the count for each, and [docs/results/engines-in-96mb.csv](results/engines-in-96mb.csv) has every run, with its settings and how it ended.
+
+- **The limit** was cgroup `memory.max` at 96,000,000 bytes, file cache included, with no swap. For a server, the client ran outside it. Nothing read the memory counters, as that helps a program that writes fast.
+- **The machine** had a 6-core AMD Ryzen 5 3600 and local NVMe drives, which also took the temporary files. Each engine ran one query at a time on one worker thread.
+- **The queries** were those of each engine's own ClickBench entry. WCOL ran with its 48 MB budget. Most of the others ran with two to ten limits of their own, from 4 to 90 MB. tritium takes nothing under 1 GiB. CedarDB did not start at any limit, so only three queries were tried.
+- **A query had up to 300 s,** and Q32 more in iceblood and Krishiv.
+- **A query counts as finished** if it finished at any setting. Runs were paused at times for other work on the machine. A pause can help an engine that spills, so a finish counts only if it also happened without one. That took Q5 and Q8 from DataFusion.
+- **The seconds in the file are not a speed comparison.** Up to ten of these queries ran side by side, next to other work.
+- **iceblood** failed Q5 and Q9 at every setting tried. Written as plain groupings, both finished, with WCOL's answers. Its Q32 finished only with the shortcut `heavy-keys` turned off, in 359 s. As a server, which is how ClickBench runs it, it finished 30.
+- **From Python,** DataFusion finished 12 and Polars 15. The page shows their own commands, which finished more.
+- **DuckDB** finished 16 here and 19 in [an earlier test](results/low-memory-duckdb-2.0.1.csv) on GitHub's machines.
+- **Not tested:** engines that first load the data into tables of their own. PostgreSQL, MySQL and CockroachDB finish all 43 in ClickBench's published results.
+
 ### Against ClickHouse, in a lab run
 
 This is one lab run, not a ClickBench submission, and CI does not repeat it. Draft PR [#59](https://github.com/davidgtonge/wcol/pull/59) ran ClickHouse 27.1.1.914, DuckDB 2.0.1 and WCOL on one CI runner per architecture, query by query, at `main`'s `dbf2467` on 2026-12-19 (run [50533226879](https://github.com/davidgtonge/wcol/actions/runs/50533226879)). Each engine ran as ClickBench runs it: the page cache dropped before each query's first of three tries, and the hot time the faster of the second and third. ClickHouse ran as ClickBench's `clickhouse-parquet` entry, one server for a query's three tries, with its default settings. DuckDB ran as `duckdb-parquet`, a new process for each try. WCOL ran in one process for each query's three tries, as a server would, with 4 threads and 12 GiB. The run did not check answers; CI's bench of the same commit did. Its rows are in [docs/results/hot-lab-clickhouse-dbf2467.csv](results/hot-lab-clickhouse-dbf2467.csv).

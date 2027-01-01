@@ -3,7 +3,7 @@
 import { type Axis, finishedPanel, heatPanel, heatScale, legend, linePanel, lookOf, type Measure, ratioChart, type Row, rowsPanel, type Scale, secondsText, startupPanel } from "./charts.ts";
 import { contents, type Entry } from "./contents.ts";
 import { GITHUB, MAIN, snippet } from "./pages.ts";
-import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, listed, type LowMemory, meanRatio, memoryName, middleStartup, NAME, type Published, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
+import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, type InLittleMemory, listed, type LowMemory, meanRatio, memoryName, middleStartup, NAME, type Published, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
 
 /** The runner and its method are on a branch of their own, in draft pull request #75. */
 const METHOD = `${GITHUB}/blob/ff5251f5/docs/matrix.md`;
@@ -56,7 +56,7 @@ const configurations = (cells: readonly Cell[]) =>
     .map((threads) => `${threadsName(threads)} with ${listed(distinct(cells.filter((cell) => cell.threads === threads).map((cell) => cell.memoryMib)).map(memoryName))}`)
     .join("; ");
 
-export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid, published: readonly Published[], lowMemory: readonly LowMemory[]): string {
+export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid, published: readonly Published[], lowMemory: readonly LowMemory[], inLittleMemory: readonly InLittleMemory[]): string {
   const meanText = (rows: readonly BenchRow[]) => `${meanRatio(rows).toFixed(2)}×`;
   const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/${run}">${text}</a>`;
   const commitLink = (commit: string) => `<a href="${GITHUB}/commit/${commit}">${commit}</a>`;
@@ -432,6 +432,19 @@ ${table(
 )}
 <p>DuckDB 2.0.1 finished 19 of the 43 in ${tightest.limitMb} MB, and WCOL v0.2.4 all of them, on GitHub's machines with one thread each. DuckDB ran out of memory on the other 24 with each of <a href="${GITHUB}/blob/v0.2.4/docs/results/low-memory-duckdb-2.0.1.csv">the six memory settings we tried</a>.</p>
 <p>What does not fit in memory goes to the disk, so it needs a fast one. <a href="${MAIN}/docs/benchmarks.md#in-96-mb-of-memory">How we ran it, and every query's time</a>.</p>`,
+        },
+        {
+          id: "engines-in-96-mb",
+          title: "21 engines in 96 MB",
+          body: `<p>On 1 January 2027 we gave 21 engines the same 43 queries over the same file, each engine held to 96 MB with one worker thread. WCOL finished all 43. None of the 20 other engines we tried did.</p>
+${table(
+  ["Engine", "Version", "Finished, of 43"],
+  inLittleMemory.map(({ name, version, finished }) => [name, version, String(finished)]),
+)}
+<p>iceblood came closest. It fails only Q5 and Q9, which both use <code>COUNT(DISTINCT …)</code>. Written as plain groupings, both finish in 96 MB, with the same answers as WCOL's.</p>
+<p>The counts say how many queries finished, and not how fast. Almost all of these engines are made for more memory than this. We tried most of them with several limits of their own, and a query counts if any of those finished it, so other settings could finish more. DuckDB finished 19 in our earlier test, above. CedarDB did not start with so little memory.</p>
+<p>We did not try every engine. PostgreSQL, MySQL and CockroachDB finish all 43 in ClickBench's published results, from tables that they load first, but we have not run them in 96 MB.</p>
+<p><a href="${MAIN}/docs/benchmarks.md#21-engines-in-96-mb">How we ran it</a>, and <a href="${MAIN}/docs/results/engines-in-96mb.csv">every run in one CSV file</a>.</p>`,
         },
         {
           id: "queries-by-memory",

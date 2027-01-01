@@ -11,10 +11,15 @@ What each release changed for the people who use it. [The releases](https://gith
 - **`FLOAT` columns.** `f = 0.1` found nothing where `f` is a 32-bit `FLOAT`, and `f > 0.1` also gave the rows equal to it. `DOUBLE` columns were not affected. ([#821](https://github.com/davidgtonge/wcol/pull/821))
 - **Whole numbers past 2⁵³** beside a number with a point, as in `id = 9007199254740993.0`, could match the numbers next to them. ([#800](https://github.com/davidgtonge/wcol/pull/800))
 - **Very large `DECIMAL` sums.** Where a group's sum needs more than 18 digits, `HAVING` could take two sums that differ by a cent as equal. ([#827](https://github.com/davidgtonge/wcol/pull/827))
+- **Whole-number sums past 64 bits.** Two `SUM`s from subqueries were compared as texts, so a sum could come out greater than its double. ([#806](https://github.com/davidgtonge/wcol/pull/806))
+- **Results too large for their type.** Where some of the files have no statistics, `GROUP BY x, x + 1` could give a number past the type's range. Now the query fails, as it does for other files. ([#795](https://github.com/davidgtonge/wcol/pull/795))
 - **Files written by Parquet.Net.** They can give the wrong range for a column of timestamps. WCOL believed it, so `MIN`, `MAX` and filters could be wrong. ([#734](https://github.com/davidgtonge/wcol/pull/734))
 - **A query nested in another, where both join three tables,** could read a column of the wrong query. Such a query is now refused. ([#553](https://github.com/davidgtonge/wcol/pull/553))
 - **Files that change while a query reads them.** A file on your machine that was overwritten in place could give an answer made of two versions. Now the query fails and says so, in the browser too. ([#595](https://github.com/davidgtonge/wcol/pull/595), [#573](https://github.com/davidgtonge/wcol/pull/573))
+- **Broken Iceberg tables.** Damaged metadata could be read as an empty table, leave rows out or bring deleted ones back. Now the query fails. ([#634](https://github.com/davidgtonge/wcol/pull/634), [#654](https://github.com/davidgtonge/wcol/pull/654))
 - **`1_000`** in a `SELECT` list, with no name after it, was read as 1. ([#806](https://github.com/davidgtonge/wcol/pull/806))
+- **`SELECT ALL id`** gave the column named `all`, where the table had one. ([#567](https://github.com/davidgtonge/wcol/pull/567))
+- **`DATE_DIFF` in quarters** could be one off for a date before year 1. ([#881](https://github.com/davidgtonge/wcol/pull/881))
 - Some rare forms that gave wrong answers are now refused: in a pattern, a count with a zero before it, as `a{01}`, or a set within a set, as `[a&&b]`; a window's frame that ends before it starts; and a fraction as the default of a `LAG` or `LEAD` of a whole number times a fraction, as `LAG(n * 0.5, 1, 0.35)`. ([#885](https://github.com/davidgtonge/wcol/pull/885), [#772](https://github.com/davidgtonge/wcol/pull/772), [#870](https://github.com/davidgtonge/wcol/pull/870), [#614](https://github.com/davidgtonge/wcol/pull/614))
 
 ### More SQL

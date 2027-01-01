@@ -9,6 +9,7 @@ import { howItWorks } from "../site/pages.ts";
 import { type Page, walkthroughs } from "../site/walkthroughs/index.ts";
 import { readParquetBytes } from "../site/walkthroughs/parquet-bytes.ts";
 import { record, type Recorded } from "../site/walkthroughs/record.ts";
+import { THREAD_RUN } from "../site/walkthroughs/threads-run.ts";
 
 const read = (file: string) => fs.readFileSync(path.join(ROOT, file));
 let recorded: Recorded;
@@ -63,6 +64,23 @@ test("the recorded run waits, grows and spills, and reads back every byte it spi
   const bytes = (kind: string) => events.reduce((sum, { act }) => sum + (act.kind === kind && "bytes" in act ? act.bytes : 0), 0);
   for (const kind of ["claim", "read", "send", "wait", "grow", "spill", "read back"]) assert.ok(events.some(({ act }) => act.kind === kind), kind);
   assert.equal(bytes("read back"), bytes("spill"));
+});
+
+test("the run on threads is as the page says: one thread a task, one task a thread, and every reason to stop", () => {
+  const { turns, reads } = THREAD_RUN;
+  for (const one of turns) {
+    const meets = turns.filter((other) => other !== one && other.from < one.to && one.from < other.to);
+    assert.ok(meets.every(({ thread, task }) => thread !== one.thread && task !== one.task), `${one.task} at ${one.from}`);
+  }
+  const tasks = new Set(turns.map(({ task }) => task));
+  for (const task of tasks) assert.deepEqual(turns.filter((turn) => turn.task === task).map(({ stop }) => stop === "done").lastIndexOf(false) + 2, turns.filter((turn) => turn.task === task).length, task);
+  assert.deepEqual(new Set(turns.map(({ stop }) => stop)), new Set(["file", "input", "room", "done"]));
+  const scans = [...tasks].filter((task) => task.startsWith("Scan"));
+  assert.ok(turns.slice(0, 4).every(({ task }) => scans.includes(task)));
+  assert.equal(scans.filter((task) => reads.every((read) => read.task !== task)).length, 1);
+  const full = turns.filter(({ stop }) => stop === "room");
+  assert.equal(full.length, 1);
+  assert.equal(new Set(turns.filter(({ task }) => task === full[0]!.task).map(({ thread }) => thread)).size, 3);
 });
 
 test("each button has a part, and each mark a button", () => {

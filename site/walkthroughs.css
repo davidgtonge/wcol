@@ -33,8 +33,8 @@ figure [data-at] { opacity: var(--mark, 1); }
 .walk :focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 .walk button[aria-disabled="true"] { opacity: 0.4; cursor: default; }
 
-/* A query's tasks (plan-figure.ts), and a run's requests (hosts.ts). */
-.plan, .timeline { display: block; width: 100%; max-width: 34rem; margin: 0 auto; }
+/* A query's tasks (plan-figure.ts), a run's requests (hosts.ts), and its turns on threads (threads.ts). */
+.plan, .timeline, .turns { display: block; width: 100%; max-width: 34rem; margin: 0 auto; }
 .plan path { fill: none; stroke: var(--accent); stroke-opacity: 0.7; }
 .plan rect { fill: var(--surface); stroke: var(--ink); }
 .plan .data { fill: color-mix(in srgb, var(--accent) 12%, var(--surface)); stroke: var(--accent); }
@@ -44,6 +44,14 @@ figure [data-at] { opacity: var(--mark, 1); }
 .plan .data + .name { font-size: 10.5px; }
 .timeline text { font: 11px var(--sans); fill: var(--ink); }
 .timeline path { stroke: var(--accent); stroke-width: 1.2; }
+.turns text { font: 11px var(--sans); fill: var(--ink); }
+.turns .on { font-size: 9.5px; text-anchor: middle; fill: var(--surface); }
+.scan { fill: var(--accent); background: var(--accent); }
+.reducer { fill: var(--warn); background: var(--warn); }
+.finaliser { fill: var(--ink); background: var(--ink); }
+.read { fill: var(--muted); }
+.idle { fill: none; stroke: var(--muted); stroke-dasharray: 2 2; stroke-width: 0.7; }
+.key { display: inline-block; width: 0.7em; height: 0.7em; margin: 0 0.15em 0 0.5em; border-radius: 2px; }
 .choices ~ .parts { margin-top: 1rem; }
 .walk figcaption { font-family: var(--sans); font-size: 0.85rem; text-align: center; }
 

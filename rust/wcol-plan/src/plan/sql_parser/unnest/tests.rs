@@ -362,6 +362,39 @@ fn counts_distinct_values_only_of_the_groups_a_set_keeps() {
     assert_eq!(nested(&query).len(), 1, "but for the WITH query");
 }
 
+/// A conjunct of the WHERE is a join's, as any other EXISTS is not: how many rows it has, as the
+/// query that counts them is written.
+#[test]
+fn an_exists_that_is_a_value_counts_its_rows() {
+    let rows = "FROM t i WHERE i.k = s.k AND i.f = 2";
+    let from = "FROM (SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC LIMIT 5) s";
+    for (written, counted) in [
+        (
+            "SELECT s.k, CASE WHEN EXISTS (SELECT 1 {rows} ORDER BY i.f LIMIT 3) THEN 1 END AS e {from}",
+            "SELECT s.k, CASE WHEN (SELECT COUNT(*) {rows}) > 0 THEN 1 END AS e {from}",
+        ),
+        (
+            "SELECT s.k {from} WHERE s.c > 9 OR NOT EXISTS (SELECT i.f {rows})",
+            "SELECT s.k {from} WHERE s.c > 9 OR (SELECT COUNT(*) {rows}) = 0",
+        ),
+    ] {
+        let of = |sql: &str| sql.replace("{rows}", rows).replace("{from}", from);
+        let (written, counted) = (of(written), of(counted));
+        assert_eq!(unnested(&written), unnested(&counted), "{written}");
+    }
+    for refused in [
+        "SELECT MAX(i.f) FROM t i WHERE i.k = s.k",
+        "SELECT i.f FROM t i WHERE i.k = s.k LIMIT 0",
+        "SELECT i.f FROM t i WHERE i.k > s.k",
+    ] {
+        let sql = format!("SELECT s.k {from} WHERE s.c > 9 OR EXISTS ({refused})");
+        assert!(
+            matches!(unnested(&sql), Err(PlanError::Unsupported(_))),
+            "{sql}"
+        );
+    }
+}
+
 #[test]
 fn rewrites_exists_as_in_of_the_keys_both_sides_have() {
     rewrites(

@@ -96,19 +96,18 @@ fn an_export_has_duckdbs_rows() {
                 let many = folder.join("many");
                 for (target, path, files_in) in [
                     (Target::File(file.clone()), &file, 1),
-                    (Target::folder(many.clone()), &many, *in_folder),
+                    (to_folder(many.clone()), &many, *in_folder),
                 ] {
                     let exported = export(&source, sql, target, None, executor, BUDGET)
                         .unwrap_or_else(|err| panic!("{sql}: {err}"));
                     let written = files(path);
                     assert_eq!(written.len(), files_in, "{sql}");
                     let bytes = |file: &PathBuf| fs::metadata(file).unwrap().len();
-                    let said = Written {
-                        rows: count,
-                        bytes: written.iter().map(bytes).sum(),
-                        files: files_in,
-                    };
-                    assert_eq!(exported.written, said, "{sql}");
+                    let in_files: u64 = written.iter().map(bytes).sum();
+                    let Written {
+                        rows, bytes, files, ..
+                    } = exported.written;
+                    assert_eq!((rows, bytes, files), (count, in_files, files_in), "{sql}");
                     let rows = read_back(path, "SELECT * FROM t").join(",");
                     let rows = format!(r#"{{"rows":[{rows}]}}"#);
                     let ordered = sql.contains("ORDER BY");
@@ -142,7 +141,7 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     // Its integers have bounds, and a worker for each scan the host may run.
     let many = folder.join("bounded");
     let by_integer = "SELECT n FROM t ORDER BY n DESC";
-    let exported = sorted(&source, by_integer, Target::folder(many), threads());
+    let exported = sorted(&source, by_integer, to_folder(many), threads());
     assert_eq!(exported.written.files, 3);
     let queries = [
         (1, "SELECT n FROM t ORDER BY x, n"),
@@ -164,7 +163,7 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     for ((files, sql), expected) in queries.into_iter().zip(answers) {
         for executor in executors() {
             let path = folder.join("sorted");
-            let exported = sorted(&source, sql, Target::folder(path.clone()), executor);
+            let exported = sorted(&source, sql, to_folder(path.clone()), executor);
             let written = (exported.written.rows, exported.written.files);
             assert_eq!(written, (64, files), "{sql}, on {executor:?}");
             let rows = read_back(&path, "SELECT * FROM t");
@@ -211,7 +210,7 @@ fn a_sort_by_few_values_has_duckdbs_order() {
         let expected = parsed(json_rows(&expected, false));
         for executor in executors() {
             let path = folder.join("sorted");
-            let target = Target::folder(path.clone());
+            let target = to_folder(path.clone());
             let request = PlanRequest {
                 max_nodes: 8,
                 ..export_request(&source, &file, sql, &target, None, BUDGET).unwrap()
@@ -278,7 +277,7 @@ fn window_rows_have_several_writers() {
         written(Target::File(one.clone()), &one, 4),
         (rows.clone(), 1)
     );
-    let (split, in_folder) = written(Target::folder(many.clone()), &many, 4);
+    let (split, in_folder) = written(to_folder(many.clone()), &many, 4);
     assert_eq!(split, rows);
     assert!((2..=4).contains(&in_folder), "{in_folder} files");
 }
@@ -511,10 +510,10 @@ fn files_and_row_groups_have_the_size_asked_for() {
     let folder = Folder::new("sizes");
     let source = fixture_path(RANGES);
     let sql = "SELECT * FROM t";
-    let sized = |path, bytes| Target::Folder {
-        path,
-        partition_by: Vec::new(),
-        file_bytes: NonZeroU64::new(bytes),
+    let sized = |path: PathBuf, bytes| {
+        let mut folder = export::Folder::new(path);
+        folder.file_bytes = NonZeroU64::new(bytes);
+        Target::Folder(folder)
     };
     let target = sized(folder.join("few"), 512 << 20);
     let exported = export(&source, sql, target, None, threads(), BUDGET).unwrap();
@@ -548,10 +547,9 @@ fn a_query_that_reads_no_table_is_exported() {
     let tables = Arc::new(Tables::open(Vec::new()).unwrap());
     let sql = "SELECT 1 AS a, 'x' AS b UNION ALL SELECT * FROM (VALUES (2, 'y')) ORDER BY a";
     let query = Query::new(tables, sql, Limits::new(2, BUDGET));
-    let begin = |target| Unfinished::begin(target, &Progress::default());
     let never = AtomicBool::new(false);
     let to = Target::File(file.clone());
-    let exported = query.export(to, None, threads(), &never, begin).unwrap();
+    let exported = query.export(to, None, Threads::new(4), &never).unwrap();
     assert_eq!(exported.written.rows, 2);
     let rows = read_back(&file, "SELECT * FROM t ORDER BY a");
     assert_eq!(rows, [r#"[1,"x"]"#, r#"[2,"y"]"#]);

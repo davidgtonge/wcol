@@ -383,7 +383,7 @@ fn a_scan_with_no_room_for_a_page_ends_and_does_not_ask_for_ever() {
     for _ in 0..2 {
         let error = next_rows(&mut past_bound, &file).unwrap_err();
         assert_eq!(error.class(), ErrorClass::BadInput);
-        assert_eq!(error.source(), Some(0));
+        assert_eq!(error.source_index(), Some(0));
         assert_eq!(
             error.as_str(),
             format!("{lacks}: more than the file's footer says its pages and dictionaries take")

@@ -36,6 +36,7 @@ const MATH: u8 = 20;
 const DATE_SUB: u8 = 21;
 const PRINTED: u8 = 22;
 const ADD_DAYS: u8 = 23;
+const LIKE: u8 = 24;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -319,6 +320,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_var(out, u64::from(left));
             push_var(out, u64::from(right));
         }
+        &ColumnExpr::Like { text, pattern } => {
+            out.push(LIKE);
+            push_var(out, u64::from(text));
+            push_var(out, u64::from(pattern));
+        }
         &ColumnExpr::MinuteOfHour { seconds } => {
             out.push(MINUTE_OF_HOUR);
             push_var(out, u64::from(seconds));
@@ -512,6 +518,10 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
             op: decode_cmp(cur)?,
             left: cur.var_u32()?,
             right: cur.var_u32()?,
+        },
+        LIKE => ColumnExpr::Like {
+            text: cur.var_u32()?,
+            pattern: cur.var_u32()?,
         },
         MINUTE_OF_HOUR => ColumnExpr::MinuteOfHour {
             seconds: cur.var_u32()?,

@@ -2,12 +2,16 @@
 
 use super::filter::no_row;
 use super::{Columns, PlanError, TYPED};
+use crate::plan::sql_parser::fold::is_constant;
 use crate::plan::sql_parser::{Expr, Function};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::{parses, Regex};
-use wcol_predicate::Predicate;
+use wcol_exec::program::compute::ColumnExpr;
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
-/// `text [NOT] LIKE pattern`, of a pattern that is one text for every row, or NULL.
+/// `text [NOT] LIKE pattern`. A pattern that is one text for every row is compiled once, by the
+/// filter that tests the column. Any other makes a column of its truth, 1 or 0 and NULL where the
+/// text or the pattern is: so NOT LIKE keeps its 0s, and no NULL.
 pub(super) fn like(
     text: &Expr<'_>,
     pattern: &Expr<'_>,
@@ -18,14 +22,17 @@ pub(super) fn like(
     if pattern.is_null_literal() {
         return Ok(no_row(column).into());
     }
-    let pattern = cols.constant_text(pattern).ok_or(PlanError::Unsupported(
-        "LIKE of a pattern that differs from row to row",
-    ))?;
-    Ok(vec![Predicate::Like {
-        column,
-        pattern,
-        negated,
-    }])
+    if let Some(pattern) = cols.constant_text(pattern) {
+        return Ok(vec![Predicate::Like {
+            column,
+            pattern,
+            negated,
+        }]);
+    }
+    let (text, pattern) = (column, text_column(pattern, cols)?);
+    let column = cols.add(ColumnExpr::Like { text, pattern })?;
+    let (op, value) = (CmpOp::Eq, Literal::Int(i64::from(!negated)));
+    Ok(vec![Predicate::Compare { column, op, value }])
 }
 
 /// The text column `expr` is, which a pattern tests: DuckDB tests no number, and no kernel
@@ -63,6 +70,11 @@ pub(super) fn matching(
         [text, Expr::Str(pattern)] => (text, pattern.as_ref(), ""),
         [text, Expr::Str(pattern), Expr::Str(options)] => {
             (text, pattern.as_ref(), options.as_ref())
+        }
+        [_, pattern, ..] if !is_constant(pattern) => {
+            return Err(PlanError::Unsupported(
+                "a pattern that differs from row to row, but LIKE's without an ESCAPE",
+            ))
         }
         _ => return Err(PlanError::Unsupported("a function that is not a predicate")),
     };

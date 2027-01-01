@@ -563,6 +563,46 @@ fn a_case_tests_expressions() {
     assert_eq!(planned.aggregate().unwrap().group_by, vec![8]);
 }
 
+/// LIKE of a pattern that is a row's own is a column of its truth, which NOT LIKE tests for 0; of
+/// one that is every row's, joined of constants or not, it stays a test of the text. No other
+/// pattern may be a row's own.
+#[test]
+fn a_rows_own_pattern_makes_a_column_of_like() {
+    let filter = |sql: &str| plan(&format!("SELECT COUNT(*) FROM hits WHERE {sql}"));
+    for (sql, pattern, computed, holds) in [
+        ("URL LIKE LOWER(URL)", 4, 5, 1),
+        ("URL NOT LIKE LOWER(URL)", 4, 5, 0),
+        ("NOT (URL LIKE '%' || LOWER(URL) || '%')", 5, 6, 0),
+    ] {
+        let planned = filter(sql).unwrap();
+        let like = ColumnExpr::Like { text: 2, pattern };
+        let last = planned.computed.last().unwrap();
+        assert_eq!((last.id, &last.expr), (computed, &like), "{sql}");
+        let test = compare(computed, CmpOp::Eq, Literal::Int(holds));
+        assert_eq!(planned.filter, [test], "{sql}");
+    }
+    let constant = filter("URL LIKE '%' || 'a' || '%'").unwrap();
+    assert_eq!(constant.computed, []);
+    assert!(matches!(constant.filter[..], [Predicate::Like { .. }]));
+    assert_eq!(
+        filter("URL LIKE CounterID").unwrap_err(),
+        PlanError::TextForNumber
+    );
+    for sql in [
+        "URL ILIKE LOWER(URL)",
+        "URL GLOB LOWER(URL)",
+        "URL LIKE LOWER(URL) ESCAPE '!'",
+        "URL ~ LOWER(URL)",
+        "starts_with(URL, LOWER(URL))",
+    ] {
+        let refused = filter(sql).unwrap_err();
+        assert!(
+            matches!(refused, PlanError::Unsupported(why) if why.contains("row to row")),
+            "{sql}: {refused:?}"
+        );
+    }
+}
+
 /// A float literal is a constant DOUBLE column, a negated one too, and arithmetic with
 /// it a float; one past DOUBLE's range is refused.
 #[test]

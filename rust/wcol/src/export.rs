@@ -1,12 +1,13 @@
 //! A query's rows as Parquet files on this machine's disk: one file, or a folder of them. The
-//! plan and its tasks are those of a job that exports to a bucket (`docs/job-api.md`); only
-//! where each task writes is decided here.
+//! plan and its tasks are those of
+//! [a job that exports to a bucket](https://github.com/davidgtonge/wcol/blob/main/docs/job-api.md);
+//! only where each task writes is decided here.
 //!
-//! - **Each task that writes has its file,** or, by `partitionBy`, one or more for each value
-//!   (`split.rs`), in a hidden folder beside the target ([`Unfinished`]).
+//! - **Each task that writes has its file,** or, by [`Folder::partition_by`], one or more for each
+//!   value, in a hidden folder beside the target.
 //! - **Nothing has the target's name until it is whole.** A folder is then renamed to it. For one
-//!   file, the others' pages are first copied after those of the first (`join.rs`), which gets the
-//!   name. If the run fails, the hidden folder goes with all it holds.
+//!   file, the others' pages are first copied after those of the first, which gets the name. If the
+//!   run fails, the hidden folder goes with all it holds.
 
 mod join;
 mod split;
@@ -40,38 +41,48 @@ pub const BATCH_ROWS: u32 = 8192;
 /// Where an export goes: a name that nothing has yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// One Parquet file.
     File(PathBuf),
-    Folder {
-        path: PathBuf,
-        /// The result's columns its files are split by, each value in a folder of its own.
-        partition_by: Vec<String>,
-        /// The bytes its files are planned to have. Without it every scan writes one.
-        file_bytes: Option<NonZeroU64>,
-    },
+    /// Parquet files in a folder.
+    Folder(Folder),
 }
 
-impl Target {
-    /// A folder of a file for each scan, or other task that writes.
-    pub fn folder(path: PathBuf) -> Self {
-        Self::Folder {
-            path,
+/// A folder that an export makes, and how its rows are split into files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Folder {
+    /// Where it goes.
+    pub path: PathBuf,
+    /// The result's columns its files are split by, each value in a folder of its own.
+    pub partition_by: Vec<String>,
+    /// The bytes its files are planned to have. Without it every scan writes one.
+    pub file_bytes: Option<NonZeroU64>,
+}
+
+impl Folder {
+    /// The folder `path`, of a file for each scan, or other task that writes.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
             partition_by: Vec::new(),
             file_bytes: None,
         }
     }
+}
 
+impl Target {
     /// What `name` asks for: a folder if it ends in a separator, else one file.
     pub fn named(name: PathBuf) -> Self {
         let end = name.as_os_str().as_encoded_bytes().last();
         match end.is_some_and(|&end| end == b'/' || char::from(end) == MAIN_SEPARATOR) {
-            true => Self::folder(name),
+            true => Self::Folder(Folder::new(name)),
             false => Self::File(name),
         }
     }
 
     fn path(&self) -> &Path {
         match self {
-            Self::File(path) | Self::Folder { path, .. } => path,
+            Self::File(path) | Self::Folder(Folder { path, .. }) => path,
         }
     }
 }
@@ -93,13 +104,12 @@ pub fn parquet_job(
 ) -> Job {
     let (files, file_bytes) = match target {
         Target::File(_) => (ExportFiles::Single, None),
-        Target::Folder {
-            partition_by,
-            file_bytes,
-            ..
-        } => match partition_by.is_empty() {
-            true => (ExportFiles::Partitioned, *file_bytes),
-            false => (ExportFiles::By(partition_by.clone()), *file_bytes),
+        Target::Folder(folder) => match folder.partition_by.is_empty() {
+            true => (ExportFiles::Partitioned, folder.file_bytes),
+            false => (
+                ExportFiles::By(folder.partition_by.clone()),
+                folder.file_bytes,
+            ),
         },
     };
     Job {
@@ -124,6 +134,7 @@ pub fn parquet_job(
 /// done. One lock is held as an export gets its target's name, which makes the work done, and as
 /// such a thread removes its hidden folder. So an export that has its name is not ended, the folder
 /// gets no name as it is removed, and no other thread ends the process with half of it there.
+#[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct Progress(Arc<Mutex<Work>>);
 
@@ -189,6 +200,7 @@ fn ending() -> WcolError {
 
 /// An export that is not whole yet: its files, in a hidden folder beside its target. Dropped, the
 /// folder is removed with what is left in it.
+#[doc(hidden)]
 pub struct Unfinished {
     folder: PathBuf,
     target: Target,
@@ -264,7 +276,7 @@ impl Unfinished {
                 .inspect(|()| remove(&self.folder)),
             // A rename replaces an empty folder, and on Windows a file: std has none that never
             // does. So the name is looked for first, which leaves the instant between.
-            Target::Folder { path: to, .. } => match taken(to) {
+            Target::Folder(Folder { path: to, .. }) => match taken(to) {
                 Some(_) => Err(ErrorKind::AlreadyExists.into()),
                 None => fs::rename(&self.folder, to),
             },
@@ -359,11 +371,15 @@ impl Write for Out {
     }
 }
 
-/// What was written: rows, and files with their bytes.
+/// What was written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Written {
+    /// The answer's rows.
     pub rows: u64,
+    /// The bytes of all the files.
     pub bytes: u64,
+    /// How many files there are.
     pub files: usize,
 }
 
@@ -389,12 +405,16 @@ impl Written {
     }
 }
 
-/// An export's end: what it wrote, and the tasks its graphs ran, at most `most_tasks` a stage in
-/// the one with the least room, if any had too little for more.
+/// What an export did.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Exported {
+    /// What it wrote.
     pub written: Written,
+    /// The tasks it ran.
     pub tasks: usize,
+    /// If the memory had room for fewer tasks than usual, the most it let a stage have: more
+    /// memory may make such an export faster.
     pub most_tasks: Option<u32>,
 }
 

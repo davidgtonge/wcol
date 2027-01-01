@@ -123,7 +123,7 @@ fn a_computed_column_is_exported_as_it_prints() {
             let many = folder.join("many");
             for (target, path) in [
                 (Target::File(file.clone()), &file),
-                (Target::folder(many.clone()), &many),
+                (to_folder(many.clone()), &many),
             ] {
                 export(&source, sql, target, None, executor, BUDGET)
                     .unwrap_or_else(|err| panic!("{sql}: {err}"));

@@ -363,7 +363,7 @@ impl ParquetMetadataCatalog {
             ColumnExpr::Math { column: id, .. } | ColumnExpr::Round { column: id, .. } => {
                 (distinct(id), None)
             }
-            ColumnExpr::Compare { .. } => (Some(2), Some((0, 1))),
+            ColumnExpr::Compare { .. } | ColumnExpr::Like { .. } => (Some(2), Some((0, 1))),
             ColumnExpr::DateTrunc {
                 column: seconds,
                 field: DateField::Minute,

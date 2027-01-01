@@ -174,17 +174,13 @@ mod tests {
     }
 
     fn named(name: &str, ty: ResultType) -> Column {
-        let name = name.to_string();
-        Column { name, ty }
+        Column::new(name, ty)
     }
 
     #[test]
     fn a_batch_is_its_count_of_rows_and_three_arguments_a_column() {
         let columns = [named("n", ResultType::Int64), named("d", ResultType::Date)];
-        let batch = || Batch {
-            rows: 2,
-            columns: vec![integers(vec![7, 8]), integers(vec![0, 393])],
-        };
+        let batch = || Batch::new(2, vec![integers(vec![7, 8]), integers(vec![0, 393])]);
         let event = batch_event(batch(), &columns, Form::Rows).unwrap();
         assert_eq!(event.len(), 2 + 3 * 2);
         assert_eq!((event[0].text(), event[1].number()), ("batch", 2.0));
@@ -210,10 +206,7 @@ mod tests {
                 bytes: digits,
             },
         };
-        let batch = Batch {
-            rows: 1,
-            columns: vec![integers(vec![1]), past],
-        };
+        let batch = Batch::new(1, vec![integers(vec![1]), past]);
         let why = batch_event(batch, &columns, Form::Columns).err().unwrap();
         assert_eq!(why.class(), ErrorClass::Refused);
         assert!(why

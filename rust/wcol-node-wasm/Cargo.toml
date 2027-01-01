@@ -2,7 +2,7 @@
 name = "wcol-node-wasm"
 version = "0.1.0"
 edition = "2021"
-description = "Node Worker cdylib: fragment execution only. No planner, no reduce."
+description = "Node Worker cdylib: scan and reducer tasks. No planner."
 license = "MIT"
 publish = false
 

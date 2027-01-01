@@ -44,7 +44,7 @@ pub struct Runner<'a> {
     pub sources: &'a [Source<'a>],
     pub executor: Executor,
     /// The bytes each graph runs within, `u64::MAX` for no limit: one whose tasks' floors leave
-    /// too little of them is planned again with fewer tasks ([`fewer`]), or refused before it opens.
+    /// too little of them is planned again with fewer tasks (`fewer`), or refused before it opens.
     pub memory: u64,
     /// The most bytes of rows that a graph leaves in memory, outside those: more are refused
     /// ([`TooLarge`]).

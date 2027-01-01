@@ -249,6 +249,10 @@ pub enum ColumnExpr {
     /// Two numbers' or two texts' comparison as a value: 1 where it holds, 0 where not, NULL
     /// where either is.
     Compare { op: CmpOp, left: u32, right: u32 },
+    /// Whether a text is LIKE the pattern of its own row ([`wcol_predicate::like`]): 1 where it
+    /// is, 0 where not, NULL where either is. A pattern that is one for every row is a
+    /// [`Predicate::Like`], compiled once.
+    Like { text: u32, pattern: u32 },
     /// The minute of the hour, 0 to 59, of seconds since the epoch, UTC.
     MinuteOfHour { seconds: u32 },
     /// A field of a date or time: DuckDB's `EXTRACT`, an integer.
@@ -337,6 +341,7 @@ impl ColumnExpr {
             | Self::Case { .. }
             | Self::Arith { .. }
             | Self::Compare { .. }
+            | Self::Like { .. }
             | Self::DateSub { .. }
             | Self::AddDays { .. }
             | Self::Concat { .. } => None,
@@ -366,6 +371,10 @@ impl ColumnExpr {
             Self::RowId | Self::Constant(_) => {}
             Self::Arith { left, right, .. }
             | Self::Compare { left, right, .. }
+            | Self::Like {
+                text: left,
+                pattern: right,
+            }
             | Self::DateSub {
                 from: left,
                 to: right,
@@ -424,6 +433,10 @@ impl ColumnExpr {
         let operands = match *self {
             Self::Arith { left, right, .. }
             | Self::Compare { left, right, .. }
+            | Self::Like {
+                text: left,
+                pattern: right,
+            }
             | Self::DateSub {
                 from: left,
                 to: right,
@@ -479,6 +492,7 @@ impl ColumnExpr {
             | Self::Constant(Value::Int(_))
             | Self::Cast { .. }
             | Self::Compare { .. }
+            | Self::Like { .. }
             | Self::Day { .. }
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }

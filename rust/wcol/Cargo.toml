@@ -52,7 +52,6 @@ wcol = { path = ".", default-features = false, features = ["test-support"] }
 [features]
 # So that `cargo install` gives the `wcol` command with no flags.
 default = ["native", "remote"]
-alloc-track-native = ["wcol-host/alloc-track-native"]
 gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
 # reducer server, built for musl without the default features, leaves it off, as it does mimalloc.
@@ -62,6 +61,10 @@ csv = ["wcol-exec/csv", "wcol-plan/csv"]
 native = ["csv", "zstd", "dep:mimalloc", "wcol-host/native"]
 # The `wcol` command's files in S3 and at URLs, with an HTTP client and TLS.
 remote = ["native", "dep:wcol-remote"]
+# The rest are for WCOL's own programs and tests, and give a program that embeds it nothing.
+#
+# An allocator for the whole process that counts what each task holds.
+alloc-track-native = ["wcol-host/alloc-track-native"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 # Iceberg tables in a job: `wcol-server` reads them, the `wcol` command does not; the tests turn it on.
@@ -210,3 +213,5 @@ required-features = ["native"]
 
 [package.metadata.docs.rs]
 features = ["gzip"]
+# The names are the same on every system, and C is not built for the others there.
+targets = ["x86_64-unknown-linux-gnu"]

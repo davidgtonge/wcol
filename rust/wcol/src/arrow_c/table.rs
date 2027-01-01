@@ -13,6 +13,7 @@ use super::types::{column, Column, Layout};
 use super::{ArrowArray, ArrowArrayStream, ArrowSchema};
 
 /// An Arrow stream's batches, held as a table ([`Tables::with_arrow`](crate::query::Tables)).
+#[derive(Debug)]
 pub struct ArrowTable {
     columns: Vec<Column>,
     chunks: Vec<ArrowArray>,
@@ -123,6 +124,7 @@ impl ArrowTable {
         Ok(())
     }
 
+    /// How many rows it holds.
     pub fn rows(&self) -> u64 {
         self.chunks.iter().map(|chunk| chunk.length as u64).sum()
     }

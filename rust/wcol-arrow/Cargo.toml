@@ -36,3 +36,6 @@ alloc-track-native = ["wcol/alloc-track-native"]
 [[test]]
 name = "record_batch_memory"
 required-features = ["alloc-track-native"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]

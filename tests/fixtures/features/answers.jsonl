@@ -1098,6 +1098,15 @@
 {"id":"EA15","error":"Binder Error: Referenced column \"nope\" not found in FROM clause!"}
 {"id":"EA16","rows":[["full"]]}
 {"id":"EA17","rows":[[40,0,40]]}
+{"id":"EV1","ordered":true,"rows":[[0,7,0],[1,7,1],[2,7,1],[3,7,1],[4,6,0]]}
+{"id":"EV2","ordered":true,"rows":[[1,0,1],[2,0,1],[3,0,1],[4,0,1],[5,0,1],[6,1,0],[7,0,1],[8,0,1]]}
+{"id":"EV3","ordered":true,"rows":[[1],[6]]}
+{"id":"EV4","ordered":true,"rows":[["a",2],["b",0],["c",1],[null,1]]}
+{"id":"EV5","rows":[[16,40]]}
+{"id":"EV6","ordered":true,"rows":[[1,"no"],[2,"no"],[3,"no"],[4,"no"],[5,"no"],[6,"yes"],[7,"no"],[8,"no"]]}
+{"id":"EV7","ordered":true,"rows":[[1],[2],[3],[7],[8],[0],[4],[5],[6]]}
+{"id":"EV8","ordered":true,"rows":[[0,0],[1,1],[2,1],[3,1],[4,0],[5,0],[6,0],[7,1],[8,1]]}
+{"id":"EV9","ordered":true,"rows":[[0,0],[1,1],[2,1],[3,1],[4,0],[5,0],[6,0],[7,1],[8,1]]}
 {"id":"EA18","rows":[[38,0],[39,0]]}
 {"id":"EA19","rows":[[1,40]]}
 {"id":"EA20","rows":[[7]]}
@@ -1846,6 +1855,25 @@
 {"id":"F497","ordered":true,"rows":[[1,0],[2,0],[3,0],[5,1]]}
 {"id":"F498","ordered":true,"rows":[[1,1,0],[3,1,0],[4,1,0],[6,1,0],[7,1,0],[8,1,0]]}
 {"id":"F499","ordered":true,"rows":[[1],[3],[4],[6],[7],[8]]}
+{"id":"F500","ordered":true,"rows":[[1]]}
+{"id":"F501","ordered":true,"rows":[[2],[5],[6]]}
+{"id":"F502","ordered":true,"rows":[[1],[4],[5],[6],[7]]}
+{"id":"F503","rows":[[500000,500000,500000]]}
+{"id":"F504","rows":[[0,0,485939]]}
+{"id":"F505","rows":[[500000,508,508]]}
+{"id":"F506","ordered":true,"rows":[[1],[3],[5],[8]]}
+{"id":"F507","ordered":true,"rows":[[1],[2]]}
+{"id":"F508","ordered":true,"rows":[[1]]}
+{"id":"F509","ordered":true,"rows":[[1],[8]]}
+{"id":"E900","ordered":true,"rows":[[1,1,0,0,null],[2,0,1,0,null],[3,null,null,null,null],[4,null,null,null,null],[5,0,1,0,null],[6,0,1,0,null],[7,null,null,null,null],[8,0,0,0,null]]}
+{"id":"E901","ordered":true,"rows":[[1,1,0,1,1,1],[2,1,0,1,1,1],[3,null,null,null,null,null],[4,1,0,1,1,1],[5,0,0,1,0,0],[6,1,0,1,1,1],[7,1,0,1,1,1],[8,1,0,1,1,1]]}
+{"id":"E902","ordered":true,"rows":[[2,46065,6,0],[3,8215,2,0],[4,4546,0,null],[9,1652,0,null],[13,1388,0,null],[14,724,0,null],[1,200,0,null],[123,181,0,null],[89,127,0,null],[12,74,0,null],[7,67,0,null],[197,65,0,null],[116,46,0,null],[67,39,0,null],[54,26,0,null],[95,22,0,null],[22,16,0,null],[112,16,0,null],[122,12,0,null],[110,11,0,null],[124,11,0,null],[76,10,0,null],[15,6,0,null],[72,6,0,null],[147,6,0,null],[17,2,0,null],[65,2,0,null],[73,2,0,null]]}
+{"id":"E903","ordered":true,"rows":[["a","apple",3],["c","apple",1]]}
+{"id":"G900","ordered":true,"rows":[[0,3],[1,2],[null,3]]}
+{"id":"S900","ordered":true,"rows":[["first",19994],["longer",50],["other",3935],["repeat",39527],["shorter",31]]}
+{"id":"S901","ordered":true,"rows":[[2,"Banana","apple"],[6,"apple",""],[7,"Äpfel","apple"],[8,"naïve café","Äpfel"]]}
+{"id":"S902","ordered":true,"rows":[[1,1],[1,8],[6,1],[6,8]]}
+{"id":"S903","rows":[[2,"https://produkty%2Fproduct_name=Длинны мультфильмы он смотреть онлайн бесплатно"]]}
 {"id":"F499b","ordered":true,"rows":[[1,1,0],[2,0,0],[3,1,1],[4,1,0],[5,0,0],[6,1,0],[7,1,0],[8,1,0]]}
 {"id":"F499c","ordered":true,"rows":[[2],[5],[7]]}
 {"id":"F499d","rows":[[40]]}

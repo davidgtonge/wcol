@@ -1,4 +1,5 @@
-//! A query's files in S3 and at URLs (`docs/command.md`, "Files in S3 and at URLs"), read through
+//! A query's files in S3 and at URLs
+//! ([as the command reads them](https://github.com/davidgtonge/wcol/blob/main/docs/command.md#files-in-s3-and-at-urls)), read through
 //! `wcol-remote`. For the `wcol` command and server, where who runs them names the files, and for a
 //! program that asks for S3: it may be given names by others, and this process has credentials and
 //! reaches servers that they may not.
@@ -61,6 +62,7 @@ impl Default for Stores {
 impl Stores {
     /// Those of a host that caches what it reads, `at_once` requests of each in flight: no file
     /// keeps its end, as the cache has a small one whole from the first read of it.
+    #[doc(hidden)]
     pub fn new(at_once: usize) -> Self {
         Self {
             at_once,

@@ -38,7 +38,7 @@ impl From<Arc<AtomicBool>> for Until {
 pub enum Until {
     /// To its end.
     Never,
-    /// Until this is set.
+    /// Until this is set: made of the flag that stops a query by [`Until::from`].
     Set(IsSet),
 }
 

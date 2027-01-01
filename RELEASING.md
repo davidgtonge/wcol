@@ -83,6 +83,10 @@ crates.io takes a crate's first version only with a token, not from a workflow.
 7. Set the repository variable `CRATES_PUBLISH` to `on`.
 8. Say in `docs/arrow.md` and `docs/datafusion.md` that the crates are on crates.io, and under which names.
 
+A crate that one of the twelve is built on later has to go there first in the same way, before the release that needs it: with a token, and then its trusted publisher.
+
+If the first time went wrong, a crate can be deleted on its page under Settings for 72 hours, those built on others first.
+
 ### Each time after
 
 ```bash

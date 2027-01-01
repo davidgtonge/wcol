@@ -60,12 +60,12 @@ Runs:
 - `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is a NULL of its column's type, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` of a query of any shape that reads nothing of the outer row, wherever a condition or a value may be.
-- `[NOT] EXISTS` in `WHERE` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
+- `[NOT] EXISTS` that depends on the outer row by equalities, wherever a condition or a value may be: in `SELECT`, in `CASE`, inside an `OR`. In `WHERE`, outside an `OR`, by inequalities beside them too; and `EXISTS` there by one inequality alone.
 
 Refused:
 
 - `ANY`, `ALL` and `(a, b) IN (SELECT …)`.
-- An `EXISTS` or `IN` that depends on the outer row, inside an `OR` or in `SELECT`.
+- An `IN` that depends on the outer row, inside an `OR` or in `SELECT`.
 - An `EXISTS` that depends on the outer row, of an aggregate or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
 - A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
@@ -146,7 +146,7 @@ Runs:
 - `REGEXP_EXTRACT(x, pattern, group, options)` is what a group of the first match holds, by its number, or the whole match without one. It is `''` where nothing matches. A list of names for the groups is not supported.
 - `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
 - `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` and `DATE_SUB` ([Column types](#column-types)).
-- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
+- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`. `LIKE`'s pattern may be of each row's own, a column or an expression: `Title LIKE '%' || SearchPhrase || '%'`.
 
 Refused:
 
@@ -156,7 +156,8 @@ Refused:
 - `CAST` to `DOUBLE` of a key that is text, or of a text's `MIN` or `MAX`. Write `TRY_CAST`, which runs.
 - Casts of a float, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast and casts of a text to `BOOLEAN` or `DECIMAL`.
 - `CASE x WHEN` where `x` holds a subquery.
-- `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
+- `\B` and `\p` in a regular expression.
+- A pattern of each row's own but `LIKE`'s: `ILIKE`, `GLOB`, `LIKE … ESCAPE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH` and a regular expression need one the query writes. `x LIKE y || '%'` can stand in for `STARTS_WITH(x, y)` where `y` has no `%` or `_`.
 - `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT_ALL` and `HASH`.
 
 ## Column types

@@ -19,7 +19,7 @@ use crate::tasks::scan::timings::Timings;
 use crate::transport::spill::{Grant, GrowPlan, Room};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::{emptied_views, mask, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
+use wcol_data::{emptied_views, mask, SelectionMask, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use combine::CombineOutput;
@@ -656,52 +656,40 @@ impl RowOutput {
         };
         let selected = first.as_deref().or(selected);
         let mut columns = emptied_views(mem::take(&mut self.views));
+        let sink = &mut self.sink;
         let offered =
             self.columns
                 .select(batch, &mut columns)
                 .and_then(|view| match &mut self.kept {
-                    Kept::Top(op) => op
-                        .push_batch(&view, selected, room, from)
-                        .map(|offered| (offered, None)),
+                    Kept::Top(op) => op.push_batch(&view, selected, room, from),
                     kept => match view.text_bytes(selected).saturating_mul(copies) {
-                        bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
+                        bytes if bytes > room => Ok(Offered::Needs { bytes, row: 0 }),
                         _ => {
                             let first = kept.first_rows(&view, selected)?;
                             let first = first.as_ref().and_then(SelectionMask::words);
-                            let rows = OwnedWcolBatch::from_view(&view, first.or(selected))?;
-                            Ok((Offered::All, Some(rows)))
+                            let sent = sink.push_selected(&view, first.or(selected))?;
+                            if let Kept::Any(left) = kept {
+                                *left -= sent as u64;
+                            }
+                            Ok(Offered::All)
                         }
                     },
                 });
         self.views = emptied_views(columns);
-        let (offered, copied) = offered?;
-        if let Offered::Needs { bytes, row } = offered {
+        if let Offered::Needs { bytes, row } = offered? {
             self.room.ask(bytes);
             self.stopped = Some(row);
         }
-        let Some(rows) = copied else {
-            return Ok(());
-        };
-        if let Kept::Any(left) = &mut self.kept {
-            *left -= rows.row_count() as u64;
-        }
-        self.send(rows)
+        Ok(())
     }
 
     /// The top-k's rows, if any, then the end of every stream.
     fn end(&mut self) -> WcolResult<()> {
         if let Kept::Top(top_k) = &mut self.kept {
-            if let Some(batch) = top_k.finish()? {
-                self.send(batch)?;
+            if let Some(batch) = top_k.finish()?.filter(|batch| batch.row_count() > 0) {
+                self.sink.push(batch)?;
             }
         }
         self.sink.end()
-    }
-
-    fn send(&mut self, batch: OwnedWcolBatch) -> WcolResult<()> {
-        if batch.row_count() == 0 {
-            return Ok(());
-        }
-        self.sink.push(batch)
     }
 }

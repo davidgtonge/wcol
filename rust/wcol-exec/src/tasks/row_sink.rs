@@ -14,8 +14,7 @@ use crate::tasks::finalise::json::JsonSink;
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
-use wcol_data::OwnedWcolBatch;
-use wcol_data::{RowBatchWcsEgress, SendDictionaries};
+use wcol_data::{mask, OwnedWcolBatch, RowBatchWcsEgress, SendDictionaries, WcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 use crate::tasks::output::combine::{route, RowHashes};
@@ -224,8 +223,8 @@ impl RowSink {
 
     /// How many times over a batch pushed may hold its text at once
     /// ([`wcol_data::WcolBatch::text_bytes`]): the batch, its dictionary ids sent as plain values
-    /// or not; the batch and its ranges' parts as it splits; and the batch and its rows held
-    /// for Parquet, five times over as they are written ([`parquet_sink_bytes`]).
+    /// or not, or its parts by hash; the batch and its ranges' parts as it splits; and the batch
+    /// and its rows held for Parquet, five times over as they are written ([`parquet_sink_bytes`]).
     pub(crate) fn text_copies(&self) -> usize {
         match self {
             Self::Coordinator(_) => 1,
@@ -233,11 +232,28 @@ impl RowSink {
             Self::Resident(_) => 1,
             #[cfg(feature = "coordinator")]
             Self::Json(_) => 1,
+            Self::Hash { .. } => 1,
             Self::Ranges { .. } => 2,
-            // And its keys written to hash them.
-            Self::Hash { .. } => 3,
             Self::Parquet { .. } => 6,
         }
+    }
+
+    /// Push the rows of a lent `view` that `selected` keeps (mask words; all without), and say
+    /// how many. Rows split by hash are copied once, each to its part's batch.
+    pub(crate) fn push_selected(
+        &mut self,
+        view: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<usize> {
+        if let Self::Hash { hashes, ports } = self {
+            return push_by_hash(hashes, ports, view, selected);
+        }
+        let batch = OwnedWcolBatch::from_view(view, selected)?;
+        let rows = batch.row_count();
+        if rows > 0 {
+            self.push(batch)?;
+        }
+        Ok(rows)
     }
 
     pub(crate) fn push(&mut self, batch: OwnedWcolBatch) -> WcolResult<()> {
@@ -245,8 +261,8 @@ impl RowSink {
             Self::Coordinator(egress) => egress.push_batch(batch),
             Self::Ranges { plan, ports } => push_parts(ports, split_owned_batch(plan, batch)?),
             Self::Hash { hashes, ports } => {
-                let parts = split_by_hash(hashes, ports.len(), &batch)?;
-                push_parts(ports, parts)
+                let mut columns = Vec::new();
+                push_by_hash(hashes, ports, &batch.view_with(&mut columns), None).map(drop)
             }
             Self::Parquet { file, pieces, .. } => {
                 file.push_rows(&batch)?;
@@ -353,30 +369,39 @@ fn push_parts(ports: &mut [PartPort], parts: Vec<OwnedWcolBatch>) -> WcolResult<
     Ok(())
 }
 
-/// `batch`'s rows split over `partitions` by their keys' hashes: one batch each.
-fn split_by_hash(
+/// Send the rows of `view` that `selected` keeps (mask words; all without), each on the port its
+/// keys' hash routes to, and say how many they are.
+fn push_by_hash(
     hashes: &mut RowHashes,
-    partitions: usize,
-    batch: &OwnedWcolBatch,
-) -> WcolResult<Vec<OwnedWcolBatch>> {
-    // Each list has room for just its rows, as the floor counts them (`split_bytes`).
-    let rows: Vec<u32> = (0..batch.row_count() as u32).collect();
+    ports: &mut [PartPort],
+    view: &WcolBatch<'_>,
+    selected: Option<&[u32]>,
+) -> WcolResult<usize> {
+    let rows: Vec<u32> = match selected {
+        Some(words) => {
+            let mut rows = Vec::with_capacity(mask::count(words) as usize);
+            mask::for_each_set(words, |row| rows.push(row as u32));
+            rows
+        }
+        None => (0..view.row_count as u32).collect(),
+    };
     if rows.is_empty() {
-        return split_rows(batch, vec![Vec::new(); partitions]);
+        return Ok(0);
     }
-    let mut columns = Vec::new();
-    let view = batch.view_with(&mut columns);
-    let hashes = hashes.hash(&view, &rows)?;
-    let part = |hash: u64| route(hash, partitions as u32) as usize;
-    let mut sizes = vec![0; partitions];
+    let hashes = hashes.hash(view, &rows)?;
+    let partitions = ports.len() as u32;
+    let part = |hash: u64| route(hash, partitions) as usize;
+    // Each list has room for just its rows, as the task's floor counts them.
+    let mut sizes = vec![0; ports.len()];
     for &hash in hashes {
         sizes[part(hash)] += 1;
     }
-    let mut staging: Vec<Vec<usize>> = sizes.into_iter().map(Vec::with_capacity).collect();
+    let mut parts: Vec<Vec<usize>> = sizes.into_iter().map(Vec::with_capacity).collect();
     for (&row, &hash) in rows.iter().zip(hashes) {
-        staging[part(hash)].push(row as usize);
+        parts[part(hash)].push(row as usize);
     }
-    split_rows(batch, staging)
+    push_parts(ports, split_rows(view, parts)?)?;
+    Ok(rows.len())
 }
 
 #[cfg(feature = "kmeans")]

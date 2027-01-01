@@ -53,16 +53,6 @@ function released(folder: string, manifest: string, version: string): string {
   return folder === "wcol-datafusion" ? replaced(made, "\n[workspace]\n", "\n") : made;
 }
 
-const internalReadme = (folder: string): string => `# ${folder}
-
-A part of [WCOL](https://wcol.dev), a query engine. It is on crates.io only because other crates of
-WCOL's are built on it: **it promises nothing**, and any release may change or remove all that is in
-it. Programs use one of these:
-
-- [\`wcol-datafusion\`](https://crates.io/crates/wcol-datafusion) makes DataFusion's queries faster.
-- [\`${MAIN}\`](https://crates.io/crates/${MAIN}) is the engine by itself.
-`;
-
 function stage(version: string): void {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`not a version: ${version}`);
   for (const folder of folders) {
@@ -71,7 +61,6 @@ function stage(version: string): void {
     fs.writeFileSync(manifestOf(folder), isPublished ? released(folder, named, version) : named);
     if (!isPublished) continue;
     fs.copyFileSync(path.join(root, "LICENSE"), path.join(rust, folder, "LICENSE"));
-    if (!PUBLIC.has(folder)) fs.writeFileSync(path.join(rust, folder, "README.md"), internalReadme(folder));
   }
   const workspace = path.join(rust, "Cargo.toml");
   fs.writeFileSync(workspace, replaced(read(workspace), "members = [\n", 'members = [\n  "wcol-datafusion",\n'));

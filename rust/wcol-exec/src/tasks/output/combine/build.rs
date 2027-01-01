@@ -397,6 +397,34 @@ fn fold_words(folds: &mut [Fold], words: &[u64]) {
     }
 }
 
+/// Fold the keys of the rows `s.heads` as [`write_keys`] does, writing none of them.
+pub(super) fn fold_keys(
+    schema: &Schema,
+    columns: Columns<'_, '_>,
+    s: Scratch<'_>,
+) -> Result<(), Fault> {
+    s.folds.fill(Fold::START);
+    let (strings, floats) = (schema.string_keys(), schema.float_keys());
+    for (_, parts) in schema.segments() {
+        if parts.is_empty() {
+            continue;
+        }
+        mask_words(columns, parts.clone(), s.heads, s.words);
+        fold_words(s.folds, s.words);
+        for p in parts.clone().filter(|&p| strings >> p & 1 == 0) {
+            let float = floats >> p & 1 == 1;
+            gather(columns.key(p), p, float, TextKeys::Stored, s.heads, s.words)?;
+            fold_words(s.folds, s.words);
+        }
+        for p in parts.filter(|&p| strings >> p & 1 == 1) {
+            for_each_text(columns.key(p), p, s.heads, |k, text| {
+                s.folds[k] = s.folds[k].string(text);
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Write each new key's value of text part `p`, held by `column`, where `at` points in its key:
 /// its length, then its bytes, a NULL's none. Each value is folded into its key's hash, and
 /// `at` moved past it.
@@ -408,6 +436,27 @@ fn put_texts(
     at: &mut [u32],
     keys: &mut [u8],
 ) -> Result<(), Fault> {
+    for_each_text(column, p, heads, |k, text| {
+        let start = at[k] as usize;
+        // A value is within a frame payload, so its length fits a `u32`.
+        let len = text.len() as u32;
+        keys[start..start + 4].copy_from_slice(&len.to_be_bytes());
+        keys[start + 4..][..text.len()].copy_from_slice(text);
+        folds[k] = folds[k].string(text);
+        at[k] += 4 + len;
+    })
+}
+
+/// Give `each` the value of text part `p`, held by `column`, of each of `heads`' rows, and its
+/// place among them: a NULL's is empty.
+#[inline]
+fn for_each_text(
+    column: &WcolColumn<'_>,
+    p: usize,
+    heads: &[u32],
+    mut each: impl FnMut(usize, &[u8]),
+) -> Result<(), Fault> {
+    let rows = heads.iter().map(|&row| row as usize).enumerate();
     match *column {
         WcolColumn::Utf8 {
             offsets,
@@ -415,9 +464,9 @@ fn put_texts(
             bytes,
             present,
             ..
-        } => put_each(heads, folds, at, keys, |r| match present[r] {
-            0 => &[],
-            _ => utf8_span(offsets, lengths, bytes, r),
+        } => rows.for_each(|(k, r)| match present[r] {
+            0 => each(k, &[]),
+            _ => each(k, utf8_span(offsets, lengths, bytes, r)),
         }),
         WcolColumn::DictId {
             ids,
@@ -426,35 +475,17 @@ fn put_texts(
             ..
         } if dictionary.as_entries().kind() == EntryKind::Bytes => {
             let entries = dictionary.as_entries();
-            put_each(heads, folds, at, keys, |r| match present[r] {
-                0 => &[],
-                _ => entries
-                    .bytes(ids[r] as usize)
-                    .unwrap_or_else(|| no_entry(ids[r])),
+            rows.for_each(|(k, r)| match present[r] {
+                0 => each(k, &[]),
+                _ => each(
+                    k,
+                    (entries.bytes(ids[r] as usize)).unwrap_or_else(|| no_entry(ids[r])),
+                ),
             })
         }
         _ => return Err(Fault::Type(p)),
     }
     Ok(())
-}
-
-#[inline]
-fn put_each<'t>(
-    heads: &[u32],
-    folds: &mut [Fold],
-    at: &mut [u32],
-    keys: &mut [u8],
-    text: impl Fn(usize) -> &'t [u8],
-) {
-    for ((&row, fold), at) in heads.iter().zip(folds).zip(at) {
-        let (text, start) = (text(row as usize), *at as usize);
-        // A value is within a frame payload, so its length fits a `u32`.
-        let len = text.len() as u32;
-        keys[start..start + 4].copy_from_slice(&len.to_be_bytes());
-        keys[start + 4..][..text.len()].copy_from_slice(text);
-        *fold = fold.string(text);
-        *at += 4 + len;
-    }
 }
 
 /// Write into `words` the word of key part `p`, held by `column`, of each of `heads`' rows.

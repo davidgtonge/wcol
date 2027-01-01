@@ -5,6 +5,8 @@ import { hostsPage } from "./hosts.ts";
 import { parquetPage } from "./parquet.ts";
 import { planPage } from "./plan.ts";
 import type { Recorded } from "./record.ts";
+import { THREAD_RUN } from "./threads-run.ts";
+import { threadsPage } from "./threads.ts";
 
 type Walkthrough = { readonly route: string; readonly title: string; readonly about: string; readonly body: (recorded: Recorded) => string };
 
@@ -13,6 +15,7 @@ const WALKTHROUGHS: readonly Walkthrough[] = [
   { route: "/how-it-works/parquet/", title: "Inside a Parquet file", about: "read a small one byte by byte.", body: ({ small }) => parquetPage(small) },
   { route: "/how-it-works/group-by/", title: "Following a GROUP BY", about: "watch counts go from the scans to the answer.", body: ({ groupBy }) => groupByPage(groupBy) },
   { route: "/how-it-works/hosts/", title: "What a task asks of its host", about: "step through a run that has too little memory.", body: ({ trace }) => hostsPage(trace) },
+  { route: "/how-it-works/threads/", title: "How threads share the tasks", about: "follow a run on four threads, turn by turn.", body: () => threadsPage(THREAD_RUN) },
 ];
 
 /** For the page above them. */

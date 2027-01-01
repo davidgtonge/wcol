@@ -1,7 +1,8 @@
-//! An EXISTS that reads nothing of the query around it, as a value ([`exists_alone`]).
-//! EXISTS and IN in a WHERE, fused with the query that reads them or with the grouped query it
-//! reads ([`semi_join`]), or an EXISTS as IN of the keys its rows have ([`exists_to_in`]); and a
-//! nested query split on what its WHERE reads of the query around it ([`correlate`]).
+//! An EXISTS that is a value, or reads nothing of the query around it, as one
+//! ([`exists_values`]). EXISTS and IN in a WHERE, fused with the query that reads them or with the
+//! grouped query it reads ([`semi_join`]), or an EXISTS as IN of the keys its rows have
+//! ([`exists_to_in`]); and a nested query split on what its WHERE reads of the query around it
+//! ([`correlate`]).
 
 use super::fuse::{conjunction, conjuncts, fuse, of_keys, Branch, Keep, Nulls};
 use super::inline::grouped;
@@ -11,27 +12,54 @@ use super::unnest::{
     branch_read, branch_through, column_of, covers, derived, nests, output_expr, reads, resolve,
     Ctes,
 };
-use super::walk::{exprs_mut, visit_mut, visit_queries};
+use super::walk::{children_mut, exprs_mut, visit_queries};
 use super::{
     AggFn, Expr, Ident, PlanError, Query, SelectItem, Source, Subquery, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
-/// Each `EXISTS (inner)` in `query`, or in one nested in it, whose `inner` reads nothing of the
-/// queries around it, as `(SELECT 1 FROM (inner) LIMIT 1) IS NOT NULL`, one value for every row.
-pub(super) fn exists_alone(query: &mut Written<'_>) {
+/// Each `EXISTS (inner)` in `query`, or in one nested in it, as a value, but for a conjunct of a
+/// WHERE or HAVING that reads the row it tests, which a join runs.
+pub(super) fn exists_values(query: &mut Written<'_>) -> Result<(), PlanError> {
+    let mut made = Ok(());
     visit_queries(query, &mut |query| {
-        for expr in exprs_mut(query) {
-            visit_mut(expr, &mut |expr| {
-                if let Expr::Exists { query, negated } = expr {
-                    if !names_outer(&query.query, &[]) {
-                        *expr = is_there(&query.query, *negated);
-                    }
-                }
-                true
-            });
+        if made.is_ok() {
+            made = values_of(query);
         }
     });
+    made
+}
+
+/// [`exists_values`] of `query`'s own clauses.
+fn values_of(query: &mut Written<'_>) -> Result<(), PlanError> {
+    let mut tests = [query.where_.take(), query.having.take()];
+    (tests.iter_mut().flatten()).try_for_each(|test| values_in(test, true))?;
+    (exprs_mut(query).into_iter()).try_for_each(|expr| values_in(expr, false))?;
+    [query.where_, query.having] = tests;
+    Ok(())
+}
+
+/// Each EXISTS in `expr`, its nested queries aside, as a value: one for every row where its query
+/// reads nothing of the queries around it ([`is_there`]), else whether that has more rows than 0,
+/// counted for each row. Of `expr`, a conjunct that is one of the latter stays if `joined`.
+fn values_in(expr: &mut Expr<'_>, joined: bool) -> Result<(), PlanError> {
+    match expr {
+        Expr::And(left, right) if joined => {
+            values_in(left, joined)?;
+            return values_in(right, joined);
+        }
+        Expr::Exists { query, negated } => {
+            let (rows, negated) = (&query.query, *negated);
+            if !names_outer(rows, &[]) {
+                *expr = is_there(rows, negated);
+            } else if !joined {
+                *expr = counted(rows, negated)?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    (children_mut(expr).into_iter()).try_for_each(|child| values_in(child, false))
 }
 
 /// Whether `rows` has a row, or if `negated` whether it has none.
@@ -42,6 +70,25 @@ fn is_there<'a>(rows: &Written<'a>, negated: bool) -> Expr<'a> {
         left: Box::new(Expr::Subquery(Subquery::made(first))),
         negated: !negated,
     }
+}
+
+/// Whether `rows`, which read the row of the query around them, are more than 0, or if `negated`
+/// 0.
+fn counted<'a>(rows: &Written<'a>, negated: bool) -> Result<Expr<'a>, PlanError> {
+    check_kept(rows)?;
+    let count = Written {
+        select: vec![SelectItem {
+            expr: Expr::aggregate(AggFn::Count, Expr::Star),
+            alias: None,
+        }],
+        ..rows.clone()
+    };
+    let op = match negated {
+        true => CmpOp::Eq,
+        false => CmpOp::Gt,
+    };
+    let count = Expr::Subquery(Subquery::made(count));
+    Ok(Expr::compare(op, count, Expr::Int(0)))
 }
 
 /// A conjunct of a WHERE that keeps the rows whose `columns` equal, in order, the `keys` of a
@@ -314,9 +361,15 @@ pub(super) fn outer_column<'a>(
     }
 }
 
-/// [`correlate`] of an EXISTS's query. A clause by which the query has other rows than those its
-/// WHERE keeps is refused.
+/// [`correlate`] of an EXISTS's query ([`check_kept`]).
 fn exists_on<'a>(inner: &Written<'a>, outer: Ident<'a>) -> Result<Correlated<'a>, PlanError> {
+    check_kept(inner)?;
+    Ok(correlate(inner, outer))
+}
+
+/// Refuses an EXISTS's query `inner` with a clause by which it has other rows than those its WHERE
+/// keeps.
+fn check_kept(inner: &Written<'_>) -> Result<(), PlanError> {
     if inner.distinct || grouped(inner) {
         return Err(PlanError::Unsupported(
             "an EXISTS of a query that groups or aggregates",
@@ -325,7 +378,7 @@ fn exists_on<'a>(inner: &Written<'a>, outer: Ident<'a>) -> Result<Correlated<'a>
     if inner.may_skip_all() {
         return Err(PlanError::Unsupported("an EXISTS with OFFSET or LIMIT 0"));
     }
-    Ok(correlate(inner, outer))
+    Ok(())
 }
 
 /// The grouped query an EXISTS's query keyed by `exprs` is: the one it reads, which selects

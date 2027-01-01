@@ -1,6 +1,6 @@
-# WCOL as an ADBC driver
+# The ADBC driver
 
-A prototype. It is not released, and its options and layout may change.
+**This is a prototype.** It is in no release, and its options and layout may change.
 
 [ADBC](https://arrow.apache.org/adbc/) is one interface to many databases, with Arrow for the answers. A program loads a database's driver, a shared library, and calls the same functions whatever the database. This driver runs WCOL inside the program: there is no server, and the database is a folder of Parquet files.
 
@@ -14,8 +14,9 @@ pip install adbc_driver_manager pyarrow
 python3 - <<'END'
 import adbc_driver_manager.dbapi as adbc
 wcol = "rust/target/release/libadbc_driver_wcol.so"  # .dylib on a Mac
-with adbc.connect(driver=wcol, db_kwargs={"uri": "data"}, autocommit=True) as db, db.cursor() as cursor:
-    print(cursor.execute("SELECT COUNT(*) FROM hits_subset_500k").fetchall())
+with adbc.connect(driver=wcol, db_kwargs={"uri": "data"}, autocommit=True) as db:
+    with db.cursor() as cursor:
+        print(cursor.execute("SELECT COUNT(*) FROM hits_subset_500k").fetchall())
 END
 ```
 

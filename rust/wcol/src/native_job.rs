@@ -37,6 +37,7 @@ use wcol_host::run_native::{
 };
 
 mod step_tables;
+mod trace;
 
 /// The stop of a run that nothing ends early.
 pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
@@ -95,6 +96,7 @@ impl<'a> Runner<'a> {
         tables: &StepTables,
         sink: impl FnMut(u32) -> WcolResult<W>,
     ) -> Result<NativeRun<W>, NativeError> {
+        let _trace = trace::Graph::of(exec);
         let sources: Vec<Source> = (self.sources.iter().copied())
             .chain(tables.sources())
             .collect();
@@ -474,7 +476,12 @@ fn run_each(
         } else {
             let rows = graph.take_root()?;
             match looked_up {
-                Some(of) => Kept::Lookup(Lookup::read(&rows, of)?.map(Arc::new)),
+                Some(of) => {
+                    let began = std::time::Instant::now();
+                    let made = Lookup::read(&rows, of)?.map(Arc::new);
+                    trace::trace!("   lookup of {} bytes of rows: {:?}, {:.1} ms", rows.len(), made, began.elapsed().as_secs_f64() * 1e3);
+                    Kept::Lookup(made)
+                }
                 None => {
                     tables.print(rows.len());
                     Kept::Bytes(rows)
@@ -483,7 +490,9 @@ fn run_each(
         });
         graphs.push(graph);
         let ran: Vec<_> = steps.iter().map(Kept::gave).collect();
+        let began = std::time::Instant::now();
         next = Some(plan(&ran, None)?);
+        trace::trace!("   planned in {:.1} ms", began.elapsed().as_secs_f64() * 1e3);
     }
 }
 

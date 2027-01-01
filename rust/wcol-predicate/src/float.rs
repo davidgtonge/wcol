@@ -56,6 +56,7 @@ fn literal_f64(value: &Literal) -> Option<f64> {
         Literal::Int(v) => Some(*v as f64),
         Literal::Float(bits) => Some(f64::from_bits(*bits)),
         Literal::Text(text) => float_text_literal(text),
+        Literal::Ints(_) => None,
     }
 }
 

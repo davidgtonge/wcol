@@ -250,6 +250,7 @@ impl<'a> Scope<'_, 'a> {
             Expr::Qualified { table, column } => return self.column(Some(*table), *column),
             Expr::Int(value) => literal(*value),
             Expr::Number(_) => Float64,
+            Expr::Ints(_) => Int64,
             Expr::Str(_) => Text,
             Expr::Binary { .. } => return self.arithmetic(expr),
             Expr::Compare { .. }

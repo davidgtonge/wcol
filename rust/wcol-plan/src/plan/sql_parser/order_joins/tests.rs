@@ -1,7 +1,8 @@
 use super::super::{arrange, parse_query, KeyKind, Names, TableShape};
 use super::*;
 
-/// TPC-H's shapes, the rows of scale 1, each key's values those of the table it numbers.
+/// TPC-H's shapes, the rows of scale 1, each key's values those of the table it numbers, and a key
+/// drawn at random in `lineitem`, `orders` and `part`.
 fn tables() -> Vec<TableShape<'static>> {
     let table = |name, rows, columns: &[(&'static str, u64)]| {
         let values: Vec<u64> = columns.iter().map(|(_, values)| *values).collect();
@@ -20,16 +21,30 @@ fn tables() -> Vec<TableShape<'static>> {
         table(
             "lineitem",
             6_000_000,
-            &[("lo", 6_000_000), ("ls", 10_000), ("lp", 300_000)],
+            &[
+                ("lo", 6_000_000),
+                ("ls", 10_000),
+                ("lp", 300_000),
+                ("lw", 1 << 62),
+            ],
         ),
         table(
             "orders",
             1_500_000,
-            &[("ok", 6_000_000), ("oc", 150_000), ("od", 2_400)],
+            &[
+                ("ok", 6_000_000),
+                ("oc", 150_000),
+                ("od", 2_400),
+                ("ow", 1 << 62),
+            ],
         ),
         table("customer", 150_000, &[("ck", 150_000), ("cn", 25)]),
         table("supplier", 10_000, &[("sk", 10_000), ("sn", 25)]),
-        table("part", 300_000, &[("pk", 300_000), ("pn", 290_000)]),
+        table(
+            "part",
+            300_000,
+            &[("pk", 300_000), ("pn", 290_000), ("pw", 1 << 62)],
+        ),
         table("nation", 25, &[("nk", 25), ("nr", 5)]),
         table("region", 5, &[("rk", 5), ("rname", 5)]),
     ]
@@ -163,7 +178,7 @@ fn every_predicate_is_kept_once() {
         }
     }
     assert_eq!(count(&query.from.source), 2);
-    assert_eq!(conjuncts(query.where_.unwrap()).len(), 3);
+    assert_eq!(asked(query).len(), 3);
 }
 
 /// Two tables, and an outer join's sides, stay as written.

@@ -676,9 +676,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
   has them, are already in `task_bytes`.
 - **The host reserves what no task owns,** with the floors (`Memory::host`, `host_bytes`):
-  each task's encoded program and scheduling state, and each edge's channels, about 0.3 MiB at
-  16 workers, and its I/O submission queue's places. Its queues carry only tasks' buffers: a
-  read lands in its scan's own, and a spill op goes from and to its reducer's own blocks.
+  each task's program and scheduling state, and each edge's channels, about 0.3 MiB at 16 workers,
+  its I/O submission queue's places, and the sets that scans test for, each once however many scans
+  share it (`set_bytes`): a scan opens from its program as planned, not from a copy of its bytes.
+  Its queues carry only tasks' buffers: a read lands in its scan's own, and a spill op goes from and
+  to its reducer's own blocks.
 - **A counted run checks every reservation.** Each task's heap is measured around its own
   calls (open, steps, completions), as edge buffers move between tasks in host code, and
   checked when it ends against what it held: its floor, its grants and the most temporary

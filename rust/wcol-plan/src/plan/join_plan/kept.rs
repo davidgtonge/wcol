@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::plan::physical_plan::IntRange;
 use crate::plan::sql_parser::FILTER_KEEPS;
 use wcol_parquet::Plan;
-use wcol_predicate::{CmpOp, Literal, Predicate};
+use wcol_predicate::{Bits, CmpOp, Literal, Predicate};
 
 /// The part of `files`' rows a conjunction keeps, its columns taken to be independent of each other.
 ///
@@ -54,13 +54,32 @@ pub(in crate::plan) fn known_part(filter: &[Predicate], files: &[(&str, &Plan)])
     known.then(|| kept_part(filter, files))
 }
 
+/// The integers a predicate lists.
+enum Listed {
+    Ascending(Vec<i64>),
+    Bits(Bits),
+}
+
+impl Listed {
+    /// How many of them lie within `low..=high`.
+    fn within(&self, (low, high): IntRange) -> usize {
+        match self {
+            Self::Ascending(values) => {
+                let below = values.partition_point(|&value| value < low);
+                values.partition_point(|&value| value <= high) - below
+            }
+            Self::Bits(bits) => bits.count_within(low, high),
+        }
+    }
+}
+
 /// What a conjunction tests, apart from any row group.
 #[derive(Default)]
 struct Tests {
     /// The run of integers its comparisons leave of each column.
     runs: BTreeMap<u32, IntRange>,
-    /// Each column it lists integers of, and those, ascending.
-    lists: Vec<(u32, Vec<i64>)>,
+    /// Each column it lists integers of, and those.
+    lists: Vec<(u32, Listed)>,
     /// Its other predicates that keep an unknown part.
     guessed: i32,
 }
@@ -90,11 +109,7 @@ impl Tests {
         let runs =
             (self.runs.iter()).map(|(&column, &run)| range(column).map(|all| run_part(run, all)));
         let lists = self.lists.iter().map(|(column, values)| {
-            range(*column).map(|all| {
-                let below = values.partition_point(|&value| value < all.0);
-                let within = values.partition_point(|&value| value <= all.1) - below;
-                (within as f64 / width(all)).min(1.0)
-            })
+            range(*column).map(|all| (values.within(all) as f64 / width(all)).min(1.0))
         });
         let known = runs.chain(lists).map(|part| part.unwrap_or(FILTER_KEEPS));
         known.product::<f64>() * FILTER_KEEPS.powi(self.guessed)
@@ -135,8 +150,8 @@ fn run(predicate: &Predicate) -> Option<(u32, IntRange)> {
     Some((column, run))
 }
 
-/// The column a predicate keeps listed integers of, and those, ascending.
-fn list(predicate: &Predicate) -> Option<(u32, Vec<i64>)> {
+/// The column a predicate keeps listed integers of, and those.
+fn list(predicate: &Predicate) -> Option<(u32, Listed)> {
     let Predicate::In {
         column,
         values,
@@ -145,13 +160,16 @@ fn list(predicate: &Predicate) -> Option<(u32, Vec<i64>)> {
     else {
         return None;
     };
+    if let [Literal::Ints(bits)] = &values[..] {
+        return Some((*column, Listed::Bits(bits.clone())));
+    }
     let integer = |value: &Literal| match value {
         Literal::Int(value) => Some(*value),
-        Literal::Float(_) | Literal::Text(_) => None,
+        Literal::Float(_) | Literal::Text(_) | Literal::Ints(_) => None,
     };
     let mut values: Vec<i64> = values.iter().map(integer).collect::<Option<_>>()?;
     values.sort_unstable();
-    Some((*column, values))
+    Some((*column, Listed::Ascending(values)))
 }
 
 /// Whether a predicate only leaves some values out, and so is taken to keep every row.

@@ -7,6 +7,7 @@ use super::Series;
 use std::borrow::Cow;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::KeyOrder;
+use wcol_predicate::Bits;
 
 /// A SELECT over `From`: what the query the planner plans reads ([`Reads`]), or a [`Scope`] in
 /// a query as written, which [`super::inline`] makes a query of one table or of an INNER JOIN.
@@ -435,6 +436,8 @@ pub enum Expr<'a> {
     Number(Number<'a>),
     /// A string literal's value: the SQL text's, unless a `''` in it is unescaped.
     Str(Cow<'a, str>),
+    /// The integers of a set a join implies ([`super::implied`]), all that its IN lists.
+    Ints(Bits),
 
     // Aggregates
     Agg {
@@ -721,9 +724,17 @@ pub enum FrameBound {
 pub struct Subquery<'a> {
     pub id: usize,
     pub query: Box<Written<'a>>,
-    /// Of a set a join implies ([`super::implied`]), whose rows the query would have without it:
-    /// the most values it is worth testing for.
-    pub most: Option<u64>,
+    /// Of a set a join implies ([`super::implied`]), whose rows the query would have without it.
+    pub most: Option<Box<MostValues>>,
+}
+
+/// The most values that a set is worth testing for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MostValues {
+    /// As bits, which cost little however many they are.
+    pub held: u64,
+    /// As a list.
+    pub listed: u64,
 }
 
 impl<'a> Subquery<'a> {

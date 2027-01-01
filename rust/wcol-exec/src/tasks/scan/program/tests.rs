@@ -7,7 +7,7 @@ use crate::program::types::{AggKind, KeyOrder, Rank, SortTarget, WindowFunction}
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::footer::PageRanges;
-use wcol_predicate::{CmpOp, Literal};
+use wcol_predicate::{Bits, CmpOp, Literal};
 
 const SIZED: ScannerSettings = ScannerSettings {
     page_bytes: 1 << 20,
@@ -213,8 +213,19 @@ fn every_output_round_trips() {
         partition_columns: vec![1],
     };
     let or = Predicate::Or(vec![vec![gt(0, 1)], vec![gt(2, 3), gt(0, 4)]]);
+    let set = |negated| Predicate::In {
+        column: 2,
+        values: vec![Literal::Ints(
+            Bits::of([-5, 90, 3].into_iter(), 16).unwrap(),
+        )],
+        negated,
+    };
     let programs = [
         program(vec![gt(0, 1)], count_by(2, 8)),
+        program(
+            vec![set(false), Predicate::Or(vec![vec![set(true)]])],
+            count_by(2, 8),
+        ),
         program(vec![gt(2, 0), or], count_by(0, 2)),
         program(Vec::new(), two),
         program(

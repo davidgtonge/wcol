@@ -18,6 +18,8 @@ use crate::tasks::reduce::ReduceTask;
 #[cfg(feature = "native")]
 use crate::tasks::scan::held::HeldTable;
 use crate::tasks::scan::program::decode_scan_program;
+#[cfg(feature = "native")]
+use crate::tasks::scan::program::ScanProgram;
 use crate::tasks::scan::task::ScanTask;
 use crate::transport::ports::{InPort, OutPort, Ports};
 use crate::transport::spill::RunParts;
@@ -106,17 +108,19 @@ impl Driver {
         })
     }
 
-    /// The scan `program` runs of `table`, a table in memory.
+    /// The scan `program` runs, of `table` if it reads one in memory.
     #[cfg(feature = "native")]
-    pub(super) fn open_held(
-        program: &[u8],
+    pub(super) fn open_scan(
+        program: &ScanProgram,
         ports: PoolPorts,
-        table: Arc<dyn HeldTable>,
+        table: Option<Arc<dyn HeldTable>>,
     ) -> WcolResult<Self> {
-        let (_, mut body) = plan_operator(program)?;
-        let program = decode_scan_program(&mut body)?;
-        let task = ScanTask::open_held(&program, ports.slots.output, table)?;
-        Self::scan(task, ports.outputs)
+        let slot_bytes = ports.slots.output;
+        let task = match table {
+            Some(table) => ScanTask::open_held(program, slot_bytes, table),
+            None => ScanTask::open(program, slot_bytes),
+        };
+        Self::scan(task?, ports.outputs)
     }
 
     fn scan(task: ScanTask, output_ports: u32) -> WcolResult<Self> {

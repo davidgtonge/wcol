@@ -449,9 +449,31 @@ fn large() -> String {
     format!("SELECT '{}' AS t FROM events", "x".repeat(14_000))
 }
 
+/// Have the system keep little of what comes to `client` before it is read. On some machines its
+/// buffers grow until they hold a whole [`large`] answer, which is then sent though nobody reads it.
+#[cfg(unix)]
+fn keep_little(client: &TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    let bytes: libc::c_int = 16 << 10;
+    // SAFETY: the socket is open as long as `client` is, and the call reads one `c_int` at `bytes`.
+    let set = unsafe {
+        libc::setsockopt(
+            client.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const bytes).cast(),
+            size_of_val(&bytes) as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
 /// `request`'s connection once its answer has begun, of which no more is read: its status.
 fn unread(address: &str, head: &str, body: &str) -> (TcpStream, String) {
     let mut client = TcpStream::connect(address.strip_prefix("http://").unwrap()).unwrap();
+    #[cfg(unix)]
+    keep_little(&client);
     let length = body.len();
     let head = format!("POST {head}\r\nHost: 127.0.0.1\r\nContent-Length: {length}");
     write!(client, "{head}\r\n\r\n{body}").unwrap();
@@ -1128,12 +1150,7 @@ fn athena_answers_where_nothing_may_be_written() {
 /// A query whose client has gone on to ask after it by our name, when it goes to Athena or stops.
 #[test]
 fn a_long_query_is_stopped_or_goes_on_in_athena() {
-    let served = || {
-        Arc::new(Served {
-            latency: Duration::from_millis(400),
-            ..warehouse()
-        })
-    };
+    let served = Arc::new(warehouse());
     let athena = Arc::new(fake_athena::Athena::default());
     let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&["1"])]);
     athena.answers.lock().unwrap().insert(SUM.into(), says);
@@ -1141,17 +1158,21 @@ fn a_long_query_is_stopped_or_goes_on_in_athena() {
         hold: Duration::from_millis(50),
         ..SETTINGS
     };
-    settings.time = Some(Duration::from_millis(200));
-    let address = start_beside(&served(), settings, Some(&athena));
+    let address = start_beside(&served, settings, Some(&athena));
 
+    // While the store says nothing, a query ends only by what is done to it.
+    let silent = served.failures.lock().unwrap();
     let stopped = begin(&address, SUM, "a");
     let (status, early) = call(&address, "GetQueryResults", named(&stopped));
     assert_eq!(status, 400, "{early}");
     assert_eq!(call(&address, "StopQueryExecution", named(&stopped)).0, 200);
     assert_eq!(finished(&address, &stopped)["Status"]["State"], "CANCELLED");
+    drop(silent);
 
     // Another server, whose cache has nothing of the first query's.
-    let address = start_beside(&served(), settings, Some(&athena));
+    settings.time = Some(Duration::from_millis(200));
+    let address = start_beside(&served, settings, Some(&athena));
+    let silent = served.failures.lock().unwrap();
     let id = begin(&address, SUM, "b");
     assert!(id.len() == 36, "{id}");
     let described = finished(&address, &id);
@@ -1160,6 +1181,7 @@ fn a_long_query_is_stopped_or_goes_on_in_athena() {
     let (_, answer) = call(&address, "GetQueryResults", named(&id));
     assert_eq!(cells(&answer), [["_col0"], ["1"]]);
     assert_eq!(athena.started.lock().unwrap().len(), 1);
+    drop(silent);
 }
 
 /// Of another dialect, or of a name that is another table in Athena, a query would have either's

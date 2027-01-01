@@ -121,6 +121,18 @@ fn a_set_of_keys_far_apart_has_more_to_spare() {
     }
 }
 
+/// TPC-H's query 9: the lines and the parts' suppliers are both of a part, which makes them one
+/// another's, so each is tested for the parts kept.
+#[test]
+fn a_set_is_tested_for_wherever_its_key_is_equated() {
+    let of = |column: &str| format!("{column} IN (SELECT part.pk FROM part WHERE part.pn = 3)");
+    implies(
+        "SELECT COUNT(*) FROM lineitem JOIN orders ON lo = ok JOIN part ON pk = lp \
+         WHERE pn = 3 AND lp = ow",
+        &[&of("lineitem.lp"), &of("orders.ow")],
+    );
+}
+
 /// TPC-H's query 8: of the lines of few parts, too few are left to read the orders for.
 #[test]
 fn a_set_spares_only_the_rows_that_cheaper_ones_keep() {
@@ -248,7 +260,7 @@ fn a_set_left_out_leaves_the_rest_as_it_was() {
 /// for it, though both queries read `lineitem`.
 #[test]
 fn a_values_rows_are_tested_for_the_keys_it_is_asked_of() {
-    let test = "lineitem.lp IN (SELECT \"#o2\".pk FROM part AS \"#o2\" WHERE \"#o2\".pn = 7)";
+    let test = "lineitem.lp IN (SELECT \"#o3\".pk FROM part AS \"#o3\" WHERE \"#o3\".pn = 7)";
     let average = "(SELECT AVG(ls) FROM lineitem WHERE lp = pk)";
     for from in [
         "lineitem JOIN part ON lp = pk WHERE pn = 7",
@@ -265,7 +277,7 @@ fn a_values_rows_are_tested_for_the_keys_it_is_asked_of() {
 /// TPC-H's query 20: what the outer query tests its key for, the inner's equal key is in too.
 #[test]
 fn a_values_rows_are_tested_for_the_set_its_key_is_in() {
-    let test = "lineitem.lp IN (SELECT \"#o1\".pk FROM part AS \"#o1\" WHERE \"#o1\".pn = 7)";
+    let test = "lineitem.lp IN (SELECT \"#o3\".pk FROM part AS \"#o3\" WHERE \"#o3\".pn = 7)";
     let of = |set: &str| {
         format!(
             "SELECT COUNT(*) FROM customer WHERE ck IN (SELECT pk FROM part WHERE {set}) \
@@ -301,18 +313,22 @@ fn a_value_gains_no_test_that_its_reader_does_not_make_of_every_row() {
 /// TPC-H's query 4: only the orders of its dates are looked for among the lines.
 #[test]
 fn an_exists_rows_are_tested_for_the_keys_it_is_asked_of() {
-    let test = "lineitem.lp IN (SELECT \"#o0\".pk FROM part AS \"#o0\" WHERE \"#o0\".pn = 7)";
+    let test = "lineitem.lp IN (SELECT \"#o1\".pk FROM part AS \"#o1\" WHERE \"#o1\".pn = 7)";
     let lines = "EXISTS (SELECT * FROM lineitem WHERE lp = pk AND ls < lo)";
     for sql in [
         format!("SELECT COUNT(*) FROM part WHERE pn = 7 AND {lines}"),
         format!("SELECT COUNT(*) FROM part WHERE pn = 7 AND NOT {lines}"),
         format!("SELECT COUNT(*) FROM part WHERE pn = 7 AND (pk = 1 OR {lines})"),
+        // Whatever else its rows are looked for by.
+        "SELECT COUNT(*) FROM part WHERE pn = 7 AND EXISTS \
+         (SELECT * FROM lineitem WHERE lp = pk AND ls <> pn)"
+            .into(),
     ] {
         implies_within(&sql, &[test]);
     }
     let day = "DATE '1993-07-01'";
     let test =
-        format!("lineitem.lp IN (SELECT \"#o0\".pk FROM part AS \"#o0\" WHERE \"#o0\".pn = {day})");
+        format!("lineitem.lp IN (SELECT \"#o1\".pk FROM part AS \"#o1\" WHERE \"#o1\".pn = {day})");
     let sql = format!("SELECT COUNT(*) FROM part WHERE pn = {day} AND {lines}");
     implies_within(&sql, &[&test]);
 }
@@ -322,9 +338,6 @@ fn an_exists_gains_no_test_that_would_drop_an_answer_or_a_fused_read() {
     for sql in [
         // A part that `pn = 7` drops may be asked for.
         "SELECT COUNT(*) FROM part WHERE pn = 7 OR EXISTS (SELECT * FROM lineitem WHERE lp = pk)",
-        // Its rows are looked for by more than their keys.
-        "SELECT COUNT(*) FROM part WHERE pn = 7 AND EXISTS \
-         (SELECT * FROM lineitem WHERE lp = pk AND ls <> pn)",
         // One read of the table finds both queries' rows.
         "SELECT COUNT(*) FROM lineitem AS a WHERE a.ls = 7 AND EXISTS \
          (SELECT * FROM lineitem AS b WHERE b.lp = a.lp AND b.lo = 1)",

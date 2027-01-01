@@ -6,17 +6,19 @@ use wcol_data::{OwnedWcolBatch, WcolBatch};
 
 use super::sending::Sift;
 use super::{JoinTask, Probing, Stage};
+use crate::tasks::join::chains::Starts;
+use crate::tasks::join::keys::Keys;
 use crate::tasks::join::program::{JoinKind, KeyPair, Side, Sides};
-use crate::tasks::join::table::{fitting, BuildTable, Keys};
+use crate::tasks::join::table::{fitting, BuildTable};
 use crate::tasks::output::combine::RowHashes;
 
-/// A probe batch being joined: each row's key and hash, which rows a pair has matched, and
-/// where the join of it stands.
+/// A probe batch being joined: each row's key, which rows a pair has matched, and where the join
+/// of it stands.
 pub(super) struct Probe {
     batch: OwnedWcolBatch,
     keys: Keys,
-    /// Each row's hash; `None` for a key that matches nothing.
-    hashes: Vec<Option<u64>>,
+    /// The rows that may match, and where each one's chain of build rows starts.
+    starts: Starts,
     matched: Vec<bool>,
     /// The pairs being joined, and how many of them are: a batch of them at a time.
     pairs: Pairs,
@@ -28,10 +30,11 @@ pub(super) struct Probe {
 /// What of a probe batch comes next.
 #[derive(Clone, Copy)]
 enum Phase {
-    /// The pairs of `row`, from chain position `at` on, or from its chain's start.
+    /// The pairs of the probe's start `start`, from build row `rest` on along its chain, or from
+    /// the chain's own start.
     Pairs {
-        row: usize,
-        at: Option<u32>,
+        start: usize,
+        rest: Option<u32>,
     },
     /// Every chain is walked: `row`, if no pair matched it, where the join keeps such rows.
     Unmatched {
@@ -50,15 +53,15 @@ struct Pairs {
 }
 
 impl Probe {
-    /// At most `most` pairs of equal keys of `kind`'s join, from `row`'s chain position `at` on,
-    /// and what comes after them. Where every pair is a match (`exact`, no residual), one is all
-    /// a SEMI or ANTI join needs of a row.
+    /// At most `most` pairs of equal keys of `kind`'s join, from `rest` of the chain of start
+    /// `start` on, and what comes after them. Where every pair is a match (`exact`, no residual),
+    /// one is all a SEMI or ANTI join needs of a row.
     fn pairs(
         &self,
         table: &BuildTable,
         kind: JoinKind,
         exact: bool,
-        (mut row, mut at): (usize, Option<u32>),
+        (mut start, mut rest): (usize, Option<u32>),
         most: usize,
     ) -> (Pairs, Phase) {
         let once = matches!(kind, JoinKind::Semi | JoinKind::Anti);
@@ -66,23 +69,24 @@ impl Probe {
             equal: true,
             ..Pairs::default()
         };
-        while row < self.hashes.len() && pairs.probe.len() < most {
-            let hash = self.hashes[row].filter(|_| !(once && self.matched[row]));
-            let next = hash.and_then(|hash| {
-                let from = at.unwrap_or_else(|| table.start(hash));
-                table.next_match(from, hash, self.keys.get(row))
-            });
-            if let Some((build, _)) = next {
+        while start < self.starts.rows.len() && pairs.probe.len() < most {
+            let row = self.starts.places[start] as usize;
+            let from = rest.unwrap_or(self.starts.rows[start]);
+            let found = match once && self.matched[row] {
+                true => None,
+                false => table.next_match(from, &self.keys, row),
+            };
+            if let Some(found) = &found {
                 pairs.probe.push(row);
-                pairs.build.push(build as usize);
+                pairs.build.push(found.row);
             }
-            match next {
-                Some((_, after)) if !(once && exact) => at = Some(after),
-                _ => (row, at) = (row + 1, None),
+            rest = found.and_then(|found| found.rest);
+            if rest.is_none() || (once && exact) {
+                (start, rest) = (start + 1, None);
             }
         }
         let phase = match kind {
-            _ if row < self.hashes.len() => Phase::Pairs { row, at },
+            _ if start < self.starts.rows.len() => Phase::Pairs { start, rest },
             JoinKind::Outer(Side::Probe) | JoinKind::Full | JoinKind::Anti => {
                 Phase::Unmatched { row: 0 }
             }
@@ -111,38 +115,33 @@ impl Probe {
 }
 
 impl Probe {
-    /// `batch` to probe by `key`: each row's key and its hash, of `row_hashes`, none for a key
-    /// that matches nothing. No probe for no rows.
+    /// `batch` to probe `table` by `key`, whose columns `hashes` hashes. No probe for no rows.
     pub(super) fn start(
+        table: &BuildTable,
         key: &[KeyPair],
-        row_hashes: &mut RowHashes,
+        hashes: &mut RowHashes,
         batch: OwnedWcolBatch,
     ) -> WcolResult<Option<Self>> {
         if batch.row_count() == 0 {
             return Ok(None);
         }
-        let (keys, hashes) = {
+        let keys = {
             let mut views = Vec::new();
             let view = batch.view_with(&mut views);
             let parts = key.iter().map(|pair| (pair.probe, pair.null_safe));
-            let keys = Keys::new(&view, parts)?;
-            let rows: Vec<u32> = (0..view.row_count as u32)
-                .filter(|&row| keys.present[row as usize])
-                .collect();
-            let mut hashes = vec![None; view.row_count];
-            for (&row, &hash) in rows.iter().zip(row_hashes.hash(&view, &rows)?) {
-                hashes[row as usize] = Some(hash);
-            }
-            (keys, hashes)
+            Keys::new(&view, parts, hashes)?
         };
         Ok(Some(Self {
             matched: vec![false; batch.row_count()],
             batch,
+            starts: table.starts(&keys),
             keys,
-            hashes,
             pairs: Pairs::default(),
             joined: 0,
-            phase: Phase::Pairs { row: 0, at: None },
+            phase: Phase::Pairs {
+                start: 0,
+                rest: None,
+            },
         }))
     }
 }
@@ -175,7 +174,9 @@ impl JoinTask {
         if probe.joined == probe.pairs.probe.len() {
             let exact = sending.residual.is_none();
             let (pairs, phase) = match probe.phase {
-                Phase::Pairs { row, at } => probe.pairs(table, kind, exact, (row, at), batch_rows),
+                Phase::Pairs { start, rest } => {
+                    probe.pairs(table, kind, exact, (start, rest), batch_rows)
+                }
                 Phase::Unmatched { row } => probe.unmatched(row, table.null_row(), batch_rows),
                 Phase::Done => {
                     *joining = None;

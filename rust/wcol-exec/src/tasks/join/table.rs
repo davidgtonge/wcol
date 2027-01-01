@@ -1,12 +1,10 @@
-//! A join task's build table: the build side's rows, held in one batch, and a chained hash table
-//! over their key. The rows are plain, but for texts of few values that only the output reads,
-//! which are ids of them ([`with_text_ids`]). Each row's key ([`Keys`]) and its aggregate key hash
-//! (the exchange's, so a row is in the table of the partition it was sent to) are kept beside a
-//! link to the row before it in its bucket. A probe walks its bucket's chain and emits every row
-//! of an equal key: a key of several build rows is no special case. After the build rows the table
-//! holds one row NULL in every column, in no chain: the build columns of a probe row with no match.
-//! It keeps which rows a pair has matched, for a join that keeps build rows of no
-//! match to send those once every probe row is joined.
+//! A join task's build table: the build side's rows, held in one batch, and the chains that find
+//! them by their key ([`Keys`], [`Chains`]). The rows are plain, but for texts of few values that
+//! only the output reads, which are ids of them ([`with_text_ids`]). A probe walks its key's chain
+//! and emits every row of an equal key: a key of several build rows is no special case. After the
+//! build rows the table holds one row NULL in every column, in no chain: the build columns of a
+//! probe row with no match. It keeps which rows a pair has matched, for a join that keeps build
+//! rows of no match to send those once every probe row is joined.
 
 use std::sync::Arc;
 
@@ -15,49 +13,39 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{DictEntries, OwnedColumn, OwnedData, OwnedWcolBatch, WcolBatch, WcolColumn};
 
+use super::chains::{self, Chains, Starts};
+use super::keys::Keys;
 use super::program::{KeyPair, Renamed};
 use crate::tasks::output::combine::RowHashes;
 
-/// The end of a chain.
-const NONE: u32 = u32::MAX;
-
-/// Rows hashed at once.
-const HASH_ROWS: usize = 4096;
-
-/// What the table holds a build row by besides its columns and its key's parts: its key's end,
-/// hash and chain link, up to two bucket heads, and whether it may match and a pair matched it.
-pub(crate) const TABLE_ROW_BYTES: usize = size_of::<usize>()
-    + size_of::<u64>()
-    + 2 * size_of::<u32>()
-    + size_of::<u32>()
-    + 2 * size_of::<bool>();
-
-/// What a key holds of each part besides a text's bytes: its NULL flag, and an integer or a
-/// text's length.
-pub(crate) const KEY_PART_BYTES: usize = 1 + size_of::<i64>();
+/// What the table holds a build row by besides its columns and its key ([`Keys::bytes_for`]): its
+/// chain, and whether a pair matched it.
+const TABLE_ROW_BYTES: usize = chains::ROW_BYTES + size_of::<bool>();
 
 pub(crate) struct BuildTable {
     rows: OwnedWcolBatch,
     keys: Keys,
-    hashes: Vec<u64>,
-    /// Each row's link to the row before it in its bucket.
-    next: Vec<u32>,
-    /// Each bucket's last row, by its hash's low bits.
-    heads: Vec<u32>,
+    chains: Chains,
     /// Whether a pair has matched each row: any probe batch's may.
     pub(crate) matched: Vec<bool>,
     /// The rows before it are matched, or taken as rows of no match ([`Self::take_unmatched`]).
     taken: usize,
 }
 
-/// A table numbers its rows in `u32`, with [`NONE`] for no row. More rows than that are valid
-/// data past a limit of WCOL's, so refused, not a bug.
+/// A build row of a probe row's key, and where the rest of its chain starts.
+pub(crate) struct Match {
+    pub(crate) row: usize,
+    pub(crate) rest: Option<u32>,
+}
+
+/// A table numbers no more rows than its chains do. More than that are valid data past a limit of
+/// WCOL's, so refused, not a bug.
 pub(super) fn check_rows(n: usize) -> WcolResult<()> {
-    match u32::try_from(n) {
-        Ok(n) if n < NONE => Ok(()),
-        _ => Err(WcolError::new(
+    match n <= chains::MOST_ROWS {
+        true => Ok(()),
+        false => Err(WcolError::new(
             ErrorClass::Refused,
-            "a join task's build rows past a u32's count",
+            "a join task's build rows past an i32's count",
         )),
     }
 }
@@ -73,44 +61,17 @@ impl BuildTable {
     ) -> WcolResult<Self> {
         let n = rows.row_count();
         check_rows(n)?;
-        // Each kept row's hash, a part at a time so that the hasher's buffer stays small, and
-        // no more at once than the table's own vectors.
-        let (keys, row_hashes) = {
+        let mut keys = {
             let mut views = Vec::new();
             let view = rows.view_with(&mut views);
-            let mut keys = Keys::new(&view, key.iter().map(|pair| (pair.build, pair.null_safe)))?;
-            // The NULL row pairs with probe rows of no match, never by its key.
-            keys.present[n - 1] = false;
-            let present = &keys.present;
-            let mut row_hashes = vec![0; n];
-            let mut kept = Vec::with_capacity(HASH_ROWS);
-            for start in (0..n).step_by(HASH_ROWS) {
-                kept.clear();
-                let part = (start..n.min(start + HASH_ROWS)).filter(|&row| present[row]);
-                kept.extend(part.map(|row| row as u32));
-                for (&row, &hash) in kept.iter().zip(hashes.hash(&view, &kept)?) {
-                    row_hashes[row as usize] = hash;
-                }
-            }
-            (keys, row_hashes)
+            Keys::new(&view, build_parts(key), hashes)?
         };
-        let mut heads = vec![NONE; n.next_power_of_two()];
-        let mut next = vec![NONE; n];
-        let mask = heads.len() - 1;
-        for (row, &hash) in row_hashes.iter().enumerate() {
-            if keys.present[row] {
-                let bucket = hash as usize & mask;
-                next[row] = heads[bucket];
-                heads[bucket] = row as u32;
-            }
-        }
-        let hashes = row_hashes;
+        // The NULL row pairs with probe rows of no match, never by its key.
+        keys.present[n - 1] = false;
         Ok(Self {
+            chains: Chains::new(&keys.words, &keys.present),
             rows,
             keys,
-            hashes,
-            next,
-            heads,
             matched: vec![false; n],
             taken: 0,
         })
@@ -138,22 +99,24 @@ impl BuildTable {
         found
     }
 
-    /// The first build row at or before chain position `at` whose key is `key`, its hash
-    /// `hash`, and the position after it; start a chain with [`Self::start`].
-    pub(crate) fn next_match(&self, mut at: u32, hash: u64, key: &[u8]) -> Option<(u32, u32)> {
-        while at != NONE {
-            let row = at as usize;
-            at = self.next[row];
-            if self.hashes[row] == hash && self.keys.get(row) == key {
-                return Some((row as u32, at));
+    /// Where the chains of `probe`'s rows start, those that may match.
+    pub(crate) fn starts(&self, probe: &Keys) -> Starts {
+        self.chains.starts(&probe.words, &probe.present)
+    }
+
+    /// The first build row from `row` on along its chain whose key is that of `probe`'s row
+    /// `probe_row`.
+    #[inline]
+    pub(crate) fn next_match(&self, row: u32, probe: &Keys, probe_row: usize) -> Option<Match> {
+        let mut at = Some(row);
+        while let Some(row) = at {
+            at = self.chains.before(row);
+            let row = row as usize;
+            if self.keys.same(row, probe, probe_row) {
+                return Some(Match { row, rest: at });
             }
         }
         None
-    }
-
-    /// Where the chain of the bucket of `hash` starts.
-    pub(crate) fn start(&self, hash: u64) -> u32 {
-        self.heads[hash as usize & (self.heads.len() - 1)]
     }
 }
 
@@ -232,30 +195,20 @@ pub(crate) fn no_rows(
     OwnedWcolBatch::of_columns(columns.iter().map(empty).collect())
 }
 
-/// What a table of `rows` build rows holds besides them, by a key of `parts` parts whose text is
-/// `text` bytes ([`key_text`]).
-pub(crate) fn table_bytes(rows: usize, parts: usize, text: usize) -> usize {
-    let row = TABLE_ROW_BYTES.saturating_add(parts.saturating_mul(KEY_PART_BYTES));
-    rows.saturating_mul(row).saturating_add(text)
+/// What a table of `chunks`' rows holds besides them, by `key`.
+pub(crate) fn table_bytes(chunks: &[OwnedWcolBatch], key: &[KeyPair]) -> WcolResult<usize> {
+    let rows = 1 + chunks.iter().map(OwnedWcolBatch::row_count).sum::<usize>();
+    let keys = chunks.iter().try_fold(0usize, |keys, chunk| {
+        let mut views = Vec::new();
+        let view = chunk.view_with(&mut views);
+        WcolResult::Ok(keys.saturating_add(Keys::bytes_for(&view, build_parts(key))?))
+    })?;
+    Ok(rows.saturating_mul(TABLE_ROW_BYTES).saturating_add(keys))
 }
 
-/// The text of `rows`' columns of `key`'s build side.
-pub(crate) fn key_text(rows: &OwnedWcolBatch, key: &[KeyPair]) -> usize {
-    let mut views = Vec::new();
-    let view = rows.view_with(&mut views);
-    (key.iter())
-        .map(|pair| column_text(&view, pair.build))
-        .sum()
-}
-
-/// The text of `view`'s column `id`, none if it is not a text column.
-fn column_text(view: &WcolBatch<'_>, id: u32) -> usize {
-    match view.columns.iter().find(|column| column.column() == id) {
-        Some(column @ WcolColumn::Utf8 { .. }) => {
-            (0..view.row_count).map(|row| column.text(row).len()).sum()
-        }
-        _ => 0,
-    }
+/// `key`'s build side: each column, and whether it is compared NULL-safe.
+fn build_parts(key: &[KeyPair]) -> impl Iterator<Item = (u32, bool)> + '_ {
+    key.iter().map(|pair| (pair.build, pair.null_safe))
 }
 
 /// The text a batch of joined rows holds at most, but for one row longer than it. A row is copied
@@ -285,11 +238,6 @@ pub(crate) fn fitting(sides: &[(&WcolBatch<'_>, &[usize])]) -> usize {
     fits.count().max(1)
 }
 
-/// Whether `column` is NULL in `row`.
-fn is_null(column: &WcolColumn<'_>, row: usize) -> bool {
-    (column.present().get(row)).is_some_and(|&present| present == 0)
-}
-
 /// `rows`' rows that may match by `key`'s build side, and those that match nothing.
 pub(super) fn parted_by_match(rows: &WcolBatch<'_>, key: &[KeyPair]) -> (Vec<usize>, Vec<usize>) {
     // Of the columns that have a NULL, which most batches have none of. The least byte is found
@@ -309,75 +257,4 @@ pub(super) fn parted_by_match(rows: &WcolBatch<'_>, key: &[KeyPair]) -> (Vec<usi
             .iter()
             .all(|present| present.get(row) != Some(&0))
     })
-}
-
-/// Each row's key of some columns, written so that two rows' keys are equal exactly when their
-/// bytes are: for each part, whether it is NULL, then an integer's 8 bytes, or a text's length
-/// and bytes.
-pub(crate) struct Keys {
-    bytes: Vec<u8>,
-    /// Each row's key's end in `bytes`.
-    ends: Vec<usize>,
-    /// Whether each row may match: NULL in no part compared by `=`.
-    pub(crate) present: Vec<bool>,
-}
-
-impl Keys {
-    /// The keys of `view`'s rows by `parts`, each a column and whether it is compared
-    /// NULL-safe; each a plain integer or text column.
-    pub(crate) fn new(
-        view: &WcolBatch<'_>,
-        parts: impl Iterator<Item = (u32, bool)>,
-    ) -> WcolResult<Self> {
-        let n = view.row_count;
-        let columns = parts
-            .map(|(key, null_safe)| {
-                let column = view.columns.iter().find(|column| column.column() == key);
-                match column {
-                    Some(column @ (WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. })) => {
-                        Ok((column, null_safe))
-                    }
-                    _ => Err(format!(
-                        "a join key, column {key}, of neither integers nor text"
-                    )),
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // Room for all of them at once, as the task's room counts them ([`table_bytes`]).
-        let text: usize = (columns.iter())
-            .map(|(column, _)| column_text(view, column.column()))
-            .sum();
-        let mut keys = Self {
-            bytes: Vec::with_capacity(n * columns.len() * KEY_PART_BYTES + text),
-            ends: Vec::with_capacity(n),
-            present: vec![true; n],
-        };
-        for row in 0..n {
-            for &(column, null_safe) in &columns {
-                let null = is_null(column, row);
-                keys.bytes.push(u8::from(null));
-                keys.present[row] &= null_safe || !null;
-                match column {
-                    WcolColumn::I64 { values, .. } => {
-                        let value = if null { 0 } else { values.get(row) };
-                        keys.bytes.extend_from_slice(&value.to_le_bytes());
-                    }
-                    _ => {
-                        let text = if null { &[] } else { column.text(row) };
-                        keys.bytes
-                            .extend_from_slice(&(text.len() as u64).to_le_bytes());
-                        keys.bytes.extend_from_slice(text);
-                    }
-                }
-            }
-            keys.ends.push(keys.bytes.len());
-        }
-        Ok(keys)
-    }
-
-    /// Row `row`'s key.
-    pub(crate) fn get(&self, row: usize) -> &[u8] {
-        let start = row.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.bytes[start..self.ends[row]]
-    }
 }

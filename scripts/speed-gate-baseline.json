@@ -285,9 +285,9 @@
     "instructions": 809738999
   },
   "inner join": {
-    "peak_bytes": 16077212,
-    "allocations": 7134,
-    "reserved_peak_bytes": 34415098,
+    "peak_bytes": 16077324,
+    "allocations": 6164,
+    "reserved_peak_bytes": 32285178,
     "grants": 6,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -301,12 +301,12 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 285602358
+    "instructions": 188554786
   },
   "left join": {
-    "peak_bytes": 16180335,
-    "allocations": 4448,
-    "reserved_peak_bytes": 39082769,
+    "peak_bytes": 16180447,
+    "allocations": 4192,
+    "reserved_peak_bytes": 36319329,
     "grants": 6,
     "refusals": 0,
     "spilled_bytes": 0,
@@ -320,15 +320,15 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 132121349
+    "instructions": 117682980
   },
   "semi join": {
-    "peak_bytes": 19496055,
-    "allocations": 13522,
-    "reserved_peak_bytes": 40422147,
-    "grants": 17,
-    "refusals": 10,
-    "spilled_bytes": 8271060,
+    "peak_bytes": 20140129,
+    "allocations": 14607,
+    "reserved_peak_bytes": 39340803,
+    "grants": 15,
+    "refusals": 7,
+    "spilled_bytes": 8274453,
     "spill_runs": 0,
     "partitions_rebuilt": 0,
     "spill_read_bytes": 0,
@@ -339,6 +339,6 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 542939436
+    "instructions": 455116692
   }
 }

@@ -425,11 +425,12 @@ ${failuresTable}
         {
           id: "least-memory",
           title: `All of ClickBench in ${tightest.limitMb} MB`,
-          body: `<p>WCOL alone, on the same machine and the same 14.8 GB file, with one thread. We held each query's whole process, the file cache included, to ${tightest.limitMb} MB. It answered all 43 queries in ${(tightest.seconds / 60).toFixed(0)} minutes, and every answer was right.</p>
+          body: `<p>This is WCOL on the same machine and the same 14.8 GB file, with one thread. We held each query's whole process, the file cache included, to ${tightest.limitMb} MB. It answered all 43 queries in ${(tightest.seconds / 60).toFixed(0)} minutes, and every answer was right.</p>
 ${table(
   ["Memory limit", "All 43 queries", "Slowest query", "Written to disk, all 43"],
   lowMemory.map(({ limitMb, seconds, slowest, writtenGb }) => [`${limitMb} MB`, `${seconds.toFixed(0)} s`, `${slowest.toFixed(0)} s`, `${writtenGb.toFixed(1)} GB`]),
 )}
+<p>DuckDB 2.0.1 finished 19 of the 43 in ${tightest.limitMb} MB, and WCOL v0.2.4 all of them, on GitHub's machines with one thread each. DuckDB ran out of memory on the other 24 with each of <a href="${GITHUB}/blob/v0.2.4/docs/results/low-memory-duckdb-2.0.1.csv">the six memory settings we tried</a>.</p>
 <p>What does not fit in memory goes to the disk, so it needs a fast one. <a href="${MAIN}/docs/benchmarks.md#in-96-mb-of-memory">How we ran it, and every query's time</a>.</p>`,
         },
         {

@@ -50,19 +50,31 @@ impl RowHashes {
             batch: batch.columns,
             places: &self.places,
         };
-        self.words.resize(rows.len(), 0);
-        self.folds.resize(rows.len(), Fold::START);
+        size(&mut self.words, rows.len(), 0);
+        size(&mut self.folds, rows.len(), Fold::START);
+        size(&mut self.hashes, rows.len(), 0);
         let scratch = build::Scratch {
             heads: rows,
             words: &mut self.words,
             folds: &mut self.folds,
         };
         build::fold_keys(&self.schema, columns, scratch)?;
-        self.hashes.clear();
-        self.hashes
-            .extend(self.folds.iter().map(|fold| fold.finish()));
+        for (hash, fold) in self.hashes.iter_mut().zip(&self.folds) {
+            *hash = fold.finish();
+        }
         Ok(&self.hashes)
     }
+}
+
+/// Make `scratch` `n` long, whatever it then holds, with room for no more than the longest it has
+/// been: a floor counts [`ROW_HASH_BYTES`] a row, and growing by doubling, or beside the old
+/// room, would hold up to twice that.
+fn size<T: Clone>(scratch: &mut Vec<T>, n: usize, value: T) {
+    if scratch.capacity() < n {
+        *scratch = Vec::new();
+        scratch.reserve_exact(n);
+    }
+    scratch.resize(n, value);
 }
 
 pub(crate) use wcol_aggregate::combine::route;

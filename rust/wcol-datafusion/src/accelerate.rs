@@ -15,7 +15,8 @@ use datafusion_common::{internal_err, DataFusionError, Result};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::MemoryLimit;
 use datafusion_expr::{Explain, Expr, LogicalPlan, TableType};
-use datafusion_physical_plan::ExecutionPlan;
+use datafusion_physical_plan::execution_plan::EmissionType;
+use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use wcol::package::part_of_memory;
 use wcol::query::{Limits, Planned};
 
@@ -88,6 +89,7 @@ fn least_rows(kind: Kind) -> Option<usize> {
         }
         | Kind::First { filtered: false }
         | Kind::FirstGroups(Aggregates::Sums)
+        | Kind::FirstUncut(_)
         | Kind::FirstBySmallKey(_)
         | Kind::Groups(_) => None,
     }
@@ -172,6 +174,10 @@ impl Accelerator {
             Err(why) => return Ok(Err(why)),
         };
         let instead = self.rest.create_physical_plan(&own, session).await?;
+        // Of a table that is in the order asked for, whose last rows it need not read.
+        if instead.pipeline_behavior() == EmissionType::Incremental {
+            return Ok(Err(Left::Early));
+        }
         let planned = planning.join_unwind().await;
         let planned = planned.map_err(|why| DataFusionError::ExecutionJoin(Box::new(why)))?;
         Ok(planned.map(|(asked, planned, schema)| Answer {

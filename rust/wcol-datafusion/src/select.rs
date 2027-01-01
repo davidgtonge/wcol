@@ -56,6 +56,8 @@ enum Of {
     Widened(String),
     /// This, a number of 32 bits or fewer, and a constant added to it or taken from it.
     Shifted(String),
+    /// How many rows or values a group has.
+    Count,
 }
 
 impl Value {
@@ -68,18 +70,37 @@ impl Value {
         }
     }
 
+    /// The count that `sql` is.
+    fn count(sql: String) -> Self {
+        Self {
+            of: Of::Count,
+            ..Self::new(sql, DataType::Int64)
+        }
+    }
+
     fn is_constant(&self) -> bool {
         matches!(self.of, Of::Constant(_))
+    }
+
+    fn is_count(&self) -> bool {
+        matches!(self.of, Of::Count)
     }
 
     /// What to count or add up for it, as SQL.
     fn summed(self) -> String {
         match self.of {
             Of::Widened(narrow) => narrow,
-            Of::Any | Of::Constant(_) | Of::Shifted(_) => self.sql,
+            Of::Any | Of::Constant(_) | Of::Shifted(_) | Of::Count => self.sql,
         }
     }
 }
+
+/// The most first groups at which WCOL is faster: at 10,000, which each of its threads hands over, it
+/// took up to three times as long.
+const MOST_CUT: usize = 1_010;
+
+/// The least count that leaves few enough groups to sort: with 2 it took longer, with 100 less.
+const FEW_GROUPS: u64 = 100;
 
 /// A `SELECT` over one table, which its caller knows.
 #[derive(Clone)]
@@ -99,9 +120,25 @@ enum End {
     All,
     /// The `most` first by `order`, or any if that is empty.
     First {
-        order: Vec<String>,
+        order: Vec<By>,
         most: usize,
     },
+}
+
+/// A value to order rows by.
+#[derive(Clone)]
+struct By {
+    value: Value,
+    ascending: bool,
+    nulls_first: bool,
+}
+
+impl By {
+    fn sql(&self) -> String {
+        let way = if self.ascending { "ASC" } else { "DESC" };
+        let nulls = if self.nulls_first { "FIRST" } else { "LAST" };
+        format!("{} {way} NULLS {nulls}", self.value.sql)
+    }
 }
 
 impl End {
@@ -109,7 +146,8 @@ impl End {
         match self {
             Self::All => String::new(),
             Self::First { order, most } => {
-                format!("{} LIMIT {most}", clause("ORDER BY", order, ", "))
+                let order: Vec<String> = order.iter().map(By::sql).collect();
+                format!("{} LIMIT {most}", clause("ORDER BY", &order, ", "))
             }
         }
     }
@@ -142,8 +180,40 @@ enum Rows {
 #[derive(Clone)]
 struct Groups {
     keys: Vec<Value>,
-    having: Vec<String>,
+    having: Vec<Having>,
     works_out: Aggregates,
+}
+
+#[derive(Clone, PartialEq)]
+struct Having {
+    sql: String,
+    /// The least `COUNT(*)` of a group that it keeps, if that is all it is about.
+    least_count: Option<u64>,
+}
+
+impl Groups {
+    /// Whether each thread of WCOL's that groups leaves out most of its own where the `most` first by
+    /// `order` are asked for. They must be those of the greatest count and then the least keys, or of
+    /// the least keys, or only groups of a great count may be asked for.
+    fn are_cut(&self, order: &[By], most: usize) -> bool {
+        let counts: Option<Vec<u64>> = self.having.iter().map(|one| one.least_count).collect();
+        let Some(counts) = counts else {
+            return false;
+        };
+        if order.is_empty() && matches!(self.works_out, Aggregates::None | Aggregates::Distinct) {
+            return false;
+        }
+        let keys = match order {
+            [count, keys @ ..] if count.value.is_count() && !count.ascending => keys,
+            keys => keys,
+        };
+        let is_least = |by: &By| {
+            let is_key = self.keys.iter().any(|key| key.sql == by.value.sql);
+            is_key && by.ascending && !by.nulls_first
+        };
+        let few = counts.iter().any(|least| *least >= FEW_GROUPS);
+        most <= MOST_CUT && (few || keys.iter().all(is_least))
+    }
 }
 
 /// The aggregates of a grouping, by the most costly of them.
@@ -172,8 +242,10 @@ pub enum Kind {
     },
     /// The first groups, all by one key of 16 bits or fewer.
     FirstBySmallKey(Aggregates),
-    /// The first groups, by an order or any.
+    /// The first groups, by an order or any, where WCOL [cuts](Groups::are_cut) the others.
     FirstGroups(Aggregates),
+    /// The first groups where it does not: one of its threads is handed every group.
+    FirstUncut(Aggregates),
     /// Groups without a `LIMIT`, which may be many to hand over.
     Groups(Aggregates),
 }
@@ -191,6 +263,8 @@ pub enum Left {
     Kind(Kind),
     /// Of a kind that WCOL is not known to do faster over a table of only so many rows.
     Small { kind: Kind, rows: usize },
+    /// DataFusion has the first rows of it without reading the table to its end.
+    Early,
     /// Over a table that it does not read, for this reason.
     Table(&'static str),
     /// Over this column, by whose name or type the two may read other values.
@@ -212,6 +286,7 @@ impl fmt::Display for Left {
                 f,
                 "WCOL is not known to be faster at {kind:?} over a table of {rows} rows"
             ),
+            Self::Early => f.write_str("DataFusion need not read the whole table"),
             Self::Table(why) | Self::Session(why) => f.write_str(why),
             Self::Column(name) => {
                 write!(f, "WCOL may read the column {name} otherwise")
@@ -326,14 +401,23 @@ impl Select {
                 let (mut select, scan) = Self::of(&kept.input)?;
                 let parts = datafusion_expr::utils::split_conjunction(&kept.predicate);
                 let parts = filters(parts, &|column| select.typed(column))?;
-                let to = match &mut select.of {
-                    Rows::Groups(groups) => &mut groups.having,
-                    Rows::Table => &mut select.filters,
-                };
-                // A scan's filters are over it too, where it applies them inexactly.
-                for part in parts {
-                    if !to.contains(&part) {
-                        to.push(part);
+                let counts = datafusion_expr::utils::split_conjunction(&kept.predicate)
+                    .into_iter()
+                    .map(|one| select.least_count(one));
+                let counts: Vec<Option<u64>> = counts.collect();
+                match &mut select.of {
+                    Rows::Groups(groups) => {
+                        let all = parts.into_iter().zip(counts);
+                        let all = all.map(|(sql, least_count)| Having { sql, least_count });
+                        groups.having.extend(all);
+                    }
+                    // A scan's filters are over it too, where it applies them inexactly.
+                    Rows::Table => {
+                        for part in parts {
+                            if !select.filters.contains(&part) {
+                                select.filters.push(part);
+                            }
+                        }
                     }
                 }
                 Ok((select, scan))
@@ -373,16 +457,17 @@ impl Select {
         let small = |key: &Value| matches!(key.ty, DataType::Int8 | DataType::Int16);
         match &self.of {
             Rows::Table => Kind::First { filtered },
-            Rows::Groups(Groups {
-                keys, works_out, ..
-            }) => match keys.as_slice() {
-                [] => Kind::Whole {
-                    works_out: *works_out,
+            Rows::Groups(groups) => match (groups.keys.as_slice(), &self.end) {
+                ([], _) => Kind::Whole {
+                    works_out: groups.works_out,
                     filtered,
                 },
-                _ if matches!(self.end, End::All) => Kind::Groups(*works_out),
-                [key] if small(key) => Kind::FirstBySmallKey(*works_out),
-                _ => Kind::FirstGroups(*works_out),
+                (_, End::All) => Kind::Groups(groups.works_out),
+                ([key], _) if small(key) => Kind::FirstBySmallKey(groups.works_out),
+                (_, End::First { order, most }) => match groups.are_cut(order, *most) {
+                    true => Kind::FirstGroups(groups.works_out),
+                    false => Kind::FirstUncut(groups.works_out),
+                },
             },
         }
     }
@@ -473,8 +558,7 @@ impl Select {
             if self.aggregated(one)?.counts.as_ref() != Some(&counted) {
                 return None;
             }
-            let sql = format!("COUNT(DISTINCT {counted})");
-            columns.push(Value::new(sql, DataType::Int64));
+            columns.push(Value::count(format!("COUNT(DISTINCT {counted})")));
         }
         Some(Self {
             schema: Arc::clone(&aggregate.schema),
@@ -523,7 +607,7 @@ impl Select {
                 }
             };
             return Some(Aggregated {
-                value: Value::new(sql, DataType::Int64),
+                value: Value::count(sql),
                 cost,
                 counts,
             });
@@ -610,7 +694,7 @@ impl Select {
                 // Neither side is near 64 bits, past which DataFusion wraps and WCOL does not.
                 let small = |value: &Value| match value.of {
                     Of::Widened(_) | Of::Constant(Some(_)) => true,
-                    Of::Any | Of::Constant(None) | Of::Shifted(_) => false,
+                    Of::Any | Of::Constant(None) | Of::Shifted(_) | Of::Count => false,
                 };
                 if !small(&left) || !small(&right) {
                     return None;
@@ -707,26 +791,46 @@ impl Select {
         Some((sql.clone(), ty.clone()))
     }
 
+    /// The least `COUNT(*)` that `kept` keeps, if it is of that alone.
+    fn least_count(&self, kept: &Expr) -> Option<u64> {
+        let Expr::BinaryExpr(BinaryExpr { left, op, right }) = kept else {
+            return None;
+        };
+        let (Expr::Column(column), Expr::Literal(ScalarValue::Int64(Some(bound)), _)) =
+            (left.as_ref(), right.as_ref())
+        else {
+            return None;
+        };
+        let bound = u64::try_from(*bound).ok()?;
+        match (self.column(column)?.sql.as_str(), op) {
+            ("COUNT(*)", Operator::Gt) => bound.checked_add(1),
+            ("COUNT(*)", Operator::GtEq) => Some(bound),
+            _ => None,
+        }
+    }
+
     /// The `fetch` first of its rows by `order`.
     fn first(self, order: &[SortExpr], fetch: usize) -> Result<Self, Left> {
         let mut keys = Vec::new();
         for by in order {
-            let key = self.value(&by.expr)?;
+            let value = self.value(&by.expr)?;
             // An AVG here is of whole numbers, so never NaN.
-            if key.ty.is_floating() && matches!(self.of, Rows::Table) {
+            if value.ty.is_floating() && matches!(self.of, Rows::Table) {
                 return Err(Left::Expression(by.expr.to_string()));
             }
-            let way = if by.asc { "ASC" } else { "DESC" };
-            let nulls = if by.nulls_first { "FIRST" } else { "LAST" };
-            if !key.is_constant() {
-                keys.push(format!("{} {way} NULLS {nulls}", key.sql));
+            if !value.is_constant() {
+                keys.push(By {
+                    value,
+                    ascending: by.asc,
+                    nulls_first: by.nulls_first,
+                });
             }
         }
         Ok(self.ended(keys, fetch))
     }
 
-    /// The `most` first of its rows by `order`, of values as SQL.
-    fn ended(self, order: Vec<String>, most: usize) -> Self {
+    /// The `most` first of its rows by `order`.
+    fn ended(self, order: Vec<By>, most: usize) -> Self {
         let end = End::First { order, most };
         Self { end, ..self }
     }
@@ -739,7 +843,7 @@ impl Select {
         for column in &self.columns {
             let is_of_key = match &column.of {
                 Of::Shifted(of) => keys.iter().any(|key| key.sql == *of),
-                Of::Any | Of::Constant(_) | Of::Widened(_) => false,
+                Of::Any | Of::Constant(_) | Of::Widened(_) | Of::Count => false,
             };
             if is_of_key && !by.contains(&column.sql) {
                 by.push(column.sql.clone());
@@ -759,15 +863,18 @@ impl Select {
             items.push(any.into());
         }
         let (keys, having) = match &self.of {
-            Rows::Table => (Vec::new(), &[][..]),
-            Rows::Groups(Groups { keys, having, .. }) => (self.group_by(keys), &having[..]),
+            Rows::Table => (Vec::new(), Vec::new()),
+            Rows::Groups(Groups { keys, having, .. }) => {
+                let having = having.iter().map(|one| one.sql.clone());
+                (self.group_by(keys), having.collect())
+            }
         };
         format!(
             "SELECT {} FROM {from}{}{}{}{}",
             items.join(", "),
             clause("WHERE", &self.filters, " AND "),
             clause("GROUP BY", &keys, ", "),
-            clause("HAVING", having, " AND "),
+            clause("HAVING", &having, " AND "),
             self.end.sql(),
         )
     }

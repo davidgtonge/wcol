@@ -70,7 +70,6 @@ async fn what_wcol_is_asked_whole_is_what_datafusion_finds() {
         "SELECT 7, day, COUNT(DISTINCT s) FROM t GROUP BY 1, day",
         "SELECT COUNT(DISTINCT s) FROM t",
         "SELECT s, COUNT(DISTINCT CAST(n AS BIGINT)) FROM t GROUP BY s HAVING COUNT(DISTINCT CAST(n AS BIGINT)) > 9",
-        "SELECT MIN(s), MAX(s) FROM t",
         "SELECT day, s, COUNT(*) AS c FROM t GROUP BY day, s",
         "SELECT DISTINCT s, n FROM t",
         "SELECT s, COUNT(*) AS c FROM t WHERE n > 0 GROUP BY s HAVING COUNT(*) > 40 AND s <> 'a'",
@@ -153,6 +152,8 @@ async fn what_wcol_may_answer_otherwise_is_not_asked_whole() {
         "SELECT MIN(CAST(n AS DOUBLE)), COUNT(DISTINCT CAST(n AS DOUBLE)) FROM t",
         "SELECT x, s FROM t ORDER BY x DESC, s, n, \"Long\" LIMIT 5",
         "SELECT s, RANK() OVER (ORDER BY s) FROM t",
+        // DataFusion has these in the file's metadata.
+        "SELECT MIN(s), MAX(s) FROM t",
     ] {
         assert!(!is_asked_whole(&beside, sql).await, "{sql}");
         assert_eq!(
@@ -198,6 +199,27 @@ async fn what_wcol_may_answer_otherwise_is_not_asked_whole() {
             answer(&alone, sql).await,
             "{sql}"
         );
+    }
+}
+
+/// The side of a join that is held in memory is the one that it would be without WCOL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_over_a_part_is_planned_as_without_wcol() {
+    let (_file, both) = both("a_join_over_a_part_is_planned_as_without_wcol").await;
+    let few = "SELECT s, MAX(n) AS m FROM t GROUP BY s ORDER BY m DESC LIMIT 3";
+    for sql in [
+        "SELECT COUNT(*) FROM t a JOIN (SELECT MAX(n) AS m FROM t WHERE n > 3) b ON a.n = b.m",
+        "SELECT COUNT(*) FROM (SELECT MAX(n) AS m FROM t WHERE n > 3) b JOIN t a ON a.n = b.m",
+        &format!("SELECT COUNT(*) FROM t a JOIN ({few}) b ON a.n = b.m"),
+    ] {
+        let mut joins = Vec::new();
+        for context in &both {
+            let plan = planned(context, sql).await;
+            let join = plan.lines().find(|line| line.contains("JoinExec"));
+            joins.push(join.expect(&plan).trim().to_string());
+        }
+        assert_eq!(joins[0], joins[1], "{sql}");
+        assert!(planned(&both[1], sql).await.contains("WcolExec"), "{sql}");
     }
 }
 
@@ -258,4 +280,73 @@ async fn wcol_is_given_a_table_large_enough_for_the_kind() {
     let shown = answer(&beside, &format!("EXPLAIN VERBOSE {whole}")).await;
     let why = "faster at Whole { works_out: Distinct, filtered: false } over a table of 1000 rows";
     assert!(shown.join("\n").contains(why), "{shown:?}");
+}
+
+/// Each thread of WCOL's that groups hands over the first of its own, or else every group.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_groups_are_cut_by_a_count_or_by_their_keys() {
+    let (_file, [alone, _]) = both("the_first_groups_are_cut_by_a_count_or_by_their_keys").await;
+    let beside = beside(alone, |kind| {
+        matches!(kind, Kind::FirstGroups(_)).then_some(0)
+    });
+    for (rest, is_cut) in [
+        ("COUNT(*) FROM t GROUP BY s, n LIMIT 3", true),
+        (
+            "COUNT(*) AS c FROM t GROUP BY s, n ORDER BY c DESC LIMIT 3",
+            true,
+        ),
+        (
+            "COUNT(*) AS c FROM t GROUP BY s, n ORDER BY c DESC, s, n LIMIT 3",
+            true,
+        ),
+        (
+            "COUNT(DISTINCT day) AS c FROM t GROUP BY s, n ORDER BY c DESC LIMIT 3",
+            true,
+        ),
+        (
+            "MAX(at) FROM t GROUP BY s, n ORDER BY s, n LIMIT 3 OFFSET 2",
+            true,
+        ),
+        (
+            "MAX(at) AS m FROM t GROUP BY s, n HAVING COUNT(*) >= 100 ORDER BY m DESC LIMIT 3",
+            true,
+        ),
+        (
+            "MAX(at) AS m FROM t GROUP BY s, n HAVING COUNT(*) > 5 ORDER BY m DESC LIMIT 3",
+            false,
+        ),
+        (
+            "COUNT(*) FROM t GROUP BY s, n HAVING COUNT(*) > 5 LIMIT 3",
+            true,
+        ),
+        (
+            "COUNT(*) FROM t GROUP BY s, n HAVING MAX(n) > 5 LIMIT 3",
+            false,
+        ),
+        ("COUNT(DISTINCT day) FROM t GROUP BY s, n LIMIT 3", false),
+        ("COUNT(*) FROM t GROUP BY s, n LIMIT 10000", false),
+        (
+            "COUNT(*) AS c FROM t GROUP BY s, n ORDER BY c LIMIT 3",
+            false,
+        ),
+        (
+            "COUNT(*) AS c FROM t GROUP BY s, n ORDER BY c DESC, s DESC LIMIT 3",
+            false,
+        ),
+        (
+            "COUNT(*) AS c, MAX(at) AS m FROM t GROUP BY s, n ORDER BY c DESC, m LIMIT 3",
+            false,
+        ),
+        (
+            "MAX(at) FROM t GROUP BY s, n ORDER BY s NULLS FIRST LIMIT 3",
+            false,
+        ),
+        (
+            "MAX(at) AS m FROM t GROUP BY s, n ORDER BY m DESC LIMIT 3",
+            false,
+        ),
+    ] {
+        let sql = format!("SELECT s, n, {rest}");
+        assert_eq!(is_asked_whole(&beside, &sql).await, is_cut, "{sql}");
+    }
 }

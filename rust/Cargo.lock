@@ -1287,6 +1287,15 @@ name = "wcol-data"
 version = "0.1.0"
 
 [[package]]
+name = "wcol-delta"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "wcol-data",
+ "wcol-iceberg",
+]
+
+[[package]]
 name = "wcol-exec"
 version = "0.1.0"
 dependencies = [

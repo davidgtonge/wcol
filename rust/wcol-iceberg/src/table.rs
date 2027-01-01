@@ -62,6 +62,21 @@ pub enum ColumnType {
 }
 
 impl ColumnType {
+    /// The decimal of `sizes`, its precision and scale as `P,S`.
+    pub fn decimal(sizes: &str) -> Result<Self, Error> {
+        let (precision, scale) = sizes.split_once(',').ok_or(Malformed("a decimal's size"))?;
+        let size = |text: &str| {
+            text.trim()
+                .parse()
+                .map_err(|_| Malformed("a decimal's size"))
+        };
+        let (precision, scale) = (size(precision)?, size(scale)?);
+        if !(1..=38).contains(&precision) || scale > precision {
+            return Err(Malformed("a decimal's size"));
+        }
+        Ok(Self::Decimal { precision, scale })
+    }
+
     /// The integer a column of the type stores for `bound`, a value as manifests hold one. None
     /// for a type not stored as an integer, and for a value of the type the column had before
     /// it was widened, unless that was an int.
@@ -251,17 +266,7 @@ fn column_type(json: &Value) -> Result<ColumnType, Error> {
 fn sized_type(name: &str) -> Result<ColumnType, Error> {
     let within = |open: &str, close| name.strip_prefix(open)?.strip_suffix(close);
     if let Some(sizes) = within("decimal(", ')') {
-        let (precision, scale) = sizes.split_once(',').ok_or(Malformed("a decimal's size"))?;
-        let size = |text: &str| {
-            text.trim()
-                .parse()
-                .map_err(|_| Malformed("a decimal's size"))
-        };
-        let (precision, scale) = (size(precision)?, size(scale)?);
-        if !(1..=38).contains(&precision) || scale > precision {
-            return Err(Malformed("a decimal's size"));
-        }
-        return Ok(ColumnType::Decimal { precision, scale });
+        return ColumnType::decimal(sizes);
     }
     if let Some(length) = within("fixed[", ']') {
         let length = length.trim().parse();

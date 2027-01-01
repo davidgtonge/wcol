@@ -27,10 +27,10 @@ mod vector;
 pub use manifest::{
     manifests, Content, DataFile, DeleteFile, Deletes, Listed, Manifest, TableFiles,
 };
-pub use partition::{Bounds, Ranges};
-pub use room::Room;
+pub use partition::{range_bytes, Bounds, Ranges};
+pub use room::{json_bytes, Room};
 pub use table::{columns, Column, ColumnType, Table};
-pub use vector::vector_rows;
+pub use vector::{bitmap_rows, vector_rows};
 
 /// Why a table's metadata could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]

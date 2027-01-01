@@ -1,6 +1,7 @@
 //! A deletion vector: the positions of a data file's deleted rows, as a Puffin file's
 //! `deletion-vector-v1` blob holds them. Its bitmap is a 64-bit Roaring bitmap in the portable
-//! format, between a length and a magic before it and a CRC-32 after.
+//! format, between a length and a magic before it and a CRC-32 after. Delta Lake's are the same bytes
+//! in its own files, and the magic and bitmap alone where its log holds one.
 
 use crate::crc32::crc32;
 use crate::Error::{self, Malformed};
@@ -22,10 +23,15 @@ const CUT_SHORT: Error = Malformed("a deletion vector is cut short");
 pub fn vector_rows(blob: &[u8], records: u64) -> Result<Vec<u64>, Error> {
     let mut cur = blob;
     let length = u32::from_be_bytes(take(&mut cur)?) as usize;
-    let mut bitmap = split(&mut cur, length)?;
+    let bitmap = split(&mut cur, length)?;
     if u32::from_be_bytes(take(&mut cur)?) != crc32(bitmap) || !cur.is_empty() {
         return Err(Malformed("a deletion vector does not match its checksum"));
     }
+    bitmap_rows(bitmap, records)
+}
+
+/// [`vector_rows`] of a blob's magic and bitmap alone, without its length and checksum.
+pub fn bitmap_rows(mut bitmap: &[u8], records: u64) -> Result<Vec<u64>, Error> {
     if take(&mut bitmap)? != MAGIC {
         return Err(Malformed("a deletion vector without its magic"));
     }
@@ -38,7 +44,7 @@ pub fn vector_rows(blob: &[u8], records: u64) -> Result<Vec<u64>, Error> {
         if high > i32::MAX as u32 {
             return Err(Malformed("a deletion vector's position past 63 bits"));
         }
-        bitmap_rows(&mut bitmap, u64::from(high) << 32, &mut rows)?;
+        low_rows(&mut bitmap, u64::from(high) << 32, &mut rows)?;
     }
     if !bitmap.is_empty() || rows.rows.len() as u64 != records {
         return Err(Rows::MISCOUNTED);
@@ -53,7 +59,7 @@ struct Rows {
 }
 
 impl Rows {
-    const MISCOUNTED: Error = Malformed("a deletion vector of other rows than its manifest counts");
+    const MISCOUNTED: Error = Malformed("a deletion vector of other rows than its table counts");
 
     fn push(&mut self, row: u64) -> Result<(), Error> {
         if self.rows.last().is_some_and(|&last| last >= row) {
@@ -68,7 +74,7 @@ impl Rows {
 }
 
 /// The rows of a 32-bit bitmap, from `high`.
-fn bitmap_rows(cur: &mut &[u8], high: u64, rows: &mut Rows) -> Result<(), Error> {
+fn low_rows(cur: &mut &[u8], high: u64, rows: &mut Rows) -> Result<(), Error> {
     let cookie = u32::from_le_bytes(take(cur)?);
     let (containers, runs) = if cookie & 0xffff == WITH_RUNS {
         let containers = (cookie >> 16) as usize + 1;

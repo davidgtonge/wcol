@@ -1497,8 +1497,8 @@ fn a_limited_rank_asks_room_for_the_rows_it_keeps() {
 }
 
 /// `windows` over `rows` rows of three streams, each USER in `users` of them, on a host whose runs
-/// take `parts` and which grants the task `room` bytes past its floor: its rows in any order, or its error, and
-/// the host.
+/// take `parts` and which grants the task `room` bytes past its floor: its rows in any order, or
+/// its error, and the host.
 fn windowed(
     windows: &[Window],
     (rows, users): (usize, i64),

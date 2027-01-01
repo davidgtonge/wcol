@@ -32,8 +32,8 @@ pub(super) fn expressions_apart<'a>(query: &mut Written<'a>, names: &'a Names) {
 }
 
 /// `query`'s groups, its keys and aggregates, nested in the row query that computes its SELECT
-/// list, its ORDER BY, and a HAVING the finaliser does not compute, or of no key, as a WHERE. Its LIMIT cuts
-/// the groups where their order alone decides which it keeps. `None` where the finaliser
+/// list, its ORDER BY, and a HAVING the finaliser does not compute, or of no key, as a WHERE. Its
+/// LIMIT cuts the groups where their order alone decides which it keeps. `None` where the finaliser
 /// computes them all, or they read no group.
 fn apart<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
     if !grouped(query) || query.distinct || query.select.iter().any(|i| has_window(&i.expr)) {

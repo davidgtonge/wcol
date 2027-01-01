@@ -199,7 +199,8 @@ fn a_row_takes_the_first_branch_that_holds() {
     );
 }
 
-/// Text of dictionaries stays a dictionary, theirs back to back, built once while they last and again when one changes.
+/// Text of dictionaries stays a dictionary, theirs back to back, built once while they last and
+/// again when one changes.
 #[test]
 fn text_of_dictionaries_stays_a_dictionary() {
     let first = DictEntries::byte_arrays(&["a", "bb", "c"]);

@@ -5,10 +5,10 @@
 //!     [--seconds N] [--start SEED] [--jobs N]
 //! cargo run ... --example memory_fuzz ... -- --seed SEED
 //! ```
-//! A seed names a case: a small Parquet file, a query over it, and several runs. The first run,
-//! on one thread with no budget, gives the answer. Each other takes a random executor and a small
-//! budget, raised by a quarter after every refusal until the query is answered, so that it is answered with
-//! about the least memory it can be. A run may refuse for want of memory. It may not:
+//! A seed names a case: a small Parquet file, a query over it, and several runs. The first run, on
+//! one thread with no budget, gives the answer. Each other takes a random executor and a small
+//! budget, raised by a quarter after every refusal until the query is answered, so that it is
+//! answered with about the least memory it can be. A run may refuse for want of memory. It may not:
 //!
 //! - give another answer;
 //! - fail as a bug, or as bad input the first run took: a panic, a stall, or a task whose heap

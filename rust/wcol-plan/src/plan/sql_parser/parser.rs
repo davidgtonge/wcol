@@ -37,7 +37,7 @@ pub(super) struct Parser<'a> {
     /// The first table said to be in what `in_schema` refuses, and why.
     refused: Option<ParseError>,
     /// The keys of a DISTINCT ON just read, whose query's ORDER BY says which rows are first.
-    first_of: Vec<Expr<'a>>,
+    distinct_on: Vec<Expr<'a>>,
     /// Those the WINDOW clause of the query being read names.
     windows: Vec<(Ident<'a>, Over<'a>)>,
 }
@@ -80,7 +80,7 @@ impl<'a> Parser<'a> {
             set_operations: 0,
             in_schema,
             refused: None,
-            first_of: Vec::new(),
+            distinct_on: Vec::new(),
             windows: Vec::new(),
         })
     }

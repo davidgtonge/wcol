@@ -111,8 +111,9 @@ impl Regex {
     /// `pattern` compiled with the groups `captures` names. A pattern `regex-automata` cannot
     /// compile is an error, as is one past [`PATTERN_BYTES`]. `\w`, `\d`, `\s` and `\b` are
     /// ASCII's, as in RE2, and what RE2 reads otherwise is refused ([`re2::unlike`]). `.` matches a
-    /// codepoint and `(?i)` folds Unicode's simple case, as in RE2. The caches are made here; their stacks and the backtracker's visited
-    /// set grow, doubling, to what the longest value searched needs, within [`REGEX_BYTES`].
+    /// codepoint and `(?i)` folds Unicode's simple case, as in RE2. The caches are made here; their
+    /// stacks and the backtracker's visited set grow, doubling, to what the longest value searched
+    /// needs, within [`REGEX_BYTES`].
     fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, RegexError> {
         let error = |err: &dyn std::fmt::Display| RegexError::NotRun {
             pattern: pattern.into(),

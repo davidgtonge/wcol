@@ -1,15 +1,16 @@
-//! A query as written, rewritten as what planning runs, by each rewrite in turn ([`rewrite`]).
-//! A QUALIFY becomes the WHERE of a reader ([`super::kept_rows`]). Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
-//! GROUPING SETS, ROLLUP and CUBE become a UNION ALL of groups ([`super::grouping_sets`]).
-//! Joins, INTERSECT, EXCEPT, EXISTS, IN and correlated subqueries ([`super::scalar`]) become
-//! fusion ([`super::fuse`]) where the queries they combine group one source by the keys they are
-//! combined on. Otherwise a join stays, for a hash join to run, and a correlated subquery becomes
-//! one ([`super::beside`]) or a rank ([`super::ranks`]). The operands of a UNION, and of an
-//! INTERSECT or EXCEPT not fused, write one table ([`super::union`]), and a constant beside keys is
-//! one more ([`super::constants`]). A pure rewrite of the syntax tree, before [`super::inline`]. A
-//! WITH query no longer read is dropped, so that no step runs it, and the nested queries are
-//! numbered again, as the parser numbers them, which is the order their steps run in. A rank whose
-//! reader keeps only the first rows is then told so ([`super::cut`]).
+//! A query as written, rewritten as what planning runs, by each rewrite in turn ([`rewrite`]). A
+//! QUALIFY becomes the WHERE of a reader ([`super::kept_rows`]). Windows over groups or inside
+//! expressions are nested apart ([`super::split`], [`super::lift`]). GROUPING SETS, ROLLUP and CUBE
+//! become a UNION ALL of groups ([`super::grouping_sets`]). Joins, INTERSECT, EXCEPT, EXISTS, IN
+//! and correlated subqueries ([`super::scalar`]) become fusion ([`super::fuse`]) where the queries
+//! they combine group one source by the keys they are combined on. Otherwise a join stays, for a
+//! hash join to run, and a correlated subquery becomes one ([`super::beside`]) or a rank
+//! ([`super::ranks`]). The operands of a UNION, and of an INTERSECT or EXCEPT not fused, write one
+//! table ([`super::union`]), and a constant beside keys is one more ([`super::constants`]). A pure
+//! rewrite of the syntax tree, before [`super::inline`]. A WITH query no longer read is dropped, so
+//! that no step runs it, and the nested queries are numbered again, as the parser numbers them,
+//! which is the order their steps run in. A rank whose reader keeps only the first rows is then
+//! told so ([`super::cut`]).
 
 use super::beside::{exists_joins, joins_apart};
 use super::constants::constant_keys;

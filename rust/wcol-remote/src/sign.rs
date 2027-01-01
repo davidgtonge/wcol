@@ -47,8 +47,8 @@ pub fn body_hash(body: &[u8]) -> String {
     hex(digest::digest(&digest::SHA256, body).as_ref())
 }
 
-/// The `authorization` header of what is `asked` of `service` at `time` ([`amz_time`]). `headers` are all that
-/// are signed: lowercase names, in order.
+/// The `authorization` header of what is `asked` of `service` at `time` ([`amz_time`]). `headers`
+/// are all that are signed: lowercase names, in order.
 pub fn authorization(
     credentials: &Credentials,
     (service, region): (&str, &str),

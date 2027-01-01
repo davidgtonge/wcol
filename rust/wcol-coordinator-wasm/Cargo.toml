@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # A job of one scan runs it here. ZSTD pages are libzstd's C, so a build needs a clang for wasm32
-# (`README.md`).
+# (`CONTRIBUTING.md`).
 wcol-exec = { path = "../wcol-exec", features = ["coordinator", "zstd"] }
 wcol-plan = { path = "../wcol-plan" }
 

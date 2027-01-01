@@ -601,8 +601,9 @@ impl Writing {
         }
     }
 
-    /// Put the next frames of run `run`, of `side`'s rows, in the block, all the host has: as many whole ones as
-    /// fit, and none once every row is written. A part's extent joins `split`'s with its last.
+    /// Put the next frames of run `run`, of `side`'s rows, in the block, all the host has: as many
+    /// whole ones as fit, and none once every row is written. A part's extent joins `split`'s with
+    /// its last.
     fn fill(&mut self, run: u64, side: usize, split: &mut Split) -> WcolResult<()> {
         self.sent = 0;
         self.block.resize(BLOCK_BYTES, 0);

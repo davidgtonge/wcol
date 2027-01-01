@@ -42,7 +42,7 @@ gh workflow run pypi.yml -f tag=v0.2.2
 
 ## The Rust crates
 
-Nothing is on crates.io yet. `wcol-datafusion` is built on eleven more crates of this repository, and crates.io takes a crate only if all that it is built on are there too, optional ones included. So twelve go up together: `wcol-data`, `wcol-predicate`, `wcol-aggregate`, `wcol-parquet`, `wcol-exec`, `wcol-iceberg`, `wcol-plan`, `wcol-host`, `wcol-remote`, `wcol`, `wcol-arrow` and `wcol-datafusion`.
+`wcol-datafusion` is built on eleven more crates of this repository, and crates.io takes a crate only if all that it is built on are there too, optional ones included. So twelve go up together, the first time in v0.3.0: `wcol-data`, `wcol-predicate`, `wcol-aggregate`, `wcol-parquet`, `wcol-exec`, `wcol-iceberg`, `wcol-plan`, `wcol-host`, `wcol-remote`, `wcol`, `wcol-arrow` and `wcol-datafusion`.
 
 - **Three are for others to use:** `wcol`, `wcol-arrow` and `wcol-datafusion`. The rest say that they are internal and promise nothing. Each one's page there is the `README.md` in its folder.
 - **`wcol` needs another name there,** as `wcol` is another project's. `MAIN` in `scripts/crates.ts` is the only place that says it. The library is `wcol` whatever it is, so code says `use wcol::`.
@@ -62,7 +62,7 @@ scripts/crates-try.sh /tmp/try
 
 crates.io takes a crate's first version only with a token, not from a workflow.
 
-1. Choose `MAIN`, and merge that. Tag the release as above, then see `crates.yml` pass for it: `gh workflow run crates.yml --ref v0.3.0`.
+1. Tag the release as above, then see `crates.yml` pass for it: `gh workflow run crates.yml --ref v0.3.0`.
 2. Sign in to [crates.io](https://crates.io) with GitHub and verify your e-mail address there. Under Account Settings, API Tokens, make a token that expires in a week, may `publish-new` and `publish-update`, and is for the crates `wcol*`.
 3. Publish from a checkout of the tag, in `bash`. crates.io takes five new crates at once and then one every ten minutes, so this takes over an hour. Stop it if it fails for another reason than that limit. Run again, it goes on from where it was:
 
@@ -82,7 +82,6 @@ crates.io takes a crate's first version only with a token, not from a workflow.
 5. For each of the twelve on crates.io, under Settings, Trusted Publishing, add GitHub: owner `davidgtonge`, repository `wcol`, workflow `crates.yml`, environment `crates-io`.
 6. On GitHub, under Settings, Environments, make `crates-io`, with yourself as its required reviewer and only tags `v*` allowed. Do this before the next step: GitHub makes an environment that is not there, and nothing would wait for you.
 7. Set the repository variable `CRATES_PUBLISH` to `on`.
-8. Say in `docs/arrow.md` and `docs/datafusion.md` that the crates are on crates.io, and under which names.
 
 A crate that one of the twelve is built on later has to go there first in the same way, before the release that needs it: with a token, and then its trusted publisher.
 

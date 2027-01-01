@@ -280,11 +280,12 @@ fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Elemen
 
 /// Bytes of input after an element's tag, and of the page from where it starts, that let
 /// [`quick`] move it in whole pieces, past its end: a literal the tag holds, or a copy that
-/// does not overlap what it writes, in one or two pieces of 32 bytes, and a copy that does in
-/// pieces of 16 or 8, or its pattern doubled, which write fewer than 16 bytes past it. Pieces
-/// of a fixed size are copies the compiler inlines, where a copy of the element's own length is
-/// a call to `memmove`. The bytes past an element's end are bytes of the page no element has
-/// written yet: the elements after it write them, and nothing reads a page before it is whole.
+/// does not overlap what it writes, in one or two pieces of 32 bytes, and a copy that does as
+/// 64 bytes of its value over and over, or in pieces of 16 or 8, or its pattern doubled, which
+/// write fewer than 16 bytes past it. Pieces of a fixed size are copies the compiler inlines,
+/// where a copy of the element's own length is a call to `memmove`. The bytes past an element's
+/// end are bytes of the page no element has written yet: the elements after it write them, and
+/// nothing reads a page before it is whole.
 const SLOP: usize = 80;
 
 /// Pieces of an overlapping copy: of 16 or 8 bytes from at least that far back.
@@ -302,18 +303,33 @@ fn piece(out: &mut [u8], to: usize, literal: bool, input: &[u8], from: usize) {
 }
 
 /// Copy `len` bytes, at most 64, from `offset` back in `out` to `pos`, `offset` less than
-/// `len`, so that the copy overlaps what it writes and repeats the last `offset` bytes: in
-/// pieces of 16 or 8 from at least that far back, or from nearer, its pattern doubled first,
-/// within [`SLOP`] bytes of the page from `pos`.
+/// `len`, so that the copy overlaps what it writes and repeats the last `offset` bytes: a value
+/// of 1, 2, 4 or 8 bytes written over and over; or in pieces of 16 or 8 from at least that far
+/// back; or from nearer, its pattern doubled first. Within [`SLOP`] bytes of the page from `pos`.
 #[inline(always)]
 fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
     let from = pos - offset;
-    if offset >= PIECE {
-        forward::<PIECE>(out, pos, from, len);
-    } else if offset >= PIECE / 2 {
-        forward::<{ PIECE / 2 }>(out, pos, from, len);
-    } else {
-        expand(out, pos, from, len);
+    match offset {
+        1 => repeat::<1>(out, pos),
+        2 => repeat::<2>(out, pos),
+        4 => repeat::<4>(out, pos),
+        8 => repeat::<8>(out, pos),
+        PIECE.. => forward::<PIECE>(out, pos, from, len),
+        9.. => forward::<{ PIECE / 2 }>(out, pos, from, len),
+        _ => expand(out, pos, from, len),
+    }
+}
+
+/// The `N` bytes before `pos` in `out`, over and over in the 64 from it: what a column of
+/// numbers in runs is made of. Whatever the copy's length, it takes no branch, and it waits for
+/// nothing it has just written.
+#[inline(always)]
+fn repeat<const N: usize>(out: &mut [u8], pos: usize) {
+    let (before, after) = out.split_at_mut(pos);
+    if let Some(value) = before.last_chunk::<N>() {
+        for bytes in after[..64].chunks_exact_mut(N) {
+            bytes.copy_from_slice(value);
+        }
     }
 }
 

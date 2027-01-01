@@ -129,10 +129,10 @@ fn pieces_never_run_past_the_page() {
     }
 }
 
-/// Every way a copy moves (one or two pieces of 32, pieces of 16 or 8, a pattern doubled,
-/// exactly) for every offset up to 64 and every length, each meeting the page's end: 0 to
-/// 80 one-byte literals after it. These leave more input than page, so from 39 on the copy
-/// has the input to move in pieces, and only the page's end decides.
+/// Every way a copy moves (one or two pieces of 32, a value over and over, pieces of 16 or 8, a
+/// pattern doubled, exactly) for every offset up to 64 and every length, each meeting the
+/// page's end: 0 to 80 one-byte literals after it. These leave more input than page, so from 39
+/// on the copy has the input to move in pieces, and only the page's end decides.
 #[test]
 fn copies_of_every_offset_and_length_meet_the_page_end() {
     let data: Vec<u8> = (0..80u32).map(|i| (i * 13 + 1) as u8).collect();

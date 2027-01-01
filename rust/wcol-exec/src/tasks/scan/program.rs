@@ -28,7 +28,7 @@ use crate::tasks::scan::program::scanner::{
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_parquet::Budgets;
-use wcol_predicate::{Literal, Predicate};
+use wcol_predicate::{Bits, Literal, Predicate};
 
 /// What one scan reads, and the units of work it may claim.
 #[derive(Clone, Debug, PartialEq)]
@@ -201,6 +201,7 @@ impl ScanProgram {
     /// while the task opens, so the scan's floor counts it ([`super::task::task_bytes`]).
     /// Counted from lengths, as the decoder allocates its lists and strings exactly
     /// ([`crate::program::codec::exact`]): the same for the planner's program and its clone.
+    /// Not its [`Self::sets`], which clones share.
     pub fn heap_bytes(&self) -> usize {
         let names = self.catalog.iter().map(|c| c.name.len());
         let units = self
@@ -222,6 +223,26 @@ impl ScanProgram {
             + predicates_bytes(&self.filter)
             + output_bytes(&self.output)
     }
+
+    /// The sets of integers its filter tests for, which every clone of the program shares: a host
+    /// counts each once for all the scans it runs.
+    pub fn sets(&self) -> Vec<&Bits> {
+        sets(&self.filter)
+    }
+}
+
+fn sets(predicates: &[Predicate]) -> Vec<&Bits> {
+    fn of(predicate: &Predicate) -> Vec<&Bits> {
+        match predicate {
+            Predicate::In { values, .. } => match &values[..] {
+                [Literal::Ints(bits)] => vec![bits],
+                _ => Vec::new(),
+            },
+            Predicate::Or(branches) => branches.iter().flat_map(|branch| sets(branch)).collect(),
+            _ => Vec::new(),
+        }
+    }
+    predicates.iter().flat_map(of).collect()
 }
 
 fn vec_bytes<T>(values: &[T]) -> usize {
@@ -231,7 +252,7 @@ fn vec_bytes<T>(values: &[T]) -> usize {
 fn literal_bytes(literal: &Literal) -> usize {
     match literal {
         Literal::Text(text) => text.len(),
-        Literal::Int(_) | Literal::Float(_) => 0,
+        Literal::Int(_) | Literal::Float(_) | Literal::Ints(_) => 0,
     }
 }
 

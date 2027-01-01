@@ -15,7 +15,7 @@ use super::types::{
 };
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
-use wcol_predicate::{CmpOp, Literal, Predicate};
+use wcol_predicate::{Bits, CmpOp, Literal, Predicate};
 
 /// How deep a program's ORs may nest: an OR in a branch of one in a branch of another, and so
 /// on. The parser nests an expression's parentheses at most 64 deep, and an OR needs one more
@@ -71,6 +71,12 @@ pub fn encode_literal(literal: &Literal, out: &mut Vec<u8>) {
             out.push(3);
             push_str(out, v);
         }
+        Literal::Ints(Bits { least, words }) => {
+            out.push(4);
+            out.extend_from_slice(&least.to_le_bytes());
+            push_var(out, words.len() as u64);
+            out.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        }
     }
 }
 
@@ -79,6 +85,10 @@ pub fn decode_literal(cur: &mut Cursor<'_>) -> Result<Literal, Malformed> {
         1 => Literal::Int(cur.i64()?),
         2 => Literal::Float(cur.u64()?),
         3 => Literal::Text(cur.text()?),
+        4 => Literal::Ints(Bits {
+            least: cur.i64()?,
+            words: cur.var_shared(Cursor::u64)?,
+        }),
         tag => return unknown("literal", tag),
     })
 }

@@ -12,6 +12,7 @@ use wcol_plan::plan::execution_graph::{ExecutionTask, TaskProgram};
 
 use super::io::Io;
 use super::memory::{self, Budget, Floor, Pool, ScanFloor, Turns, Unsizable};
+use super::task::Program;
 use super::wiring::{Sizes, TaskPorts};
 use super::{Executor, NativeError};
 
@@ -43,7 +44,7 @@ fn movers(executor: Executor) -> u64 {
     executor.workers() as u64
 }
 
-/// Each task's encoded program, its table sized to its share of `budget`
+/// Each task's program, its table sized to its share of `budget`
 /// ([`memory::size_tables`]), and the pool left once the host's own structures for them and their
 /// floors are reserved from `budget`. The host holds both channels of `edges` edges, and
 /// `executor`'s I/O submission queue.
@@ -61,21 +62,19 @@ pub(super) fn reserve(
     edges: usize,
     executor: Executor,
     budget: u64,
-) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
+) -> Result<(Vec<Program>, Pool), NativeError> {
     let turns = turns(tasks.iter().map(|task| &task.program));
     let alike = alike(tasks, ports);
     let floor_of = |at: usize, program: &TaskProgram| {
         task_floor(program, ports[at].sizes, turns).map_err(|error| opened(tasks, at, error))
     };
     let planned_floors = once(&alike, |at| floor_of(at, &tasks[at].program))?;
-    // The first of those alike encoded: the others are as long.
-    let mut encoded: Vec<Option<Vec<u8>>> = (tasks.iter().zip(&alike))
-        .map(|(task, alike)| (!alike).then(|| task.program.encode()))
+    // The first of those alike made: the others are as long.
+    let mut made: Vec<Option<Program>> = (tasks.iter().zip(&alike))
+        .map(|(task, alike)| (!alike).then(|| Program::of(&task.program)))
         .collect();
-    let lengths = once(&alike, |at| {
-        Ok(encoded[at].as_ref().map_or(0, Vec::capacity))
-    })?;
-    let host = host_bytes(lengths.iter().copied(), edges, io_places(executor));
+    let lengths = once(&alike, |at| Ok(made[at].as_ref().map_or(0, Program::bytes)))?;
+    let host = host_bytes(lengths.iter().copied(), edges, io_places(executor)) + set_bytes(tasks);
     let reserved = memory::Reserved {
         budget,
         floors: planned(&planned_floors),
@@ -85,10 +84,10 @@ pub(super) fn reserve(
     // Only a sized table's program changes, so only its floor is counted, and it is encoded, again.
     let mut floors = planned_floors;
     let mut last: Option<TaskProgram> = None;
-    let mut programs: Vec<Vec<u8>> = Vec::with_capacity(tasks.len());
+    let mut programs: Vec<Program> = Vec::with_capacity(tasks.len());
     for (at, task) in tasks.iter().enumerate() {
         let Some(table) = sized[at] else {
-            programs.push((encoded[at].take()).unwrap_or_else(|| task.program.encode()));
+            programs.push((made[at].take()).unwrap_or_else(|| Program::of(&task.program)));
             continue;
         };
         let program = match last.take() {
@@ -102,11 +101,11 @@ pub(super) fn reserve(
                 program
             }
         };
-        programs.push(program.encode());
+        programs.push(Program::of(&program));
         last = Some(program);
     }
     // A sized program encodes as long as its planned one: only its spill target changes.
-    debug_assert!(programs.iter().map(Vec::capacity).eq(lengths));
+    debug_assert!(programs.iter().map(Program::bytes).eq(lengths));
     let bytes = budget;
     Ok((programs, Pool::new(Budget { bytes, host }, floors)?))
 }
@@ -120,7 +119,7 @@ pub(super) fn reserve_to_run(
     edges: usize,
     executor: Executor,
     budget: u64,
-) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
+) -> Result<(Vec<Program>, Pool), NativeError> {
     match reserve(tasks, ports, edges, executor, budget) {
         Err(NativeError::OverBudget { floors, budget }) => {
             let over = floors.saturating_sub(budget);
@@ -336,16 +335,29 @@ fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
     }
 }
 
-/// What the host holds itself (section 6): each task's encoded program, `programs` the bytes of
-/// each, and scheduling state, each edge's channels, and the I/O pool's submission queue, a job
-/// a place. Every buffer they carry is a task's, counted in its floor: the I/O pool holds no buffer
-/// of its own, only the scans' read buffers and the reducers' blocks lent to its jobs.
+/// What the host holds itself (section 6): each task's program, `programs` the bytes of each, and
+/// scheduling state, each edge's channels, and the I/O pool's submission queue, a job a place. Every
+/// buffer they carry is a task's, counted in its floor: the I/O pool holds no buffer of its own,
+/// only the scans' read buffers and the reducers' blocks lent to its jobs.
 fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize) -> u64 {
     let (count, encoded) = programs.fold((0u64, 0u64), |(count, bytes), program| {
         (count + 1, bytes + program as u64)
     });
     let queue = places * size_of::<(usize, Io)>();
     encoded + count * TASK_HOST_BYTES + edges as u64 * EDGE_HOST_BYTES + queue as u64
+}
+
+/// What the sets hold that `tasks`' scans test for: each once, as those that share one share its
+/// words.
+fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
+    let scans = tasks.iter().filter_map(|task| match &task.program {
+        TaskProgram::Scan(scan) => Some(scan),
+        _ => None,
+    });
+    let mut sets: Vec<_> = scans.flat_map(|scan| scan.sets()).collect();
+    sets.sort_unstable_by_key(|set| set.words.as_ptr());
+    sets.dedup_by_key(|set| set.words.as_ptr());
+    sets.iter().map(|set| set.bytes() as u64).sum()
 }
 
 /// A task's floor, the part of it in its output slots, and a scan's own part, its graph's
@@ -411,6 +423,7 @@ fn floor(program: &TaskProgram, sizes: Sizes) -> Result<usize, WcolError> {
 mod tests {
     use wcol_exec::transport::port_budget::Slots;
     use wcol_plan::plan::execution_graph::SlotId;
+    use wcol_predicate::{Bits, Literal, Predicate};
 
     use super::super::tests::scan_of_a_chunk;
     use super::*;
@@ -421,6 +434,35 @@ mod tests {
             input,
             tail: Default::default(),
         })
+    }
+
+    /// A set is held once however many scans test for it, and another is another though it has the
+    /// same integers.
+    #[test]
+    fn a_set_that_scans_share_is_counted_once() {
+        let [shared, own] = [(); 2].map(|()| Bits::of([1, 900].into_iter(), 128).unwrap());
+        let scan = |id, set: &Bits| {
+            let mut program = scan_of_a_chunk(4);
+            let TaskProgram::Scan(scan) = &mut program else {
+                panic!("a scan");
+            };
+            scan.filter = vec![Predicate::In {
+                column: 0,
+                values: vec![Literal::Ints(set.clone())],
+                negated: false,
+            }];
+            ExecutionTask {
+                id,
+                slot: SlotId::Node(id),
+                program,
+                request_count: 0,
+                fetched_bytes: 0,
+                work: None,
+            }
+        };
+        let tasks = [scan(0, &shared), scan(1, &own), scan(2, &shared)];
+        assert_eq!(set_bytes(&tasks[..1]), 120);
+        assert_eq!(set_bytes(&tasks), 240);
     }
 
     /// A task whose floor cannot be summed fails the run with the class its kind gives the

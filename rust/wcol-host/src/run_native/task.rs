@@ -13,10 +13,12 @@ use wcol_exec::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_exec::tasks::scan::held::HeldTable;
+use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::spill::{GrowPlan, HostAnswer, HostOp, RunOutcome};
 
 use super::edge::{In, Outs, Port, Sent};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_plan::plan::execution_graph::TaskProgram;
 
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
@@ -122,21 +124,38 @@ pub(super) enum Submitted {
 /// exist before it does (`edge.rs`).
 pub(super) struct Unopened<W> {
     pub(super) id: u32,
-    pub(super) program: Vec<u8>,
+    pub(super) program: Program,
     pub(super) ports: TaskPorts,
     pub(super) outs: Outs,
     pub(super) ins: Vec<In>,
     pub(super) spill: Spill,
     pub(super) sink: Option<W>,
-    pub(super) opening: Opening,
+    /// The table in memory that it scans, if it does.
+    pub(super) table: Option<Arc<dyn HeldTable>>,
 }
 
-/// What a task's session opens with.
-pub(super) enum Opening {
-    /// Its program alone.
-    Program,
-    /// Its program, a scan of this table in memory.
-    HeldScan(Arc<dyn HeldTable>),
+/// What a task's session opens by.
+pub(super) enum Program {
+    Encoded(Vec<u8>),
+    /// A scan's as planned, which shares the sets its filter tests for with the other scans'.
+    Scan(Box<ScanProgram>),
+}
+
+impl Program {
+    pub(super) fn of(program: &TaskProgram) -> Self {
+        match program {
+            TaskProgram::Scan(scan) => Self::Scan(Box::new(scan.clone())),
+            program => Self::Encoded(program.encode()),
+        }
+    }
+
+    /// What it holds itself, and not what it shares.
+    pub(super) fn bytes(&self) -> usize {
+        match self {
+            Self::Encoded(program) => program.capacity(),
+            Self::Scan(program) => size_of::<ScanProgram>() + program.heap_bytes(),
+        }
+    }
 }
 
 impl<W> Unopened<W> {
@@ -158,12 +177,12 @@ impl<W> Unopened<W> {
                     budget_share,
                     run_parts,
                 } = self.ports.sizes;
-                match &self.opening {
-                    Opening::HeldScan(table) => {
-                        StreamPoolSession::open_held_scan(&self.program, ports, Arc::clone(table))
+                match &self.program {
+                    Program::Scan(program) => {
+                        StreamPoolSession::open_scan(program, ports, self.table.clone())
                     }
-                    Opening::Program => {
-                        StreamPoolSession::open_graph(&self.program, ports, budget_share, run_parts)
+                    Program::Encoded(program) => {
+                        StreamPoolSession::open_graph(program, ports, budget_share, run_parts)
                     }
                 }
             })

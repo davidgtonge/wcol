@@ -127,13 +127,13 @@ impl<'a> Cursor<'a> {
 
     /// A varint count, then that many numbers, in the one allocation those who share them hold: a
     /// `Vec` made an `Arc` is copied, and a scan's floor has no room for the list twice.
-    pub fn var_shared(
+    pub fn var_shared<T: Copy + Default>(
         &mut self,
-        mut item: impl FnMut(&mut Self) -> Result<u32, Malformed>,
-    ) -> Result<Arc<[u32]>, Malformed> {
+        mut item: impl FnMut(&mut Self) -> Result<T, Malformed>,
+    ) -> Result<Arc<[T]>, Malformed> {
         let count = self.var()?;
         self.has(count)?;
-        let mut items: Arc<[u32]> = repeat_n(0, count as usize).collect();
+        let mut items: Arc<[T]> = repeat_n(T::default(), count as usize).collect();
         for place in Arc::make_mut(&mut items) {
             *place = item(self)?;
         }

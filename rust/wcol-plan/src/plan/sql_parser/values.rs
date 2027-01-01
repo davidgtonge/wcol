@@ -72,7 +72,7 @@ fn number(expr: &Expr<'_>) -> Option<Value> {
             let units = units.into();
             Some(Value::Decimal { units, scale })
         }
-        Literal::Text(_) => None,
+        Literal::Text(_) | Literal::Ints(_) => None,
     }
 }
 

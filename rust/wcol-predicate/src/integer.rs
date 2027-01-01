@@ -64,7 +64,7 @@ impl IntPred {
             IntPred::In {
                 list,
                 negated: false,
-            } => !list.iter().any(|v| in_range(min, max, v)),
+            } => !list.any_within(min, max),
             // Each number between them is listed: a list holds each once, so one of fewer is
             // not counted through for every page.
             IntPred::In {
@@ -72,8 +72,7 @@ impl IntPred {
                 negated: true,
             } => {
                 let between = i128::from(max) - i128::from(min) + 1;
-                let listed = || list.iter().filter(|&v| in_range(min, max, v)).count();
-                list.len() as i128 >= between && listed() as i128 == between
+                list.len() as i128 >= between && list.count_within(min, max) as i128 == between
             }
         }
     }
@@ -99,8 +98,8 @@ impl IntPred {
                     IntPred::AnyValid
                 }
             }
-            IntPred::AnyValid | IntPred::Never => self,
-            IntPred::In { list, negated } => listed(list.keeping(|v| in_range(LO, HI, v)), negated),
+            // A number no value is costs a list nothing.
+            IntPred::AnyValid | IntPred::Never | IntPred::In { .. } => self,
         }
     }
 }
@@ -120,12 +119,13 @@ fn exact_i64_from_f64(v: f64) -> Option<i64> {
     (n as f64 == v).then_some(n)
 }
 
-/// The integers that compare so with `value`; `None` for a text, which is no number, or a NaN.
+/// The integers that compare so with `value`; `None` for a text, which is no number, a NaN, or
+/// more than one number.
 pub(crate) fn compile_compare(op: CmpOp, value: &Literal) -> Option<IntPred> {
     match value {
         Literal::Int(v) => Some(int_pred(op, *v)),
         Literal::Float(bits) => number_pred(op, f64::from_bits(*bits)),
-        Literal::Text(_) => None,
+        Literal::Text(_) | Literal::Ints(_) => None,
     }
 }
 
@@ -197,14 +197,17 @@ fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
 }
 
 /// The integers `values` lists, or, `negated`, all others; `None` where one is a text. A number
-/// that is no integer equals none.
+/// that is no integer equals none. Integers held as bits are not copied.
 pub(crate) fn compile_in(values: &[Literal], negated: bool) -> Option<IntPred> {
+    if let [Literal::Ints(bits)] = values {
+        return Some(listed(bits.clone().into(), negated));
+    }
     let mut list = Vec::with_capacity(values.len());
     for value in values {
         match value {
             Literal::Int(v) => list.push(*v),
             Literal::Float(bits) => list.extend(exact_i64_from_f64(f64::from_bits(*bits))),
-            Literal::Text(_) => return None,
+            Literal::Text(_) | Literal::Ints(_) => return None,
         }
     }
     Some(listed(List::of(list), negated))
@@ -233,7 +236,7 @@ pub(crate) fn intersect(a: &IntPred, b: &IntPred) -> Option<IntPred> {
                 list,
                 negated: false,
             },
-        ) => Some(listed(list.keeping(|v| other.test(v)), false)),
+        ) => Some(listed(list.keeping(|v| other.test(v))?, false)),
         (IntPred::NotEq(_), IntPred::NotEq(_))
         | (IntPred::In { negated: true, .. }, _)
         | (_, IntPred::In { negated: true, .. }) => None,

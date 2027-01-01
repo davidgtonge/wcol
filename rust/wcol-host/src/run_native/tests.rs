@@ -367,13 +367,13 @@ pub(super) fn unopenable() -> Vec<Slot<Vec<u8>>> {
     consumer.ins.push(into);
     let producer = Unopened {
         id: 0,
-        program: Vec::new(),
+        program: Program::Encoded(Vec::new()),
         ports: small(0, false),
         outs: Outs::new(vec![out]),
         ins: Vec::new(),
         spill: Spill::default(),
         sink: None,
-        opening: Opening::Program,
+        table: None,
     };
     let unopened = Slot::Unopened {
         task: producer,
@@ -392,13 +392,13 @@ pub(super) fn unopened<W>(id: u32, at: usize, sink: W) -> Slot<W> {
     assert_eq!(out.sent, Sent::Ended);
     let task = Unopened {
         id,
-        program: rows_program(Vec::new()),
+        program: Program::Encoded(rows_program(Vec::new())),
         ports: small(1, true),
         outs: Outs::default(),
         ins: vec![into],
         spill: Spill::default(),
         sink: Some(sink),
-        opening: Opening::Program,
+        table: None,
     };
     Slot::Unopened { task, queued: true }
 }
@@ -407,13 +407,13 @@ pub(super) fn unopened<W>(id: u32, at: usize, sink: W) -> Slot<W> {
 pub(super) fn scanning(id: u32) -> Slot<Vec<u8>> {
     let task = Unopened {
         id,
-        program: scan_of_a_chunk(4).encode(),
+        program: Program::of(&scan_of_a_chunk(4)),
         ports: TaskPorts::new(0, 0, 0),
         outs: Outs::default(),
         ins: Vec::new(),
         spill: Spill::default(),
         sink: Some(Vec::new()),
-        opening: Opening::Program,
+        table: None,
     };
     Slot::Unopened { task, queued: true }
 }

@@ -18,6 +18,7 @@ function sources(dir: string): string[] {
 const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-data": [],
   "wcol-iceberg": [],
+  "wcol-delta": ["wcol-data", "wcol-iceberg"],
   "wcol-http": [],
   "wcol-remote": ["wcol-data"],
   "wcol-cache": ["wcol-data"],

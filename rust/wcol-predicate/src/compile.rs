@@ -3,6 +3,7 @@
 use crate::batch::{CompiledPredicate, Filter};
 use crate::float;
 use crate::integer;
+use crate::list::{BITS_BYTES, FEW};
 use crate::spec::{CmpOp, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
 use wcol_data::catalog::PhysicalType::{self, *};
@@ -27,12 +28,14 @@ pub fn compile<'a>(
     Some(filters)
 }
 
-/// The most compiling an IN holds for each number of its list: two hash tables of the numbers
-/// at once, as intersecting it with another predicate on its column builds a second from the
+/// The most compiling an IN holds for each number of its list, past [`IN_BITS_BYTES`]: two hash
+/// tables of the numbers at once, as intersecting it with another predicate on its column builds a second from the
 /// first, each up to 16/7 of a bucket a number (a load of at most 7/8, buckets a power of two)
 /// of 9 bytes, the number and its control byte; and a vector of them grown by doubling, up to
 /// 16 bytes a number. 57 bytes, and room for the tables' fixed parts.
 const IN_NUMBER_BYTES: usize = 64;
+/// What compiling an IN may hold however few its numbers are: two lists' bits at once.
+const IN_BITS_BYTES: usize = 2 * BITS_BYTES;
 /// The most compiling an IN holds for each text of its list besides the text's bytes: a vector
 /// of the texts grown by doubling (32 bytes a text), a vector of their shared copies (16), each
 /// copy's header and padding (23), and a hash table of the copies, up to 16/7 of a bucket a
@@ -48,14 +51,20 @@ pub const fn in_value_bytes(text: Option<&str>) -> usize {
     }
 }
 
-/// What compiling an IN of `values` holds at its most ([`in_value_bytes`]).
+/// What compiling an IN of `values` holds at its most: [`in_value_bytes`] of each, and the bits
+/// that more than a few numbers may be held as ([`IN_BITS_BYTES`]).
 pub fn in_bytes(values: &[Literal]) -> usize {
+    let text = |value: &Literal| matches!(value, Literal::Text(_));
+    let bits = match values.iter().filter(|value| !text(value)).count() {
+        0..=FEW => 0,
+        _ => IN_BITS_BYTES,
+    };
     (values.iter())
         .map(|value| match value {
             Literal::Text(text) => in_value_bytes(Some(text)),
             Literal::Int(_) | Literal::Float(_) => in_value_bytes(None),
         })
-        .fold(0, usize::saturating_add)
+        .fold(bits, usize::saturating_add)
 }
 
 fn predicate_rank(filter: &Filter) -> u8 {

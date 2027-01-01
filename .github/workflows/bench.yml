@@ -31,9 +31,11 @@ jobs:
           ../duckdb ../gen.db < ../gen.sql > /dev/null; rm -f ../gen.db; ls -la
       - name: Build
         run: |
-          build() { (cd "$1/rust" && CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --locked --release --config profile.release.strip=false --config 'profile.release.debug="line-tables-only"' -p wcol --features native --bin wcol 2>&1 | tail -1) && cp "$RUNNER_TEMP/target/release/wcol" "$RUNNER_TEMP/wcol-$2"; }
+          build() { (cd "$1/rust" && CARGO_TARGET_DIR="$RUNNER_TEMP/target-$2" cargo build --locked --release --config profile.release.strip=false --config 'profile.release.debug="line-tables-only"' -p wcol --features native --bin wcol 2>&1 | tail -1) && cp "$RUNNER_TEMP/target-$2/release/wcol" "$RUNNER_TEMP/wcol-$2" && rm -rf "$RUNNER_TEMP/target-$2"; }
           git worktree add -q "$RUNNER_TEMP/base" "${{ inputs.base }}"
           build "$RUNNER_TEMP/base" base; build "$GITHUB_WORKSPACE" new; sha256sum "$RUNNER_TEMP"/wcol-*
+          # A shared target directory once gave both the first one's code.
+          if cmp -s "$RUNNER_TEMP/wcol-base" "$RUNNER_TEMP/wcol-new"; then echo "both builds are one program"; exit 1; fi
       - name: Run
         run: |
           mv "$RUNNER_TEMP/sf" "$RUNNER_TEMP/sf${{ inputs.scale }}"

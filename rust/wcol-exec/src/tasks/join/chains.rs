@@ -18,6 +18,9 @@ pub(super) struct Chains {
     row_bits: u32,
 }
 
+/// What [`Starts`] hold for a word looked up.
+pub(super) const START_BYTES: usize = 2 * size_of::<u32>();
+
 /// Words looked up that may have rows, by their places among those asked, and the last row of each
 /// one's chain.
 #[derive(Default)]

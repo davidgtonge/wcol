@@ -27,6 +27,7 @@ use wcol_data::mask::words_for;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_predicate::Predicate;
 
+use super::chains::START_BYTES;
 use super::keys;
 use super::program::{JoinKind, JoinProgram, KeyPair, Renamed, Sides};
 use super::table::{
@@ -37,7 +38,7 @@ use crate::kernels::filter::BatchFilter;
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::compute::Computed;
 use crate::tasks::finalise::Scopes;
-use crate::tasks::output::combine::{self, RowHashes};
+use crate::tasks::output::combine::RowHashes;
 use crate::tasks::output::{
     output_bytes, rows_bytes, OpenError, Output, Sizes, TaskFilter, Written,
 };
@@ -616,14 +617,14 @@ pub fn task_bytes(
         Some(filter(&program.filter) + filter(&program.residual)),
         // Its kept mask, a probe batch's matched flags and a batch's pairs' probe rows.
         Some(words_for(batch_rows) * size_of::<u32>() + batch_rows * (1 + size_of::<usize>())),
-        // A probe batch's keys, a text part's bytes within its rows', and where their chains start.
-        Some(batch_rows * (keys::row_bytes(program.keys.len()) + 2 * size_of::<u32>())),
+        // A probe batch's keys, a text part's bytes within its rows', and where their chains
+        // start.
+        Some(batch_rows * (keys::floor_bytes(&program.keys, &program.catalog) + START_BYTES)),
         // The rows of the one slot it reads at a time, decoded, and copied once as it takes
         // them; then a joined batch.
         slots.decoded_input().and_then(|rows| rows.checked_mul(2)),
         rows_bytes(1, batch_rows, columns),
         Some(if has_text { JOINED_TEXT_BYTES } else { 0 }),
-        Some(2 * batch_rows * combine::ROW_HASH_BYTES),
         Some(BUILD_FLOOR_BYTES + row_spill::FLOOR_BYTES),
         Some(size_of_val(program) + program.catalog.len() * size_of::<CatalogColumn>()),
     ];

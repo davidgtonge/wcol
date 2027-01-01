@@ -1,25 +1,40 @@
 //! The keys of a join side's rows, compared by a word each and, where a word does not tell them
 //! apart, whole.
 
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::WcolResult;
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
 
-use crate::tasks::output::combine::RowHashes;
+use super::program::KeyPair;
+use crate::tasks::output::combine::{RowHashes, ROW_HASH_BYTES};
 
 /// Rows hashed at once.
 const HASH_ROWS: usize = 4096;
 
-/// What a row's key takes of a [`Keys`] before any of it is held whole: its word and whether it may
-/// match.
+/// What a row's key takes of a [`Keys`] whose words tell its keys apart: its word, and whether it
+/// may match.
 const WORD_BYTES: usize = size_of::<u64>() + size_of::<bool>();
 
 /// What a whole key holds of each part besides a text's bytes: its NULL flag, and an integer or a
 /// text's length.
 const PART_BYTES: usize = 1 + size_of::<i64>();
 
-/// What the key of `parts` parts of a row takes at most, besides its texts.
-pub(super) const fn row_bytes(parts: usize) -> usize {
+/// What a row's key of `parts` parts takes besides its texts, where it is hashed and held whole.
+const fn hashed_bytes(parts: usize) -> usize {
     WORD_BYTES + size_of::<usize>() + parts * PART_BYTES
+}
+
+/// What [`Keys`] of `key`'s build or probe side hold for each row at most, besides its texts, and
+/// what hashing a batch's keys of both sides does.
+pub(super) fn floor_bytes(key: &[KeyPair], catalog: &[CatalogColumn]) -> usize {
+    let is_integer = |id: u32| {
+        let column = catalog.get(id as usize);
+        column.is_some_and(|column| column.kind() == ColumnKind::Number)
+    };
+    match key {
+        [pair] if !pair.null_safe && is_integer(pair.probe) => WORD_BYTES,
+        _ => hashed_bytes(key.len()) + 2 * ROW_HASH_BYTES,
+    }
 }
 
 /// Each row's key of some columns.
@@ -85,7 +100,7 @@ impl Keys {
         let rows = view.row_count;
         Ok(match integer(&parts) {
             Some(_) => rows * WORD_BYTES,
-            None => rows * row_bytes(parts.len()) + text_bytes(rows, &parts),
+            None => rows * hashed_bytes(parts.len()) + text_bytes(rows, &parts),
         })
     }
 

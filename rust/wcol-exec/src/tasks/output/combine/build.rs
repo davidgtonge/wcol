@@ -97,7 +97,7 @@ pub(super) fn mark_runs(
                 bytes,
                 present: n,
                 ..
-            } => changes(starts, kept, rows, present.then_some(n), |r| {
+            } => changes(starts, kept, rows, holds_null.then_some(n), |r| {
                 utf8_span(offsets, lengths, bytes, r)
             }),
         }

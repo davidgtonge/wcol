@@ -104,8 +104,8 @@ impl OpenFile {
     pub fn here(ToOpen { path, uncut }: ToOpen<'_>) -> WcolResult<Self> {
         if is_elsewhere(path) {
             // Without its name, as a URL's query may be a signature.
-            let why =
-                "files in S3 and at URLs are read only for one who runs WCOL, not by a library";
+            let why = "files in S3 and at URLs are read only for a program that asks for them: in \
+                       Rust, by `wcol::remote::Stores`, with the feature `remote`";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
         let failed = |err| path_failed(path, err);

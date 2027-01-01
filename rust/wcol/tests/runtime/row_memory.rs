@@ -735,9 +735,8 @@ fn a_sorted_export_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
         let ran = Query::new(Arc::clone(&tables), sql, Limits::new(2, budget)).export(
             Target::File(path.clone()),
             None,
-            Threads::new(2).into(),
+            Threads::new(2),
             &AtomicBool::new(false),
-            |target| Unfinished::begin(target, &Progress::default()),
         );
         ran.map(|Exported { most_tasks, .. }| {
             let read = FileRun {
@@ -785,7 +784,7 @@ fn a_left_join_of_skewed_keys_answers_in_little_memory() {
             sql,
             Limits::new(1, budget),
         );
-        let ran = query.export(
+        let ran = query.export_from(
             Target::File(to.clone()),
             None,
             Order::Tiers.into(),
@@ -851,7 +850,7 @@ fn more_memory_does_not_refuse_a_join_of_long_texts() {
             sql,
             Limits::new(1, budget),
         );
-        query.export(
+        query.export_from(
             Target::File(to.to_path_buf()),
             None,
             Order::Tiers.into(),

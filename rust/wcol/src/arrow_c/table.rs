@@ -13,6 +13,7 @@ use super::types::{column, Column, Layout};
 use super::{ArrowArray, ArrowArrayStream, ArrowSchema};
 
 /// An Arrow stream's batches, held as a table ([`Tables::with_arrow`](crate::query::Tables)).
+#[derive(Debug)]
 pub struct ArrowTable {
     columns: Vec<Column>,
     chunks: Vec<ArrowArray>,

@@ -7,7 +7,7 @@ use crate::batch::wcol_batch::{holds_null, text_end, WcolColumn};
 use crate::error::WcolResult;
 
 /// A column of an [`OwnedWcolBatch`].
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct OwnedColumn {
     /// The catalog column this is.
     pub column: u32,
@@ -17,7 +17,7 @@ pub struct OwnedColumn {
 }
 
 /// An [`OwnedColumn`]'s values, by their kind.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum OwnedData {
     I64(IntVec),
     F64(FloatVec),

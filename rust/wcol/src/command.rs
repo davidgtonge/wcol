@@ -64,7 +64,8 @@ fn answer(
             row_group_rows,
         }) => {
             let begin = |target| begin(target, export);
-            let ran = query.export(target.clone(), *row_group_rows, executor, &NEVER, begin)?;
+            let ran =
+                query.export_from(target.clone(), *row_group_rows, executor, &NEVER, begin)?;
             let wrote = ran.written;
             let s = if wrote.files == 1 { "" } else { "s" };
             let wrote = format!(

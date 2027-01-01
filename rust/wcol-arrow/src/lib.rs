@@ -107,6 +107,7 @@ fn of_batches(
 }
 
 /// A query's answer, as an [`Answer`] is one. An error has the [`WcolError`] as its source.
+#[derive(Debug)]
 pub struct RecordBatches {
     schema: SchemaRef,
     answer: Answer<ArrowArray>,

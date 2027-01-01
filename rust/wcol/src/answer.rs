@@ -21,7 +21,9 @@ impl Query {
     /// Run it on `threads` as its answer is read, and one more that hands the batches over, each
     /// as `make` makes it, on the thread that made the batch. The answer is here once its columns
     /// are known: the steps before the last graph, such as a subquery's, have then run. `stop` is
-    /// this query's alone: set, from any thread, it ends the answer with an error.
+    /// this query's alone: set, from any thread, it ends the answer with an error. So does an error
+    /// of `make`'s: give it a class by [`WcolError::new`], as a bare message has that of a fault in
+    /// WCOL, [`ErrorClass::Bug`].
     pub fn answer<T: Send + 'static>(
         self,
         threads: Threads,
@@ -91,12 +93,14 @@ impl Asked {
 
 /// A query's answer, made as far ahead of its reader as its memory has room for. An error is its
 /// last item. Dropped early, it stops the query, and waits until its threads and files are gone.
+#[derive(Debug)]
 pub struct Answer<T = Batch> {
     columns: Vec<Column>,
     /// `None` once the query has ended.
     running: Option<Running<T>>,
 }
 
+#[derive(Debug)]
 struct Running<T> {
     batches: Receiver<T>,
     query: JoinHandle<WcolResult<()>>,

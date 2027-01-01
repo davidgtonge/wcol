@@ -101,7 +101,7 @@ pub(super) fn past_footer(lacks: WcolError) -> WcolError {
     let message =
         format!("{lacks}: more than the file's footer says its pages and dictionaries take");
     let error = WcolError::new(ErrorClass::BadInput, message);
-    match lacks.source() {
+    match lacks.source_index() {
         Some(source) => error.of_source(source),
         None => error,
     }

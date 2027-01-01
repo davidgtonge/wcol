@@ -34,6 +34,7 @@ const EINVAL: c_int = 22;
 const EIO: c_int = 5;
 
 /// Arrow's `ArrowSchema`: a type, its name and its children's.
+#[derive(Debug)]
 #[repr(C)]
 pub struct ArrowSchema {
     format: *const c_char,
@@ -64,6 +65,7 @@ pub struct ArrowArray {
 
 /// Arrow's `ArrowArrayStream`: an answer's schema, then its batches. To read one, give a pointer to
 /// it to any Arrow library, which takes it over.
+#[derive(Debug)]
 #[repr(C)]
 pub struct ArrowArrayStream {
     get_schema: Option<unsafe extern "C" fn(*mut ArrowArrayStream, *mut ArrowSchema) -> c_int>,

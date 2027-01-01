@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use wcol::export::{Progress, Target, Unfinished, Written};
+use wcol::export::{Target, Written};
 use wcol::package::{self, part_of_memory, Files, Named, CLOSED, PANICKED};
 use wcol::query::{check_written_here, is_elsewhere, Query};
 use wcol::remote::Stores;
-use wcol::{Executor, Threads};
+use wcol::Threads;
 use wcol_data::error::{ErrorClass, WcolError as Why};
 use wcol_data::stop::Until;
 
@@ -86,9 +86,7 @@ impl Connection {
         let _turn = self.turn(py)?;
         let stop = Arc::new(AtomicBool::new(false));
         let exported = self.run(py, sql, &stop, |query, threads| {
-            let begin = |target| Unfinished::begin(target, &Progress::default());
-            let on = Executor::Threads(threads);
-            Ok(query.export(Target::named(to), None, on, &stop, begin)?)
+            Ok(query.export(Target::named(to), None, threads, &stop)?)
         })?;
         let Written {
             rows, bytes, files, ..

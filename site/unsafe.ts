@@ -50,7 +50,7 @@ const USES: readonly Use[] = [
   },
   {
     what: "A server's background queries",
-    why: "Asks Linux to run a long query at low priority on half the cores, so that short ones do not wait. Only WCOL's server has this",
+    why: "Asks Linux to run a long query at low priority, and to keep it to half the cores while a short one runs, so that short ones do not wait. Only WCOL's server has this",
     files: ["wcol-server/src/background.rs"],
   },
   {

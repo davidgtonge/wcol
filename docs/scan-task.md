@@ -1054,6 +1054,9 @@ exchanges as for any column. Scan wire version 3.
   and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction, and in shorter
   units the `DATE_SUB` of two `DATE_TRUNC`s. As
   predicates, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH` and `LIKE ... ESCAPE` are patterns.
+  `LIKE` of a pattern of each row's own is a column of its truth (`kernels/compute/compare.rs`),
+  which the filter tests for 1, or for `NOT LIKE` 0. It matches by the steps a compiled pattern
+  does, reading the pattern where it lies, so a row allocates nothing (`wcol-predicate`'s `like`).
   `DATE_SUB`, which counts whole units, is a kernel of its own (`kernels/compute/number.rs`).
 - What the query's constants settle is settled as it is planned (`sql_parser/fold.rs`): two
   texts joined, the day a text cast to a DATE is, and a comparison of two literals, which is no

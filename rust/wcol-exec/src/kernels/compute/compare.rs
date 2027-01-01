@@ -1,18 +1,28 @@
 //! Two texts compared as a value ([`ColumnExpr::Compare`]), byte by byte as DuckDB compares
-//! VARCHARs. Two numbers are compared in [`super::number`].
+//! VARCHARs, or one matched with the other as its pattern ([`ColumnExpr::Like`]). Two numbers are
+//! compared in [`super::number`].
 //!
 //! [`ColumnExpr::Compare`]: crate::program::compute::ColumnExpr::Compare
+//! [`ColumnExpr::Like`]: crate::program::compute::ColumnExpr::Like
 
 use wcol_data::error::WcolResult;
 use wcol_data::mask::for_each_set;
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
-use wcol_predicate::CmpOp;
+use wcol_predicate::{like, CmpOp};
 
 use super::{is_text, read_column};
 use crate::kernels::filter::{mark_selected, mask_room};
 
+/// What is asked of two texts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TextTest {
+    Compare(CmpOp),
+    /// Whether the left is LIKE the right.
+    Like,
+}
+
 pub(crate) struct TextCompare {
-    op: CmpOp,
+    test: TextTest,
     left: u32,
     right: u32,
     /// The rows the filter keeps, which alone are compared: others may hold any span.
@@ -21,9 +31,9 @@ pub(crate) struct TextCompare {
 }
 
 impl TextCompare {
-    pub(crate) fn new(op: CmpOp, left: u32, right: u32, batch_rows: usize) -> Self {
+    pub(crate) fn new(test: TextTest, left: u32, right: u32, batch_rows: usize) -> Self {
         Self {
-            op,
+            test,
             left,
             right,
             kept: mask_room(batch_rows),
@@ -50,10 +60,17 @@ impl TextCompare {
         let (kept, out, present) = (&self.kept, &mut self.values[..rows], &mut present[..rows]);
         present.fill(0);
         // Equality alone reads no text of another length.
-        match self.op {
-            CmpOp::Eq => each_pair(left, right, kept, out, present, |a, b| a == b),
-            CmpOp::NotEq => each_pair(left, right, kept, out, present, |a, b| a != b),
-            op => each_pair(left, right, kept, out, present, |a, b| op.holds(a.cmp(b))),
+        match self.test {
+            TextTest::Compare(CmpOp::Eq) => {
+                each_pair(left, right, kept, out, present, |a, b| a == b)
+            }
+            TextTest::Compare(CmpOp::NotEq) => {
+                each_pair(left, right, kept, out, present, |a, b| a != b)
+            }
+            TextTest::Compare(op) => {
+                each_pair(left, right, kept, out, present, |a, b| op.holds(a.cmp(b)))
+            }
+            TextTest::Like => each_pair(left, right, kept, out, present, like),
         }
         Ok(())
     }

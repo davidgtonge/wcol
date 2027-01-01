@@ -28,7 +28,7 @@ mod read_number;
 mod strftime;
 mod text;
 use case::Case;
-use compare::TextCompare;
+use compare::{TextCompare, TextTest};
 use concat::{Concat, DIGITS};
 use fingerprint::Fingerprints;
 use ints::{Held, IntOf, Ints};
@@ -279,7 +279,14 @@ impl Kind {
                 branches, *otherwise, *of, catalog, batch_rows, rows,
             )?)),
             ColumnExpr::Compare { op, left, right } if of_text(*left) => {
-                Self::TextCompare(Box::new(TextCompare::new(*op, *left, *right, batch_rows)))
+                let test = TextTest::Compare(*op);
+                Self::TextCompare(Box::new(TextCompare::new(test, *left, *right, batch_rows)))
+            }
+            ColumnExpr::Like { text, pattern } => {
+                let test = TextTest::Like;
+                Self::TextCompare(Box::new(TextCompare::new(
+                    test, *text, *pattern, batch_rows,
+                )))
             }
             ColumnExpr::Cast { column, to } if of_text(*column) => {
                 let named = name_of(*column, computed, catalog);
@@ -349,6 +356,7 @@ fn boxed_bytes(expr: &ColumnExpr) -> usize {
     match expr {
         ColumnExpr::Fingerprint { .. } => size_of::<Fingerprints>(),
         ColumnExpr::Compare { .. } => size_of::<Number>().max(size_of::<TextCompare>()),
+        ColumnExpr::Like { .. } => size_of::<TextCompare>(),
         ColumnExpr::Cast { .. } => size_of::<Number>().max(size_of::<ReadNumber>()),
         ColumnExpr::Arith { .. }
         | ColumnExpr::Math { .. }
@@ -479,6 +487,7 @@ impl Computing {
                 | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
+                | ColumnExpr::Like { .. }
                 | ColumnExpr::Day { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }

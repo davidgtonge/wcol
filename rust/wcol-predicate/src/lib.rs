@@ -21,4 +21,4 @@ pub use float::FloatPred;
 pub use integer::IntPred;
 pub use list::List;
 pub use spec::{CmpOp, Literal, Predicate};
-pub use text::TextPred;
+pub use text::{like, TextPred};

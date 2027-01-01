@@ -95,6 +95,11 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
     ("a float cast to text", &["E428"]),
     (
+        "ILIKE, GLOB, LIKE with ESCAPE or a regular expression of a pattern that differs from row \
+         to row",
+        &["F507", "F508", "F509"],
+    ),
+    (
         "a set operation of two types in one column, or of a table's * but by UNION ALL",
         &["S232", "S245", "S263", "S291", "S292"],
     ),

@@ -342,7 +342,7 @@ pub(in crate::tasks) fn output_bytes(output: &ScanOutput) -> usize {
             let keys = match &rows.keep {
                 Keep::Top(top) => vec_bytes(&top.keys),
                 Keep::First(window) => vec_bytes(&window.partition) + vec_bytes(&window.order),
-                Keep::All | Keep::Any(_) => 0,
+                Keep::All | Keep::Any(_) | Keep::Bits(_) => 0,
             };
             let send = match &rows.send {
                 RowSend::Coordinator => 0,
@@ -481,7 +481,7 @@ impl Rows {
     pub fn top_k(&self) -> Option<&TopK> {
         match &self.keep {
             Keep::Top(top) => Some(top),
-            Keep::All | Keep::Any(_) | Keep::First(_) => None,
+            Keep::All | Keep::Any(_) | Keep::First(_) | Keep::Bits(_) => None,
         }
     }
 }
@@ -496,7 +496,22 @@ pub enum Keep {
     /// Those within the limit of this rank ([`Window::at_most`]) among the rows of their batch:
     /// all that the task which ranks every row keeps, and some that it drops.
     First(Window),
+    /// The integers of its one column, each once, as the bits that [`BitsOf`] says.
+    Bits(BitsOf),
 }
+
+/// Integers that a task gives as bits, a row for each [`INTEGERS_A_ROW`] of them that has any, and
+/// a NULL if one of its rows is. Each is one of the `span` from `least` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitsOf {
+    pub least: i64,
+    pub span: u64,
+    /// The most of them that are of use: its scan ends past as many.
+    pub most: u64,
+}
+
+/// A row's low 32 bits are those of as many integers, and the rest how many such are before them.
+pub const INTEGERS_A_ROW: u64 = 32;
 
 /// The first `n` rows in `keys`' order.
 #[derive(Clone, Debug, PartialEq)]

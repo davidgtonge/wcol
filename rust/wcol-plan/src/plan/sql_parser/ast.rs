@@ -742,13 +742,23 @@ pub struct Subquery<'a> {
 }
 
 /// The most values that a set is worth testing for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct MostValues {
     /// As bits, which cost little however many they are.
     pub held: u64,
     /// As a list.
     pub listed: u64,
 }
+
+/// A guess of who tests for a set, which is the same set whoever does: two queries that test for one
+/// are read together as if they tested for it alike ([`super::fuse`]).
+impl PartialEq for MostValues {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for MostValues {}
 
 impl<'a> Subquery<'a> {
     /// One a rewrite makes, without a number until [`super::unnest()`] gives every query one.

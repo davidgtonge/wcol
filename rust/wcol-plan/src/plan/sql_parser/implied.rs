@@ -156,7 +156,9 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
             },
         })
     };
-    joins.links.iter().filter_map(set).collect()
+    (joins.links.iter().chain(&joins.equated))
+        .filter_map(set)
+        .collect()
 }
 
 /// Whether integers `between` of a key of `leaf`'s, from its least to its greatest, are few enough

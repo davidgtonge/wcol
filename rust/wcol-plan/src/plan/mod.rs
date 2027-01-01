@@ -22,6 +22,7 @@ pub mod job_plan;
 mod join_plan;
 pub mod late_rows;
 mod logical;
+mod made;
 mod made_rows;
 pub mod output_plan;
 pub mod parquet_concat;

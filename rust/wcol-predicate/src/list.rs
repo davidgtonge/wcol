@@ -59,6 +59,25 @@ impl Bits {
         Some(Self { least, words })
     }
 
+    /// Of the `span` numbers from `least` on, those whose bits `words` have, each 32 of them and how
+    /// many such are before those: of some more than once, all that any has.
+    pub fn joined(
+        least: i64,
+        span: u64,
+        mut words: impl Iterator<Item = (u32, u32)>,
+    ) -> Option<Self> {
+        let mut joined: Arc<[u64]> = (0..span.div_ceil(64)).map(|_| 0).collect();
+        let own = Arc::make_mut(&mut joined);
+        words.try_for_each(|(at, bits)| {
+            *own.get_mut(at as usize / 2)? |= u64::from(bits) << (at % 2 * 32);
+            Some(())
+        })?;
+        Some(Self {
+            least,
+            words: joined,
+        })
+    }
+
     /// What they hold.
     pub fn bytes(&self) -> usize {
         size_of_val(&*self.words)

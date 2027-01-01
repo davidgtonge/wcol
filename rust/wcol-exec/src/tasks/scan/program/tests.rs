@@ -212,6 +212,11 @@ fn every_output_round_trips() {
         columns: [2, 0].map(int64).to_vec(),
         partition_columns: vec![1],
     };
+    let bits = Keep::Bits(BitsOf {
+        least: -7,
+        span: 90,
+        most: 12,
+    });
     let or = Predicate::Or(vec![vec![gt(0, 1)], vec![gt(2, 3), gt(0, 4)]]);
     let set = |negated| Predicate::In {
         column: 2,
@@ -242,6 +247,7 @@ fn every_output_round_trips() {
         ),
         program(vec![gt(1, 3)], rows(vec![0, 2, 3], Keep::All, ranges)),
         program(Vec::new(), rows(vec![2, 0], Keep::All, parquet)),
+        program(Vec::new(), rows(vec![2], bits, RowSend::Coordinator)),
         program(
             Vec::new(),
             rows(

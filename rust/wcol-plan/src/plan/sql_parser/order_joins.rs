@@ -129,6 +129,7 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
 /// `query`'s other predicates keep ([`keys_within`]), where that pays.
 fn narrow_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>, graph_rows: u64) {
     let outer = query.clone();
+    let names = keys_within::names_of(&outer, scope.names);
     if let Some(expr) = &mut query.where_ {
         visit_mut(expr, &mut |expr| {
             let inner = match expr {
@@ -141,11 +142,13 @@ fn narrow_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>, gra
                 Expr::Exists { .. } | Expr::InQuery { .. } => return false,
                 _ => return true,
             };
-            if let Some(both) = keys_within::joined(inner, &outer, scope.names) {
+            if let Some(both) = keys_within::joined(inner, &outer, &names, scope.names) {
                 let mut joins = JoinGraph::of(&both, scope);
                 let own = leaves(&inner.from.source);
-                // What the inner tables imply of each other is asked already.
+                // What the inner tables imply of each other is asked already, and the set of an outer
+                // one's keys is of what the others keep of it.
                 (joins.links).retain(|link| link.leaves.iter().any(|&at| at >= own));
+                joins.equated.clear();
                 let sets = implied(&joins, 0..own, GROUPED, graph_rows);
                 inner.where_ = conjunction(inner.where_.take().into_iter().chain(sets).collect());
             }
@@ -342,7 +345,43 @@ impl<'a> Link<'a> {
 pub(super) struct JoinGraph<'a, 's> {
     pub leaves: Vec<Leaf<'a, 's>>,
     pub links: Vec<Link<'a>>,
+    /// The equalities that two of `links` imply, which no join has to ask ([`equated`]).
+    pub equated: Vec<Link<'a>>,
     pub rest: Vec<Expr<'a>>,
+}
+
+/// What two of `links` that compare one column of a leaf equate of two others: of `a.k = b.k AND
+/// b.k = c.k` that `a.k = c.k`, but for those that `links` have.
+fn equated<'a>(links: &[Link<'a>]) -> Vec<Link<'a>> {
+    let asked = |found: &Link<'a>| {
+        let same = |link: &Link<'a>| {
+            let [a, _] = found.leaves;
+            link.from(a) == found.from(a)
+        };
+        links.iter().any(same)
+    };
+    let mut equated = Vec::new();
+    for (at, one) in links.iter().enumerate() {
+        for other in &links[at + 1..] {
+            for shared in one.leaves {
+                let Some(((a, own, left), (c, same, right))) =
+                    one.from(shared).zip(other.from(shared))
+                else {
+                    continue;
+                };
+                let found = Link {
+                    leaves: [a, c],
+                    values: one.values.min(other.values),
+                    on: Expr::compare(CmpOp::Eq, left.clone(), right.clone()),
+                    looked_up: false,
+                };
+                if own == same && a != c && !asked(&found) {
+                    equated.push(found);
+                }
+            }
+        }
+    }
+    equated
 }
 
 impl<'a: 's, 's> JoinGraph<'a, 's> {
@@ -372,6 +411,7 @@ impl<'a: 's, 's> JoinGraph<'a, 's> {
         }
         Self {
             leaves,
+            equated: equated(&links),
             links,
             rest,
         }
@@ -431,6 +471,7 @@ fn reorder<'a>(query: &mut Written<'a>, joins: JoinGraph<'a, '_>) -> Option<f64>
     let JoinGraph {
         leaves,
         links,
+        equated: _,
         rest,
     } = joins;
 
@@ -454,12 +495,15 @@ fn sequence(
     links: &[Link<'_>],
     on_each: bool,
 ) -> Option<(Vec<usize>, f64)> {
-    let outer =
-        |leaf: &Leaf<'_, '_>| matches!(&leaf.joined.source, Source::Join(join) if !join.looked_up);
-    let outer = leaves.iter().position(outer);
+    let joins = |leaf: &Leaf<'_, '_>, looks_up: bool| matches!(&leaf.joined.source, Source::Join(join) if join.looked_up == looks_up);
+    let outer = leaves.iter().position(|leaf| joins(leaf, false));
+    // Equated with others already, if with none of these.
+    let looks_up = |at: usize| joins(&leaves[at], true);
+    let is_linked = |at: usize| links.iter().any(|link| link.leaves.contains(&at)) || looks_up(at);
+    let none_is = !(0..leaves.len()).any(is_linked);
     let is_first = |&at: &usize| match outer {
         Some(outer) => at == outer,
-        None => links.is_empty() || links.iter().any(|link| link.leaves.contains(&at)),
+        None => none_is || is_linked(at),
     };
     (0..leaves.len())
         .filter(is_first)

@@ -198,3 +198,6 @@ pub(super) fn joined<'a>(
             )
         })
 }
+
+#[cfg(test)]
+mod tests;

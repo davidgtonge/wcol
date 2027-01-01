@@ -2,15 +2,15 @@
 //! and the fields of dates and times and their starts.
 //! Each operand's rows are read as one slice of `i64` or `f64`, as the column's catalog type
 //! says: borrowed where its view holds them so, else widened into a buffer of the column's own,
-//! opened with it. Each op is then one loop over typed slices, chosen outside it. An integer
-//! that can fail is checked only on the rows the filter keeps that are not NULL: others may
-//! hold whatever the scanner left.
+//! opened with it. Each op is then one loop over typed slices, chosen outside it, or where the
+//! filter keeps few rows over those alone ([`Kept`]). An integer that can fail is checked only on
+//! the rows the filter keeps that are not NULL: others may hold whatever the scanner left.
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::{PhysicalType, TimeUnit};
 use wcol_data::date::{add_days, civil_from_days, days_from_civil, shift};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::mask::is_set;
+use wcol_data::mask::{count, for_each_set, is_set};
 use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::CmpOp;
 
@@ -263,7 +263,7 @@ impl Number {
         let rows = batch.row_count;
         let first = read_column(batch, self.first)?;
         let present = &mut present[..rows];
-        let kept = |row: usize| selected.is_none_or(|words| is_set(words, row));
+        let kept = Kept::of(selected, rows);
         let needs = || WcolError::from(format!("computed column {id} needs numbers"));
         // An integer constant's width is the narrowest that holds it.
         let width = |at: usize, width: Width| match self.constants[at] {
@@ -277,13 +277,14 @@ impl Number {
                     read: [a, b],
                     rows: out,
                 } = buffers;
-                let (a, a_present, a_width) = ints(first, rows, a).ok_or_else(needs)?;
+                let (a, a_present, a_width) = ints(first, rows, kept, a).ok_or_else(needs)?;
                 let out = &mut out[..rows];
                 let one = (a, a_present, a, a_present);
                 match *op {
                     IntOp::Arith(op, second) => {
                         let second = read_column(batch, second)?;
-                        let (b, b_present, b_width) = ints(second, rows, b).ok_or_else(needs)?;
+                        let (b, b_present, b_width) =
+                            ints(second, rows, kept, b).ok_or_else(needs)?;
                         let (a_width, b_width) = (width(0, a_width), width(1, b_width));
                         let at = if b_width.end() > a_width.end() {
                             b_width
@@ -316,19 +317,19 @@ impl Number {
                     }
                     IntOp::Compare(op, second) => {
                         let second = read_column(batch, second)?;
-                        let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
+                        let (b, b_present, _) = ints(second, rows, kept, b).ok_or_else(needs)?;
                         checked((a, a_present, b, b_present), out, present, kept, |x, y| {
                             Some(i64::from(op.holds(x.cmp(&y))))
                         })
                     }
                     IntOp::AddDays(second) => {
                         let second = read_column(batch, second)?;
-                        let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
+                        let (b, b_present, _) = ints(second, rows, kept, b).ok_or_else(needs)?;
                         checked((a, a_present, b, b_present), out, present, kept, add_days)
                     }
                     IntOp::Since(field, [from, to], second) => {
                         let second = read_column(batch, second)?;
-                        let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
+                        let (b, b_present, _) = ints(second, rows, kept, b).ok_or_else(needs)?;
                         let both = (a, a_present, b, b_present);
                         let endless = |at: usize, ticks: Ticks, values: &[i64]| {
                             let whole = || holds_infinite(ticks, &values[..rows]);
@@ -395,12 +396,12 @@ impl Number {
                     read: [a, b],
                     rows: out,
                 } = buffers;
-                let (a, a_present) = floats(first, rows, a).ok_or_else(needs)?;
+                let (a, a_present) = floats(first, rows, kept, a).ok_or_else(needs)?;
                 let out = &mut out[..rows];
                 match *op {
                     FloatToInt::Compare(op, second) => {
                         let second = read_column(batch, second)?;
-                        let (b, b_present) = floats(second, rows, b).ok_or_else(needs)?;
+                        let (b, b_present) = floats(second, rows, kept, b).ok_or_else(needs)?;
                         checked((a, a_present, b, b_present), out, present, kept, |x, y| {
                             Some(i64::from(op.holds(float_order(x, y))))
                         })
@@ -420,34 +421,34 @@ impl Number {
                     read: [a, b],
                     rows: out,
                 } = buffers;
-                let (a, a_present) = floats(first, rows, a).ok_or_else(needs)?;
+                let (a, a_present) = floats(first, rows, kept, a).ok_or_else(needs)?;
                 let out = &mut out[..rows];
                 let one = (a, a_present, a, a_present);
                 // As IEEE 754 has it, which DuckDB follows: an infinity or NaN, by zero too.
                 match *op {
                     FloatOp::Arith(op, second) => {
                         let second = read_column(batch, second)?;
-                        let (b, b_present) = floats(second, rows, b).ok_or_else(needs)?;
+                        let (b, b_present) = floats(second, rows, kept, b).ok_or_else(needs)?;
                         let both = (a, a_present, b, b_present);
                         match op {
-                            ArithOp::Add => float_rows(both, out, present, |x, y| x + y),
-                            ArithOp::Sub => float_rows(both, out, present, |x, y| x - y),
-                            ArithOp::Mul => float_rows(both, out, present, |x, y| x * y),
-                            ArithOp::Div => float_rows(both, out, present, |x, y| x / y),
-                            ArithOp::Rem => float_rows(both, out, present, |x, y| x % y),
-                            ArithOp::Pow => float_rows(both, out, present, f64::powf),
+                            ArithOp::Add => float_rows(both, out, present, kept, |x, y| x + y),
+                            ArithOp::Sub => float_rows(both, out, present, kept, |x, y| x - y),
+                            ArithOp::Mul => float_rows(both, out, present, kept, |x, y| x * y),
+                            ArithOp::Div => float_rows(both, out, present, kept, |x, y| x / y),
+                            ArithOp::Rem => float_rows(both, out, present, kept, |x, y| x % y),
+                            ArithOp::Pow => float_rows(both, out, present, kept, f64::powf),
                         }
                     }
-                    FloatOp::Cast => float_rows(one, out, present, |x, _| x),
+                    FloatOp::Cast => float_rows(one, out, present, kept, |x, _| x),
                     FloatOp::Math(f) => match f {
-                        MathFn::Floor => float_rows(one, out, present, |x, _| x.floor()),
-                        MathFn::Sqrt => float_rows(one, out, present, |x, _| x.sqrt()),
-                        MathFn::Ln => float_rows(one, out, present, |x, _| x.ln()),
-                        MathFn::Log10 => float_rows(one, out, present, |x, _| x.log10()),
-                        MathFn::Exp => float_rows(one, out, present, |x, _| x.exp()),
+                        MathFn::Floor => float_rows(one, out, present, kept, |x, _| x.floor()),
+                        MathFn::Sqrt => float_rows(one, out, present, kept, |x, _| x.sqrt()),
+                        MathFn::Ln => float_rows(one, out, present, kept, |x, _| x.ln()),
+                        MathFn::Log10 => float_rows(one, out, present, kept, |x, _| x.log10()),
+                        MathFn::Exp => float_rows(one, out, present, kept, |x, _| x.exp()),
                     },
                     FloatOp::Round(places) => {
-                        float_rows(one, out, present, |x, _| round(x, f64::from(places)))
+                        float_rows(one, out, present, kept, |x, _| round(x, f64::from(places)))
                     }
                 }
                 None
@@ -553,6 +554,63 @@ fn shortened(x: i64, power: i64) -> i64 {
         }
 }
 
+/// The rows of a batch to compute: all, or those that `words` keeps.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    words: Option<&'a [u32]>,
+    /// `words`, where they keep so few that going from one to the next costs less than a loop over
+    /// every row: of a batch whose joins drop most of it, each of its computed columns.
+    few: Option<&'a [u32]>,
+}
+
+/// A loop over every row computes this many in the time it takes to find the next kept one and
+/// compute that.
+const ROWS_FOR_EACH_KEPT: usize = 8;
+
+impl<'a> Kept<'a> {
+    fn of(words: Option<&'a [u32]>, rows: usize) -> Self {
+        let is_few = |words: &&[u32]| count(words) as usize * ROWS_FOR_EACH_KEPT < rows;
+        Self {
+            words,
+            few: words.filter(is_few),
+        }
+    }
+
+    fn holds(self, row: usize) -> bool {
+        self.words.is_none_or(|words| is_set(words, row))
+    }
+
+    /// `compute` of each of `present`'s rows, or of the few kept, and then no other is present.
+    fn each(self, present: &mut [u8], mut compute: impl FnMut(usize, &mut u8)) {
+        match self.few {
+            Some(words) => {
+                present.fill(0);
+                for_each_set(words, |row| compute(row, &mut present[row]));
+            }
+            None => (0..present.len()).for_each(|row| compute(row, &mut present[row])),
+        }
+    }
+
+    /// `value` of each of `read`, or of the few kept, into `buffer`.
+    fn widen<R: Copy, W: Clone + Default>(
+        self,
+        read: &[R],
+        buffer: &mut Vec<W>,
+        value: impl Fn(R) -> W,
+    ) {
+        match self.few {
+            Some(words) => {
+                buffer.resize(read.len(), W::default());
+                for_each_set(words, |row| buffer[row] = value(read[row]));
+            }
+            None => {
+                buffer.clear();
+                buffer.extend(read.iter().map(|&one| value(one)));
+            }
+        }
+    }
+}
+
 /// Two operands' values and presence.
 type Both<'a, T> = (&'a [T], &'a [u8], &'a [T], &'a [u8]);
 
@@ -573,22 +631,21 @@ fn checked<T: Copy>(
     both: Both<'_, T>,
     out: &mut [i64],
     present: &mut [u8],
-    kept: impl Fn(usize) -> bool,
+    kept: Kept<'_>,
     f: impl Fn(T, T) -> Option<i64>,
 ) -> Option<usize> {
     let rows = out.len();
-    let ((a, a_present, b, b_present), present) = (first(both, rows), &mut present[..rows]);
+    let (a, a_present, b, b_present) = first(both, rows);
     let mut failure = None;
-    for row in 0..rows {
-        let valued = a_present[row] & b_present[row];
-        present[row] = valued;
+    kept.each(&mut present[..rows], |row, present| {
+        *present = a_present[row] & b_present[row];
         out[row] = f(a[row], b[row]).unwrap_or_else(|| {
-            if valued != 0 && failure.is_none() && kept(row) {
+            if *present != 0 && failure.is_none() && kept.holds(row) {
                 failure = Some(row);
             }
             0
         });
-    }
+    });
     failure
 }
 
@@ -614,14 +671,15 @@ fn float_rows(
     both: Both<'_, f64>,
     out: &mut [f64],
     present: &mut [u8],
+    kept: Kept<'_>,
     f: impl Fn(f64, f64) -> f64,
 ) {
     let rows = out.len();
-    let ((a, a_present, b, b_present), present) = (first(both, rows), &mut present[..rows]);
-    for row in 0..rows {
+    let (a, a_present, b, b_present) = first(both, rows);
+    kept.each(&mut present[..rows], |row, present| {
         out[row] = f(a[row], b[row]);
-        present[row] = a_present[row] & b_present[row];
-    }
+        *present = a_present[row] & b_present[row];
+    });
 }
 
 /// Each row's `field` of its date or time, counting `per_day` a day, as DuckDB's `EXTRACT`
@@ -630,7 +688,7 @@ fn date_part(
     one: Both<'_, i64>,
     out: &mut [i64],
     present: &mut [u8],
-    kept: impl Fn(usize) -> bool,
+    kept: Kept<'_>,
     field: DateField,
     per_day: i64,
 ) -> Option<usize> {
@@ -661,7 +719,7 @@ fn day_part(
     one: Both<'_, i64>,
     out: &mut [i64],
     present: &mut [u8],
-    kept: impl Fn(usize) -> bool,
+    kept: Kept<'_>,
     field: DateField,
     per_day: i64,
 ) -> Option<usize> {
@@ -710,7 +768,7 @@ fn date_trunc(
     one: Both<'_, i64>,
     out: &mut [i64],
     present: &mut [u8],
-    kept: impl Fn(usize) -> bool,
+    kept: Kept<'_>,
     field: DateField,
     ticks: Ticks,
 ) -> Option<usize> {
@@ -752,7 +810,7 @@ fn finite(
     one: Both<'_, i64>,
     out: &mut [i64],
     present: &mut [u8],
-    kept: impl Fn(usize) -> bool,
+    kept: Kept<'_>,
     [from, to]: [Ticks; 2],
     f: impl Fn(i64) -> Option<i64>,
 ) -> Option<usize> {
@@ -862,9 +920,9 @@ fn day_of_year(day: i64) -> i64 {
 fn ints<'a>(
     column: WcolColumn<'a>,
     rows: usize,
+    kept: Kept<'_>,
     buffer: &'a mut Vec<i64>,
 ) -> Option<(&'a [i64], &'a [u8], Width)> {
-    buffer.clear();
     let (present, width) = match column {
         WcolColumn::I64 {
             values: IntValues::I64(values),
@@ -876,7 +934,7 @@ fn ints<'a>(
             present,
             ..
         } => {
-            buffer.extend(values[..rows].iter().map(|&x| i64::from(x)));
+            kept.widen(&values[..rows], buffer, i64::from);
             (present, INT32)
         }
         WcolColumn::DictId {
@@ -892,8 +950,8 @@ fn ints<'a>(
                 _ => return None,
             };
             // A NULL row's id may be any the scanner left.
-            let entry = |&id: &u32| entries.int(id as usize).unwrap_or(0);
-            buffer.extend(ids[..rows].iter().map(entry));
+            let entry = |id: u32| entries.int(id as usize).unwrap_or(0);
+            kept.widen(&ids[..rows], buffer, entry);
             (present, width)
         }
         WcolColumn::I64 {
@@ -911,9 +969,9 @@ fn ints<'a>(
 fn floats<'a>(
     column: WcolColumn<'a>,
     rows: usize,
+    kept: Kept<'_>,
     buffer: &'a mut Vec<f64>,
 ) -> Option<(&'a [f64], &'a [u8])> {
-    buffer.clear();
     let present = match column {
         WcolColumn::F64 {
             values: FloatValues::F64(values),
@@ -923,6 +981,7 @@ fn floats<'a>(
         WcolColumn::F64 {
             values, present, ..
         } => {
+            buffer.clear();
             buffer.extend(values.iter().take(rows));
             present
         }
@@ -934,6 +993,7 @@ fn floats<'a>(
         WcolColumn::I64 {
             values, present, ..
         } => {
+            buffer.clear();
             buffer.extend(values.iter().take(rows).map(|x| x as f64));
             present
         }
@@ -944,17 +1004,14 @@ fn floats<'a>(
             ..
         } => {
             let entries = dictionary.as_entries();
-            let entry =
+            let number =
                 |id: usize| (entries.float(id)).or_else(|| entries.int(id).map(|x| x as f64));
             if entries.kind() == EntryKind::Bytes || matches!(entries, Entries::Bools(_)) {
                 return None;
             }
             // A NULL row's id may be any the scanner left.
-            buffer.extend(
-                ids[..rows]
-                    .iter()
-                    .map(|&id| entry(id as usize).unwrap_or(0.0)),
-            );
+            let entry = |id: u32| number(id as usize).unwrap_or(0.0);
+            kept.widen(&ids[..rows], buffer, entry);
             present
         }
     };

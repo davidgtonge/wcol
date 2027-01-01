@@ -633,7 +633,7 @@ impl Computing {
                     concat.compute(id, lent, selected, present)
                 })?,
                 (Kind::Places(places), Some(input)) => {
-                    places.compute(id, input, rows, selected, present)?
+                    places.compute(input, rows, selected, present)?
                 }
                 (Kind::Found(found), Some(places)) => {
                     found.compute(id, places, rows, selected, present)?

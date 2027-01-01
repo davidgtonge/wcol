@@ -2,10 +2,16 @@ use super::super::{arrange, parse_query, KeyKind, Names, TableShape};
 use super::*;
 
 /// TPC-H's shapes, the rows of scale 1, each key's values those of the table it numbers, and a key
-/// drawn at random in `lineitem`, `orders` and `part`.
-fn tables() -> Vec<TableShape<'static>> {
+/// drawn at random in `lineitem`, `orders` and `part`. Where keys are `repeated`, each has one value
+/// fewer than the table it numbers has rows, so that no join looks those up.
+fn tables(repeated: bool) -> Vec<TableShape<'static>> {
+    let spread = |values: u64| match values {
+        6_000_000 if repeated => 1_499_999,
+        5 | 25 | 10_000 | 150_000 | 300_000 if repeated => values - 1,
+        values => values,
+    };
     let table = |name, rows, columns: &[(&'static str, u64)]| {
-        let values: Vec<u64> = columns.iter().map(|(_, values)| *values).collect();
+        let values: Vec<u64> = columns.iter().map(|(_, values)| spread(*values)).collect();
         TableShape {
             name,
             columns: columns.iter().map(|(name, _)| *name).collect(),
@@ -60,8 +66,26 @@ pub(in super::super) fn arranged_with<'a>(
     names: &'a Names,
     graph_rows: Option<u64>,
 ) -> Written<'a> {
+    arranged_of(sql, &tables(false), names, graph_rows)
+}
+
+/// [`arranged_with`] of tables whose keys are repeated ([`tables`]): each JOIN a hash join.
+pub(in super::super) fn arranged_by_hash<'a>(
+    sql: &'a str,
+    names: &'a Names,
+    graph_rows: Option<u64>,
+) -> Written<'a> {
+    arranged_of(sql, &tables(true), names, graph_rows)
+}
+
+fn arranged_of<'a>(
+    sql: &'a str,
+    tables: &[TableShape<'_>],
+    names: &'a Names,
+    graph_rows: Option<u64>,
+) -> Written<'a> {
     let mut query = parse_query(sql).unwrap();
-    arrange(&mut query, &tables(), names, graph_rows).expect(sql);
+    arrange(&mut query, tables, names, graph_rows).expect(sql);
     query
 }
 
@@ -97,7 +121,7 @@ fn a_key_of_few_values_does_not_join_two_large_tables() {
     ] {
         let names = Names::default();
         let sql = format!("SELECT COUNT(*) FROM {from} WHERE {predicates}");
-        let query = arranged(&sql, &names);
+        let query = arranged_by_hash(&sql, &names, Some(100_000));
         let (order, on) = sequence(&query.from.source);
         assert!(on, "{from}: {order:?}");
         let at = |name: &str| order.iter().position(|own| own == name).unwrap();
@@ -312,7 +336,7 @@ fn an_or_of_two_joined_tables_filters_both() {
 fn what_an_or_asks_of_each_table_leaves_the_estimate() {
     let rows = |either: &str| {
         let sql = format!("SELECT ok FROM lineitem, orders WHERE lo = ok AND ({either})");
-        let tables = tables();
+        let tables = tables(false);
         let known = (tables.iter())
             .map(|table| Known {
                 name: Ident(table.name),

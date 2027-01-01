@@ -12,31 +12,31 @@
 
 use crate::plan::refusal::{bad_input, refused};
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::table_format;
 use crate::plan::join_plan::{known_part, plan_join};
+use crate::plan::made::{batches, Made, Make, Nulls, SetOf};
 use crate::plan::made_rows::plan_made_rows;
 use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, Sink, ESTIMATED_GROUP_BYTES};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
-    excluded, hashed, implied_most, left_out, listed, null_type, set_joined, subquery, Answer,
-    CastKind, Expr, FoundColumn, Inlined, KeyKind, LookupTable, MostValues, Nesting, NumberKind,
-    Query, Reads, SelectItem, Value, Written, MAX_LISTED,
+    excluded, hashed, implied_most, left_out, listed, null_type, set_joined, subquery, tested,
+    Answer, CastKind, Expr, FoundColumn, Inlined, KeyKind, LookupTable, MostValues, Nesting,
+    NumberKind, Query, Reads, SelectItem, Value, Written, MAX_LISTED,
 };
 use crate::plan::table_files::TableFiles;
 use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
 use wcol_data::date::civil_from_days;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolBatch, WcolColumn};
+use wcol_data::{Entry, WcolBatch, WcolColumn};
 use wcol_exec::program::compute::{Ticks, Type};
-use wcol_exec::program::lookup::{Lookup, LookupOf};
+use wcol_exec::program::lookup::LookupOf;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportColumn;
-use wcol_predicate::Bits;
+use wcol_exec::tasks::scan::program::{BitsOf, Keep, RowSend, Rows, ScanOutput, INTEGERS_A_ROW};
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
 /// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
@@ -50,16 +50,15 @@ const MAX_SET_BYTES: usize = MAX_LISTED as usize * wcol_predicate::in_value_byte
 pub enum Gave<'s> {
     /// The rows its root printed, or the footers of the table it wrote.
     Bytes(&'s [u8]),
-    /// Its rows, made what the next graphs look them up in ([`Lookup::read`]): `None` where they
-    /// are none to look up.
-    Lookup(Option<&'s Arc<Lookup>>),
+    /// What the host made of its rows ([`Make::read`]).
+    Made(&'s Made),
 }
 
 impl<'s> Gave<'s> {
     pub(crate) fn bytes(self) -> WcolResult<&'s [u8]> {
         match self {
             Self::Bytes(bytes) => Ok(bytes),
-            Self::Lookup(_) => Err("a step's rows to look up, where it has others".into()),
+            Self::Made(_) => Err("a step's rows made for others than read them".into()),
         }
     }
 }
@@ -69,13 +68,8 @@ pub enum Answered<'s, 'a> {
     /// The query that reads them, each one's answer, by id, and the steps after theirs.
     All(Box<Written<'a>>, Vec<Answer>, &'s [Gave<'s>]),
     /// The graph of the next to run, under its result columns, and its estimated group-state
-    /// bytes; and what to make of its rows, where the next graphs look them up.
-    Next(
-        ExecutionPlan,
-        Vec<ResultColumn>,
-        GroupBytes,
-        Option<LookupOf>,
-    ),
+    /// bytes; and what to make of its rows, on a host that says what its memory is.
+    Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes, Option<Make>),
 }
 
 /// A nested query's graph, its estimated group-state bytes and the columns it gives.
@@ -83,8 +77,8 @@ type Step = (ExecutionPlan, GroupBytes, StepColumns);
 
 /// Why no more nested queries are answered.
 enum Stop {
-    /// A step is yet to run, for rows to look up if it has what to make of them.
-    Run(Box<Step>, Option<LookupOf>),
+    /// A step is yet to run, and its rows to be made that.
+    Run(Box<Step>, Option<Make>),
     Failed(WcolError),
 }
 
@@ -110,16 +104,18 @@ impl<'s> Given<'s> {
         }
     }
 
-    /// The rows that `step`, the job's next, gave to look up, `of` which they are made.
-    fn lookup(&mut self, step: Step, of: LookupOf) -> Result<Option<Arc<Lookup>>, Stop> {
+    /// What `make` makes of the rows that `step`, the job's next, gave.
+    fn made(&mut self, step: Step, make: Make) -> Result<Made, Stop> {
         match (&step.0, self.0) {
-            (ExecutionPlan::Footer(rows), _) => Ok(Lookup::read(rows, &of)?.map(Arc::new)),
-            (_, [Gave::Lookup(given), rest @ ..]) => {
+            (ExecutionPlan::Footer(rows), _) => Ok(make.read(rows)?),
+            (_, [given, rest @ ..]) => {
                 self.0 = rest;
-                Ok(given.cloned())
+                Ok(match given {
+                    Gave::Bytes(rows) => make.read(rows)?,
+                    Gave::Made(made) => Made::clone(made),
+                })
             }
-            (_, [Gave::Bytes(_), ..]) => Err(Stop::Failed("a step without its lookup".into())),
-            (_, []) => Err(Stop::Run(Box::new(step), Some(of))),
+            (_, []) => Err(Stop::Run(Box::new(step), Some(make))),
         }
     }
 }
@@ -138,9 +134,10 @@ pub fn answer_subqueries<'s, 'a>(
     let mut given = Given(steps);
     match answer_each(written, sources, &mut given, batch_rows, config) {
         Ok((written, answers)) => Ok(Answered::All(Box::new(written), answers, given.0)),
-        Err(Stop::Run(step, of)) => {
+        Err(Stop::Run(step, make)) => {
             let (exec, group_bytes, columns) = *step;
-            Ok(Answered::Next(exec, columns.results, group_bytes, of))
+            let make = make.filter(|_| config.memory.is_some());
+            Ok(Answered::Next(exec, columns.results, group_bytes, make))
         }
         Err(Stop::Failed(error)) => Err(error),
     }
@@ -205,8 +202,19 @@ fn answer_each<'a>(
             continue;
         }
         let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_LISTED);
-        let step = plan_nested(capped(nested), sources, batch_rows, config)?;
+        let step = plan_nested(capped(nested.clone()), sources, batch_rows, config)?;
         if nesting == Nesting::Listed && !cut && may_be_past_cap(step.1) {
+            let set = match tests_integers(&written, id, sources) {
+                true => {
+                    let of = (u64::MAX, Nulls::Tested);
+                    answer_bits(nested, of, sources, given, batch_rows, config)?
+                }
+                false => None,
+            };
+            if let Some(set) = set.flatten() {
+                answers.push(set);
+                continue;
+            }
             if let Some(joined) = set_joined(&written, id) {
                 let answer = answer_set(&joined, &answers, sources, given, batch_rows, config)?;
                 if matches!(answer, Answer::Table(_)) {
@@ -292,7 +300,7 @@ fn answer_lookup(
         room,
         most_rows,
     };
-    let Some(rows) = given.lookup(step, of)? else {
+    let Made::Lookup(Some(rows)) = given.made(step, Make::Lookup(of))? else {
         return Ok(None);
     };
     let mut place = 0;
@@ -331,6 +339,12 @@ fn answer_implied(
         .map(|(table, column)| table.integers_between(column));
     let room = (config.memory).map_or(MAX_SET_BYTES, |memory| memory.set());
     let listed = most.listed.min(MAX_LISTED);
+    if integers.is_some() {
+        let bits = (most.held, Nulls::Unmatched);
+        if let Some(set) = answer_bits(set.clone(), bits, sources, given, batch_rows, config)? {
+            return Ok(set);
+        }
+    }
     let most = match integers {
         // The footers may not tell how far apart they are: then the step may.
         Some(between) if between.is_none_or(|between| between / 8 <= room as u64) => most
@@ -353,25 +367,120 @@ fn answer_implied(
     if known.is_some_and(|rows| rows > most as f64) {
         return Ok(None);
     }
-    let (rows, columns) = given.take(step)?;
     if integers.is_some() {
-        let found = integers_in(&rows, columns.results[0].column)?;
-        let all = found.len() as u64 <= most;
-        return Ok(all.then(|| set_of(&found, room, listed)).flatten());
+        let of = SetOf {
+            column: step.2.results[0].column,
+            most,
+            room,
+            listed,
+        };
+        return match given.made(step, Make::Set(of))? {
+            Made::Set(set) => Ok(set),
+            Made::Lookup(_) => Err(Stop::Failed("a set's rows made to be looked up".into())),
+        };
     }
+    let (rows, columns) = given.take(step)?;
     let values = values(&rows, &columns)?.ok();
     let values = values.filter(|values| values.len() as u64 <= most);
     Ok(values.map(Answer::Values))
 }
 
-/// The set of `integers`, as bits where `room` bytes hold them, and where they are too far apart
-/// for that as a list of at most `listed`.
-fn set_of(integers: &[i64], room: usize, listed: u64) -> Option<Answer> {
-    if let Some(bits) = Bits::of(integers.iter().copied(), room) {
-        return Some(Answer::Ints(bits));
+/// Whether what `written` tests by IN of nested query `id` is a column of integers, as its set is to
+/// be for bits of those to be one.
+fn tests_integers(written: &Written<'_>, id: usize, sources: &Sources) -> bool {
+    let tested = tested(written, id).and_then(|(table, column)| {
+        let table = sources.table(table.0).ok()?;
+        table.key_kind(column.0)
+    });
+    tested == Some(KeyKind::Integer)
+}
+
+/// The integers of `set`, which are of use where they are no more than `most`, as bits that each of
+/// its step's scans collects, which sends no row: `None` where it selects no column of integers that
+/// the footers tell the least and the greatest of, or does more than that, or its host has no room
+/// for what they all send. Of a set that is of no use, none in it.
+fn answer_bits(
+    mut set: Inlined<'_>,
+    (most, nulls): (u64, Nulls),
+    sources: &Sources,
+    given: &mut Given<'_>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<Option<Option<Answer>>, Stop> {
+    let Some(memory) = &config.memory else {
+        return Ok(None);
+    };
+    let keyed = set_column(&set.query, sources)?
+        .filter(|(table, column)| table.key_kind(column) == Some(KeyKind::Integer));
+    let range = keyed.and_then(|(table, column)| Some((table, column, table.integers(column)?)));
+    let Some((table, column, (least, span))) = range.filter(|_| is_every_row(&set.query)) else {
+        return Ok(None);
+    };
+    let is_key = table.looks_like_key(column);
+    // Each scan has a value but once.
+    set.query.group_by.clear();
+    set.query.distinct = false;
+    let mut step = match plan_nested(set, sources, batch_rows, config) {
+        Err(error) if error.class() == ErrorClass::Refused => return Ok(Some(None)),
+        step => step?,
+    };
+    let of = BitsOf { least, span, most };
+    if !gives_bits(&mut step.0, of, memory.set()) {
+        return Ok(None);
     }
-    (integers.len() as u64 <= listed)
-        .then(|| Answer::Values(integers.iter().copied().map(Value::Int).collect()))
+    // Each row of a key that it keeps is another value.
+    let known = known_rows(&step.0, table.files()).filter(|_| is_key);
+    if known.is_some_and(|rows| rows > most as f64) {
+        return Ok(Some(None));
+    }
+    match given.made(step, Make::Bits(of, nulls))? {
+        Made::Set(set) => Ok(Some(set)),
+        Made::Lookup(_) => Err(Stop::Failed("a set's rows made to be looked up".into())),
+    }
+}
+
+/// Whether `set`, of one column, has a value for each row its WHERE keeps, or each of those once.
+fn is_every_row(set: &Query<'_>) -> bool {
+    let is_key = |key: &Expr<'_>| *key == set.select[0].expr;
+    let is_cut = set.limit.is_some() || set.offset.is_some();
+    let is_filtered = set.having.is_some() || set.qualify.is_some() || !set.sets.is_empty();
+    !is_cut && !is_filtered && set.group_by.iter().all(is_key)
+}
+
+/// `step`, which gives the rows of one column, with its tasks that send them giving `of` instead:
+/// whether they can, in `room` for what they all send.
+fn gives_bits(step: &mut ExecutionPlan, of: BitsOf, room: usize) -> bool {
+    let ExecutionPlan::Graph(graph) = step else {
+        return false;
+    };
+    let mut kept = Vec::new();
+    for task in &mut graph.tasks {
+        let output = match &mut task.program {
+            TaskProgram::Scan(scan) => &mut scan.output,
+            TaskProgram::Join(join) => &mut join.output,
+            TaskProgram::Reducer(_) => return false,
+            TaskProgram::Finaliser(_) => continue,
+        };
+        match output {
+            ScanOutput::Rows(Rows {
+                columns,
+                keep,
+                send: RowSend::Coordinator,
+            }) if columns.len() == 1 && *keep == Keep::All => kept.push(keep),
+            // To a join of the step's own.
+            ScanOutput::Rows(Rows {
+                send: RowSend::Hash { .. },
+                ..
+            }) => {}
+            _ => return false,
+        }
+    }
+    let sent = of.span.div_ceil(INTEGERS_A_ROW) * size_of::<i64>() as u64;
+    let has_room = sent.saturating_mul(kept.len() as u64) <= room as u64;
+    if has_room {
+        kept.into_iter().for_each(|keep| *keep = Keep::Bits(of));
+    }
+    has_room
 }
 
 /// The table `set` reads and the one column of it that it selects, where that is all it is.
@@ -666,32 +775,6 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
         ))));
     }
     Ok(Ok(values))
-}
-
-/// The integers of column `column` in row frames `rows`, but for its NULLs, which equal no key.
-fn integers_in(rows: &[u8], column: u32) -> WcolResult<Vec<i64>> {
-    let mut integers = Vec::new();
-    for batch in batches(rows)? {
-        let mut storage = Vec::new();
-        let view = batch.view_with(&mut storage);
-        let found = of_column(&view, column)?;
-        for row in 0..view.row_count {
-            match found.entry(row)? {
-                None => {}
-                Some(Entry::Int(value)) => integers.push(value),
-                Some(_) => return Err("an integer key whose rows hold another value".into()),
-            }
-        }
-    }
-    Ok(integers)
-}
-
-/// The batches in row frames `rows`.
-fn batches(rows: &[u8]) -> WcolResult<Vec<OwnedWcolBatch>> {
-    let mut ingress = RowBatchWcsIngress::new();
-    ingress.feed(rows)?;
-    ingress.finish_feed()?;
-    Ok(ingress.take_batches())
 }
 
 /// The one column of a subquery's rows.

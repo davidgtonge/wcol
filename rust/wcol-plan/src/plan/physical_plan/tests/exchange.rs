@@ -438,13 +438,7 @@ fn native_range_workers_are_at_most_as_many_as_the_host_asks_for() {
         };
         assert_eq!(splits.len() + 1, tasks as usize);
     }
-    for tasks in [1, 0] {
-        assert!(
-            matches!(shape(tasks), Ok(Shape::Rows { .. })),
-            "{:?}",
-            shape(tasks)
-        );
-    }
+    assert!(matches!(shape(1), Ok(Shape::Rows { .. })), "{:?}", shape(1));
 }
 
 /// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.

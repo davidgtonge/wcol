@@ -2,6 +2,34 @@
 
 What each release changed for the people who use it. [The releases](https://github.com/davidgtonge/wcol/releases) on GitHub have the programs, and longer notes on the older versions. WCOL is still experimental.
 
+## v0.3.0
+
+1 January 2027. WCOL's engine is on crates.io, for programs in Rust. Two kinds of query that were refused now run.
+
+### For programs in Rust
+
+Three crates are for you to use. WCOL runs inside your program, over Parquet and CSV files and Arrow tables in memory, and keeps to the memory you give it.
+
+- **[`wcol-engine`](https://crates.io/crates/wcol-engine)** is the engine. It gives answers as typed columns, through Arrow's C interface, or as Parquet files. The library in it is called `wcol`, so your code says `use wcol::`. The crate named `wcol` on crates.io is another project's. Turn its default features off: they are for the `wcol` command. It needs Rust 1.94. [How to use it](arrow.md)
+- **[`wcol-arrow`](https://crates.io/crates/wcol-arrow)** takes and gives record batches of the `arrow` crates, version 60. [How to use it](arrow.md)
+- **[`wcol-datafusion`](https://crates.io/crates/wcol-datafusion)** runs parts of a DataFusion 56 query in WCOL. It needs Rust 1.95. [How to use it](datafusion.md)
+
+The crates are new, and their names may still change in a later minor version. The other nine crates named `wcol-` are internal: they are there because these three are built on them.
+
+### More SQL
+
+[SQL in full](sql.md) has the rules of each.
+
+- **`EXISTS` that reads the outer row** runs wherever a value may be: in `SELECT`, in a `CASE`, under an `OR` and in `ORDER BY`. It was refused outside a plain `WHERE`. It must match the outer row by equal columns there. ([#920](https://github.com/davidgtonge/wcol/pull/920))
+- **`LIKE` with a pattern of each row's own,** as in `Title LIKE '%' || SearchPhrase || '%'`. `ILIKE`, `CONTAINS` and the others like them still need one pattern for all rows. ([#924](https://github.com/davidgtonge/wcol/pull/924))
+
+### Before you upgrade
+
+- **The `wcol` command and Node.js** need no change.
+- **Cloudflare.** Deploy both Workers together.
+- **Rust programs built from the repository.** `Column` and `Batch` are now made with `Column::new` and `Batch::new`, and a pattern that takes `Written` or `Exported` apart needs `..` at its end. So later versions can add fields to them without breaking your program. ([#922](https://github.com/davidgtonge/wcol/pull/922)) `Query::export` takes `Threads`, and no longer the place to write before the end. `Target::Folder` holds a `Folder`, made by `Folder::new`. `WcolError::source`, which gave the number of a table, is now `source_index`, so `std::error::Error::source` is no longer hidden. ([#926](https://github.com/davidgtonge/wcol/pull/926))
+- **To move from the repository to crates.io,** name `wcol-engine` in place of `wcol` in `Cargo.toml`. Your code stays the same. ([#922](https://github.com/davidgtonge/wcol/pull/922))
+
 ## v0.2.4
 
 1 January 2027. Much more of DuckDB's SQL, faster joins and window functions, and several wrong answers put right.

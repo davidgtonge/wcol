@@ -36,6 +36,7 @@ use crate::plan::job::{
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
+pub use crate::plan::made::{Made, Make};
 use crate::plan::made_rows::one_row;
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
@@ -57,7 +58,6 @@ use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_exec::program::lookup::LookupOf;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
 use wcol_exec::tasks::reduce::program::SpillTarget;
@@ -76,9 +76,8 @@ pub enum JobPlan {
     Json(Stage, JsonGraph),
     /// A graph of a Parquet export.
     Parquet(Stage, ParquetGraph),
-    /// A step of either whose root's rows the next graphs look up, once the host has made them a
-    /// [`Lookup`](wcol_exec::program::lookup::Lookup) of this.
-    Lookup(ExecutionPlan, LookupOf),
+    /// A step of either whose root's rows the host makes this, for the plans after it to read.
+    Made(ExecutionPlan, Make),
 }
 
 impl JobPlan {
@@ -88,7 +87,7 @@ impl JobPlan {
             Self::CreateModel { exec, .. }
             | Self::Json(_, JsonGraph { exec, .. })
             | Self::Parquet(_, ParquetGraph { exec, .. })
-            | Self::Lookup(exec, _) => exec,
+            | Self::Made(exec, _) => exec,
         }
     }
 }
@@ -280,7 +279,7 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     let mut sources = job_tables(host)?;
     let sql = job.written(sql);
     match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
-        Next::Subquery(..) | Next::Lookup(..) => Ok(None),
+        Next::Subquery(..) | Next::Made(..) => Ok(None),
         Next::OneRow(_, columns) => Ok(Some(columns)),
         Next::Query(planned) => Ok(Some(planned.columns(batch_rows, &config)?)),
         Next::Pick(..) | Next::Groups(..) | Next::ReadBack(..) => {
@@ -361,7 +360,7 @@ fn plan_json(
             Stage::Step,
             graph(exec, columns, group_bytes),
         )),
-        Next::Lookup(exec, of) => Ok(JobPlan::Lookup(exec, of)),
+        Next::Made(exec, make) => Ok(JobPlan::Made(exec, make)),
         Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
             let last = graph(exec, columns, GroupBytes::NONE);
             Ok(JobPlan::Json(Stage::Last, last))
@@ -378,8 +377,8 @@ fn plan_json(
 enum Next<'s> {
     /// A nested query's step, of its estimated group bytes.
     Subquery(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
-    /// A step whose rows the next look up.
-    Lookup(ExecutionPlan, LookupOf),
+    /// A step whose rows are made this.
+    Made(ExecutionPlan, Make),
     /// A late read's first step, which picks its rows.
     Pick(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A fingerprint query's first step, which picks its groups ([`fingerprint_query`]). Its
@@ -483,7 +482,7 @@ fn next_graph<'s>(
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),
-        Answered::Next(exec, .., Some(of)) => return Ok(Next::Lookup(exec, of)),
+        Answered::Next(exec, .., Some(make)) => return Ok(Next::Made(exec, make)),
         Answered::Next(exec, columns, group_bytes, None) => {
             return Ok(Next::Subquery(exec, columns, group_bytes))
         }

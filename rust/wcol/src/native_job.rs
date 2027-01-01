@@ -9,12 +9,10 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
-use wcol_exec::program::lookup::Lookup;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
@@ -23,8 +21,8 @@ use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{
-    implies_sets, plan_next, plan_next_within, Gave, JobPlan, JsonGraph, ParquetGraph, PlanRequest,
-    Savings, Sets, Stage,
+    implies_sets, plan_next, plan_next_within, Gave, JobPlan, JsonGraph, Made, ParquetGraph,
+    PlanRequest, Savings, Sets, Stage,
 };
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
@@ -417,14 +415,14 @@ pub(crate) fn run_steps(
 /// What a step gave, which the plans after it read.
 enum Kept {
     Bytes(Vec<u8>),
-    Lookup(Option<Arc<Lookup>>),
+    Made(Made),
 }
 
 impl Kept {
     fn gave(&self) -> Gave<'_> {
         match self {
             Self::Bytes(bytes) => Gave::Bytes(bytes),
-            Self::Lookup(lookup) => Gave::Lookup(lookup.as_ref()),
+            Self::Made(made) => Gave::Made(made),
         }
     }
 }
@@ -449,10 +447,10 @@ fn run_each(
             next = Some(smaller);
             most
         });
-        let (exec, looked_up) = match next.as_ref().unwrap_or(job) {
+        let (exec, make) = match next.as_ref().unwrap_or(job) {
             JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
             | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. }) => (exec, None),
-            JobPlan::Lookup(exec, of) => (exec, Some(of)),
+            JobPlan::Made(exec, make) => (exec, Some(make)),
             JobPlan::Json(Stage::Last, _)
             | JobPlan::Parquet(Stage::Last, _)
             | JobPlan::CreateModel { .. } => {
@@ -473,8 +471,8 @@ fn run_each(
             Kept::Bytes(tables.footers(before)?)
         } else {
             let rows = graph.take_root()?;
-            match looked_up {
-                Some(of) => Kept::Lookup(Lookup::read(&rows, of)?.map(Arc::new)),
+            match make {
+                Some(make) => Kept::Made(make.read(&rows)?),
                 None => {
                     tables.print(rows.len());
                     Kept::Bytes(rows)
@@ -731,10 +729,10 @@ mod tests {
                 min_bytes_per_node: None,
                 hash_reducers: None,
             };
-            let JobPlan::Json(Stage::Step, step) = plan(&request).unwrap() else {
+            let JobPlan::Made(exec, Make::Set(_)) = plan(&request).unwrap() else {
                 return None;
             };
-            let ExecutionPlan::Graph(graph) = step.exec else {
+            let ExecutionPlan::Graph(graph) = exec else {
                 panic!("the footer gives the set of {column}");
             };
             Some(graph.tasks.iter().any(|task| match &task.program {
@@ -801,12 +799,13 @@ mod tests {
         };
         let sources = [Source::File(&hits), Source::File(&tiny)];
         let on = Runner::new(&sources, Order::Tiers.into());
-        let JobPlan::Json(Stage::Step, step) = plan(&request).unwrap() else {
+        let JobPlan::Made(exec, make) = plan(&request).unwrap() else {
             panic!("no step finds the set");
         };
-        let ran = on.run_graph(&step.exec, &mut StepTables::default());
+        let ran = on.run_graph(&exec, &mut StepTables::default());
         let given = ran.unwrap().ok().unwrap().take_root().unwrap();
-        let steps = [Gave::Bytes(&given)];
+        let made = make.read(&given).unwrap();
+        let steps = [Gave::Made(&made)];
         let tested = plan_next_within(&request, &steps, Savings::default()).unwrap();
 
         // The scans that test for the set share one of it.

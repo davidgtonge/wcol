@@ -376,3 +376,6 @@ fn texts(
         bytes,
     })
 }
+
+#[cfg(test)]
+mod tests;

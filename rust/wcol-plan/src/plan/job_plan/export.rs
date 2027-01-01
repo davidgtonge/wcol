@@ -64,7 +64,7 @@ pub(super) fn plan_export(
             let step = destination.graph(exec, columns, group_bytes);
             return Ok(JobPlan::Parquet(Stage::Step, step));
         }
-        Next::Lookup(exec, of) => return Ok(JobPlan::Lookup(exec, of)),
+        Next::Made(exec, make) => return Ok(JobPlan::Made(exec, make)),
         // The pick carries the export's output plan, as the read-back does.
         Next::Pick(exec, columns, group_bytes) => {
             let step = destination.graph(destination.late(exec)?, columns, group_bytes);

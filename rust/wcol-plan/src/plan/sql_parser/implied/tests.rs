@@ -1,6 +1,10 @@
-use super::super::order_joins::tests::{arranged, arranged_with};
+use super::super::order_joins::tests::arranged_by_hash;
 use super::super::{parse_query, Names};
 use super::*;
+
+fn arranged<'a>(sql: &'a str, names: &'a Names) -> Written<'a> {
+    arranged_by_hash(sql, names, Some(100_000))
+}
 
 /// The tests the WHERE of `sql` gains, `sql` a query of TPC-H's shapes: each as SQL of its own.
 fn implies(sql: &str, tests: &[&str]) {
@@ -197,7 +201,7 @@ fn a_set_repays_each_graph_it_waits_for() {
                  WHERE ls = sk AND sn = nk AND nr = rk AND rname = 1";
     let tested = |sql: &str, graph_rows| {
         let names = Names::default();
-        implied_most(&arranged_with(sql, &names, graph_rows), 0).is_some()
+        implied_most(&arranged_by_hash(sql, &names, graph_rows), 0).is_some()
     };
     // Each spares the join most of lineitem's 6,000,000 rows.
     for (graph_rows, repays) in [

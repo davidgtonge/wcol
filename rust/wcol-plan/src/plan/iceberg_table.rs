@@ -216,7 +216,9 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
                 match nested.nesting {
                     Nesting::Table | Nesting::Operand { .. } => Answer::Table(format!("#{id}")),
                     // It has no answer yet, so what tests its values stays, and does not plan.
-                    Nesting::Listed | Nesting::Value | Nesting::Merged => Answer::Merged,
+                    Nesting::Listed | Nesting::Value | Nesting::Lookup { .. } | Nesting::Merged => {
+                        Answer::Merged
+                    }
                 }
             }
         };

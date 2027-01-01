@@ -129,6 +129,7 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
 /// `query`'s other predicates keep ([`keys_within`]), where that pays.
 fn narrow_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>, graph_rows: u64) {
     let outer = query.clone();
+    let names = keys_within::names_of(&outer, scope.names);
     if let Some(expr) = &mut query.where_ {
         visit_mut(expr, &mut |expr| {
             let inner = match expr {
@@ -141,7 +142,7 @@ fn narrow_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>, gra
                 Expr::Exists { .. } | Expr::InQuery { .. } => return false,
                 _ => return true,
             };
-            if let Some(both) = keys_within::joined(inner, &outer, scope.names) {
+            if let Some(both) = keys_within::joined(inner, &outer, &names, scope.names) {
                 let mut joins = JoinGraph::of(&both, scope);
                 let own = leaves(&inner.from.source);
                 // What the inner tables imply of each other is asked already.
@@ -454,12 +455,15 @@ fn sequence(
     links: &[Link<'_>],
     on_each: bool,
 ) -> Option<(Vec<usize>, f64)> {
-    let outer =
-        |leaf: &Leaf<'_, '_>| matches!(&leaf.joined.source, Source::Join(join) if !join.looked_up);
-    let outer = leaves.iter().position(outer);
+    let joins = |leaf: &Leaf<'_, '_>, looks_up: bool| matches!(&leaf.joined.source, Source::Join(join) if join.looked_up == looks_up);
+    let outer = leaves.iter().position(|leaf| joins(leaf, false));
+    // Equated with others already, if with none of these.
+    let looks_up = |at: usize| joins(&leaves[at], true);
+    let is_linked = |at: usize| links.iter().any(|link| link.leaves.contains(&at)) || looks_up(at);
+    let none_is = !(0..leaves.len()).any(is_linked);
     let is_first = |&at: &usize| match outer {
         Some(outer) => at == outer,
-        None => links.is_empty() || links.iter().any(|link| link.leaves.contains(&at)),
+        None => none_is || is_linked(at),
     };
     (0..leaves.len())
         .filter(is_first)

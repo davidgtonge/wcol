@@ -79,10 +79,16 @@ struct Side {
     has_null: bool,
 }
 
-const CASES: [Case; 7] = [
+const CASES: [Case; 8] = [
     Case {
         name: "INNER",
         from: "big JOIN small ON big.k = small.k WHERE small.v < {}",
+        times: |_, matches, _| matches,
+    },
+    // Without a NULL key, and where none is repeated, a scan of `big` may look each row's up.
+    Case {
+        name: "INNER, of its keys",
+        from: "big JOIN small ON big.k = small.k WHERE small.v < {} AND small.k IS NOT NULL",
         times: |_, matches, _| matches,
     },
     Case {

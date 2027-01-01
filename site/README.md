@@ -48,4 +48,4 @@ Where two files measured an engine with the same threads and memory, the later o
 gh workflow run pages.yml --ref main
 ```
 
-Nothing else publishes the site: merging to main does not. After a release, set `RELEASE` in `pages.ts`, which the footer shows.
+Nothing else publishes the site: merging to main does not. `RELEASE` in `pages.ts` is the release that the footer names, and `docs/changelog.md` has a page of its own. [RELEASING.md](../RELEASING.md) says when to change them.

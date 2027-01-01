@@ -29,7 +29,9 @@ use jobs::{
     fixture_path, hits_subset_path, json_rows, same_answer, staged_answer, staged_tables_answer,
     table_answer, thread_counts, FileRun,
 };
-use wcol::export::{parquet_job, run_export, Exported, Progress, Target, Unfinished, Written};
+use wcol::export::{
+    self, parquet_job, run_export, Exported, Progress, Target, Unfinished, Written,
+};
 use wcol::native_job::{footer, plan, table_file, NativeTable, Runner};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -93,11 +95,14 @@ fn files(path: &Path) -> Vec<PathBuf> {
 
 /// The folder `path`, of files split by the values of `column`.
 fn split_by(column: &str, path: PathBuf) -> Target {
-    Target::Folder {
-        path,
-        partition_by: vec![column.into()],
-        file_bytes: None,
-    }
+    let mut folder = export::Folder::new(path);
+    folder.partition_by = vec![column.into()];
+    Target::Folder(folder)
+}
+
+/// The folder `path`, of a file for each scan.
+fn to_folder(path: PathBuf) -> Target {
+    Target::Folder(export::Folder::new(path))
 }
 
 /// The request to export `sql` over the file `source`, as table `t`, by at most three scans.

@@ -41,7 +41,10 @@ pub mod remote;
 pub use wcol_data::catalog::{Logical, TimeUnit};
 pub use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 pub use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData};
-pub use wcol_host::run_native::{Executor, Order, Threads};
+pub use wcol_host::run_native::Threads;
+/// For WCOL's own crates: what a job runs on ([`native_job`]).
+#[doc(hidden)]
+pub use wcol_host::run_native::{Executor, Order};
 pub use wcol_plan::plan::ResultType;
 /// For WCOL's own crates: what planning reads of a file ([`query::Tables::files`]).
 #[doc(hidden)]

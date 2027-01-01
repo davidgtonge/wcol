@@ -317,7 +317,7 @@ impl Planned<'_> {
                 self.run_graph(&on, &inputs, exec, tables)
             })
         });
-        let ran = ran.map_err(|why| match why.source() {
+        let ran = ran.map_err(|why| match why.source_index() {
             // Without its path, as those who ask may not know it.
             Some(_) => why.context("a table's file"),
             None => why,

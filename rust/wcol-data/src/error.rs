@@ -69,6 +69,7 @@ impl WcolError {
     }
 
     /// The same failure, of the job's source `source`.
+    #[doc(hidden)]
     pub fn of_source(self, source: u16) -> Self {
         Self {
             after_source: NonZeroU16::new(source.wrapping_add(1)),
@@ -76,7 +77,9 @@ impl WcolError {
         }
     }
 
-    pub fn source(&self) -> Option<u16> {
+    /// Which of the job's sources it is about, where that is known.
+    #[doc(hidden)]
+    pub fn source_index(&self) -> Option<u16> {
         self.after_source.map(|after| after.get() - 1)
     }
 
@@ -138,10 +141,10 @@ mod tests {
         let err = WcolError::new(ErrorClass::BadInput, "row too large").context("wcs");
         assert_eq!(err.class(), ErrorClass::BadInput);
         assert_eq!(err.as_str(), "wcs: row too large");
-        assert_eq!(err.source(), None);
+        assert_eq!(err.source_index(), None);
         for source in [0, 3] {
             let err = err.clone().of_source(source).context("task");
-            assert_eq!(err.source(), Some(source));
+            assert_eq!(err.source_index(), Some(source));
         }
         assert_eq!(WcolError::from("slot busy").class(), ErrorClass::Bug);
         let codes = [

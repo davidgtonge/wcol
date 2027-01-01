@@ -21,10 +21,10 @@ fn a_name_taken_is_refused() {
     };
     // The file it reads too.
     assert!(refused(Target::File(source.clone())).contains("exists"));
-    assert!(refused(Target::folder(source.join(""))).contains("exists"));
+    assert!(refused(to_folder(source.join(""))).contains("exists"));
     let empty = folder.join("empty");
     fs::create_dir(&empty).unwrap();
-    assert!(refused(Target::folder(empty.clone())).contains("exists"));
+    assert!(refused(to_folder(empty.clone())).contains("exists"));
     assert!(refused(Target::File(empty.clone())).contains("exists"));
     #[cfg(unix)]
     {
@@ -88,7 +88,7 @@ fn a_name_taken_meanwhile_is_kept() {
         ("folder", &full),
         ("empty", &empty),
     ];
-    let targets: [fn(PathBuf) -> Target; 2] = [Target::File, Target::folder];
+    let targets: [fn(PathBuf) -> Target; 2] = [Target::File, to_folder];
     for (at, target) in targets.into_iter().enumerate() {
         for (kind, take) in kinds {
             let raced = format!("raced-{at}-{kind}");
@@ -119,7 +119,7 @@ fn a_name_the_system_does_not_give_is_its_failure() {
     let allow = |folder: &Path, mode| {
         fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
     };
-    for target in [Target::File, Target::folder] {
+    for target in [Target::File, to_folder] {
         let shut = |path: &Path, _: &Progress| allow(path.parent().unwrap(), 0o555);
         let (folder, why) = export_after("shut", target, shut);
         allow(&folder.0, 0o755);
@@ -164,7 +164,7 @@ fn a_failed_export_leaves_nothing() {
     for executor in executors() {
         for target in [
             Target::File(folder.join("out.parquet")),
-            Target::folder(folder.join("out")),
+            to_folder(folder.join("out")),
             split_by("s", folder.join("out")),
         ] {
             export(&source, "SELECT * FROM t", target, None, executor, BUDGET).unwrap_err();
@@ -188,7 +188,7 @@ fn a_stopped_export_leaves_nothing() {
     };
     for target in [
         Target::File(folder.join("out.parquet")),
-        Target::folder(folder.join("out")),
+        to_folder(folder.join("out")),
     ] {
         let sql = "SELECT * FROM t";
         let request = export_request(&source, &file, sql, &target, None, BUDGET).unwrap();
@@ -255,7 +255,7 @@ fn what_a_killed_export_left_is_kept_and_in_no_ones_way() {
 fn a_second_end_waits_until_the_folder_is_removed() {
     let folder = Folder::new("two-ends");
     let progress = Progress::default();
-    let begun = Unfinished::begin(Target::folder(folder.join("out")), &progress).unwrap();
+    let begun = Unfinished::begin(to_folder(folder.join("out")), &progress).unwrap();
     let (removing, begins) = sync_channel(1);
     let first = progress.clone();
     let first = thread::spawn(move || {

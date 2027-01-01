@@ -9,6 +9,7 @@ use wcol_plan::plan::held::Facts;
 use super::{ArrowSchema, NULLABLE};
 
 /// A column of a table.
+#[derive(Debug)]
 pub(super) enum Column {
     Read {
         leaf: Leaf,

@@ -14,7 +14,7 @@ use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
-use crate::export::Target;
+use crate::export::{Folder, Target};
 use crate::open_file::{check_written_here, is_elsewhere};
 use crate::query::Table;
 use wcol_host::usable_memory::{budget_of, usable_memory};
@@ -362,11 +362,11 @@ fn parse_output(given: GivenOutput) -> Result<Option<Output>, String> {
                 )
             }
         },
-        Target::File(path) | Target::Folder { path, .. } => Target::Folder {
+        Target::File(path) | Target::Folder(Folder { path, .. }) => Target::Folder(Folder {
             path,
             partition_by: given.partition_by,
             file_bytes: given.file_bytes,
-        },
+        }),
     };
     Ok(Some(Output {
         target,
@@ -473,10 +473,12 @@ mod tests {
             let args = parse_args(args.into_iter().map(OsString::from))?;
             Ok::<_, String>(args.output.map(|output| output.target))
         };
-        let folder = |path: &str, by: &[&str], bytes| Target::Folder {
-            path: path.into(),
-            partition_by: by.iter().map(|&column| column.into()).collect(),
-            file_bytes: NonZeroU64::new(bytes),
+        let folder = |path: &str, by: &[&str], bytes| {
+            Target::Folder(Folder {
+                path: path.into(),
+                partition_by: by.iter().map(|&column| column.into()).collect(),
+                file_bytes: NonZeroU64::new(bytes),
+            })
         };
         let (by, bytes) = (["--partition-by", "a,b"], ["--target-file-bytes", "9"]);
         let to = |name, more: &[&str]| parse(&[&["--output", name], more].concat());

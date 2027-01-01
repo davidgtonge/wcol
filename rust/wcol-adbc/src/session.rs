@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use wcol::export::{Progress, Target, Unfinished};
+use wcol::export::Target;
 use wcol::package::{part_of_memory, Connection, Files, Named};
 use wcol::query::Query;
-use wcol::{Executor, Threads};
+use wcol::Threads;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_plan::plan::iceberg_table::{tables_read, NamedTable};
@@ -79,9 +79,7 @@ impl Session {
             .schema(at.schema.as_ref().unwrap_or(&self.schema))?;
         schema.create(&at.table, existing, |to: &Path| {
             let (query, threads) = self.query(sql)?;
-            let begin = |target| Unfinished::begin(target, &Progress::default());
-            let to = Target::File(to.into());
-            let exported = query.export(to, None, Executor::Threads(threads), stop, begin)?;
+            let exported = query.export(Target::File(to.into()), None, threads, stop)?;
             Ok(exported.written.rows)
         })
     }

@@ -22,7 +22,7 @@ fn table_of(name: Option<&CStr>, format: &CStr) -> WcolResult<ArrowTable> {
 
 #[test]
 fn a_name_that_is_not_utf_8_is_refused() {
-    let why = table_of(Some(c"caf\xe9"), c"l").err().expect("refused");
+    let why = table_of(Some(c"caf\xe9"), c"l").expect_err("refused");
     assert_eq!(why.class(), ErrorClass::BadInput);
     assert!(why.as_str().starts_with("column 2 of 2: "), "{why}");
     assert!(why.as_str().ends_with("not UTF-8"), "{why}");
@@ -35,7 +35,7 @@ fn a_name_that_is_not_utf_8_is_refused() {
 /// Unlike one that WCOL does not know, which is refused once a query reads the column.
 #[test]
 fn a_type_that_is_not_utf_8_is_refused() {
-    let why = table_of(Some(c"a"), c"\xe9").err().expect("refused");
+    let why = table_of(Some(c"a"), c"\xe9").expect_err("refused");
     assert_eq!(why.class(), ErrorClass::BadInput);
     assert!(why.as_str().starts_with("column 2 of 2: "), "{why}");
     assert!(table_of(Some(c"a"), c"unknown").is_ok());

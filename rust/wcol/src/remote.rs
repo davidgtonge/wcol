@@ -62,6 +62,7 @@ impl Default for Stores {
 impl Stores {
     /// Those of a host that caches what it reads, `at_once` requests of each in flight: no file
     /// keeps its end, as the cache has a small one whole from the first read of it.
+    #[doc(hidden)]
     pub fn new(at_once: usize) -> Self {
         Self {
             at_once,

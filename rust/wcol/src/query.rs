@@ -21,15 +21,14 @@ use wcol_plan::plan::physical_plan::ParquetMetadataCatalog;
 use wcol_plan::plan::{ResultType, TableFile};
 
 use crate::arrow_c::ArrowTable;
-use crate::export::{self, parquet_job, write_export, Exported, Target, Unfinished};
+use crate::export::{self, parquet_job, write_export, Exported, Progress, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
     clock, default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner,
     LOCAL_GRAPH_ROWS, NEVER,
 };
-pub use crate::open_file::{check_written_here, is_elsewhere};
 #[doc(hidden)]
-pub use crate::open_file::{Lent, RemoteVersion};
+pub use crate::open_file::{check_written_here, is_elsewhere, Lent, RemoteVersion};
 use crate::open_file::{OpenFile, Place, ToOpen};
 use wcol_host::run_native::{Executor, Source, Threads, IO_PLACES};
 
@@ -150,6 +149,7 @@ impl Column {
 /// Rows of an answer, by value: one vector of values for each of its [`Column`]s, in their
 /// order, none of them a dictionary's. A column whose rows here are all NULL may come as
 /// integers, whatever its type.
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct Batch {
     /// How many rows there are.
@@ -240,7 +240,7 @@ impl Tables {
     /// `why` a query of these failed, led by the name of the file it is about, if it is about one:
     /// the tables a job's steps wrote come after these, and have none.
     fn naming(&self, why: WcolError) -> WcolError {
-        let source = why.source().map(usize::from);
+        let source = why.source_index().map(usize::from);
         match source
             .and_then(|at| self.open_files().nth(at))
             .map(|open| &open.from)
@@ -252,12 +252,14 @@ impl Tables {
     }
 
     /// Whether any file is not on this machine.
+    #[doc(hidden)]
     pub fn any_elsewhere(&self) -> bool {
         self.open_files()
             .any(|open| matches!(open.from, Place::Elsewhere { .. }))
     }
 
     /// What a query of them has left of `memory` bytes, beside what is kept there of files elsewhere.
+    #[doc(hidden)]
     pub fn memory_beside(&self, memory: u64) -> u64 {
         let held = self.open_files().map(|open| match &open.from {
             Place::Elsewhere { file, .. } => file.held_bytes(),
@@ -267,6 +269,7 @@ impl Tables {
     }
 
     /// The scans of a query on `workers` within `memory` bytes, if it is not told.
+    #[doc(hidden)]
     pub fn scans(&self, workers: usize, memory: u64) -> u32 {
         match self.any_elsewhere() {
             true => remote_scans(workers, memory),
@@ -275,6 +278,7 @@ impl Tables {
     }
 
     /// The threads of a query on `workers`.
+    #[doc(hidden)]
     pub fn threads(&self, workers: usize) -> Threads {
         let mut threads = Threads::new(workers);
         if self.any_elsewhere() {
@@ -393,11 +397,24 @@ impl Query {
         })
     }
 
-    /// Run it on `executor` until `stop` is set, writing its rows as Parquet to `target`, in
-    /// row groups of at most `row_group_rows`, or as large as DuckDB's. Once it is planned `begin`
-    /// is given `target`, and gives the place to write them ([`Unfinished::begin`]): a caller may
-    /// have to see that nothing is left of it should the process stop.
+    /// Run it on `threads` until `stop` is set, writing its rows as Parquet to `target`, in row
+    /// groups of at most `row_group_rows`, or as large as DuckDB's.
     pub fn export(
+        &self,
+        target: Target,
+        row_group_rows: Option<NonZeroU32>,
+        threads: Threads,
+        stop: &AtomicBool,
+    ) -> WcolResult<Exported> {
+        let begin = |target| Unfinished::begin(target, &Progress::default());
+        self.export_from(target, row_group_rows, threads.into(), stop, begin)
+    }
+
+    /// [`Self::export`] on `executor`. Once it is planned `begin` is given `target`, and gives the
+    /// place to write its rows ([`Unfinished::begin`]): the `wcol` command has to see that nothing is
+    /// left of it should the process stop.
+    #[doc(hidden)]
+    pub fn export_from(
         &self,
         target: Target,
         row_group_rows: Option<NonZeroU32>,

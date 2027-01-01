@@ -27,11 +27,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 - **To embed it,** turn its default features off: they are for the `wcol` command. Then turn on what
-  you read: `zstd` and `gzip` for Parquet's pages, `csv` for CSV files.
+  you read: `zstd` and `gzip` for Parquet's pages, `csv` for CSV files. `remote` reads files in S3 and
+  at URLs. Leave `alloc-track-native`, `iceberg`, `kmeans` and `test-support` off: they are for WCOL's
+  own programs and tests.
 - **For `RecordBatch`es** of the `arrow` crates, add
-  [`wcol-arrow`](https://crates.io/crates/wcol-arrow).
+  [`wcol-arrow`](https://github.com/davidgtonge/wcol/tree/main/rust/wcol-arrow).
 - **In a program that uses DataFusion,** take
-  [`wcol-datafusion`](https://crates.io/crates/wcol-datafusion) instead.
+  [`wcol-datafusion`](https://github.com/davidgtonge/wcol/tree/main/rust/wcol-datafusion) instead.
 
 [The guide](https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md) says how answers stream, how
 to cancel a query, and which build settings matter. WCOL is new, and its names may still change in a

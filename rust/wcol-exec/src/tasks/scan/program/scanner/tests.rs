@@ -548,7 +548,10 @@ fn a_scanner_s_error_says_what_is_wrong_and_where() {
     for (error, class, text) in cases {
         let described = describe(error, &names, &row_groups);
         assert_eq!((described.class(), described.as_str()), (class, text));
-        assert_eq!(described.source(), text.contains("row group").then_some(3));
+        assert_eq!(
+            described.source_index(),
+            text.contains("row group").then_some(3)
+        );
         let unscannable = WcolError::from(Unscannable::Scanner(described.clone()));
         assert_eq!(unscannable, described);
     }

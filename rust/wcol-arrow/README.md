@@ -10,4 +10,4 @@ and gives its answers as them, without a copy.
 
 [The guide](https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md) has an example of each. The
 engine is a package apart, whose library is called `wcol`. In a program that uses DataFusion, take
-[`wcol-datafusion`](https://crates.io/crates/wcol-datafusion) instead.
+[`wcol-datafusion`](https://github.com/davidgtonge/wcol/tree/main/rust/wcol-datafusion) instead.

@@ -23,14 +23,20 @@ use wcol_predicate::CmpOp;
 pub(super) fn exists_values(query: &mut Written<'_>) -> Result<(), PlanError> {
     let mut made = Ok(());
     visit_queries(query, &mut |query| {
-        for test in query.where_.iter_mut().chain(&mut query.having) {
-            made = made.and_then(|()| values_in(test, true));
-        }
-        for expr in exprs_mut(query) {
-            made = made.and_then(|()| values_in(expr, false));
+        if made.is_ok() {
+            made = values_of(query);
         }
     });
     made
+}
+
+/// [`exists_values`] of `query`'s own clauses.
+fn values_of(query: &mut Written<'_>) -> Result<(), PlanError> {
+    let mut tests = [query.where_.take(), query.having.take()];
+    (tests.iter_mut().flatten()).try_for_each(|test| values_in(test, true))?;
+    (exprs_mut(query).into_iter()).try_for_each(|expr| values_in(expr, false))?;
+    [query.where_, query.having] = tests;
+    Ok(())
 }
 
 /// Each EXISTS in `expr`, its nested queries aside, as a value: one for every row where its query

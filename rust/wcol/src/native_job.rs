@@ -607,6 +607,7 @@ mod tests {
     use std::sync::Arc;
 
     use wcol_host::run_native::{Order, Threads};
+    use wcol_plan::plan::job_plan::{Make, Nulls};
     use wcol_plan::plan::TableFile;
 
     use super::*;
@@ -697,75 +698,73 @@ mod tests {
         );
     }
 
-    /// The step that finds a set groups its values, so that each counts once towards the most a
-    /// set may have, but not a key's, which are each another already: those it can stop reading. No
-    /// step runs for more of a key's values than that, where the footer tells.
-    #[test]
-    fn a_sets_step_groups_no_values_of_a_key() {
+    /// The first step of `sql`, of the sample and of the feature tests' `small`, which makes a set,
+    /// and whether its scans group what they read: `None` of any other.
+    fn sets_step(small: &str, sql: &str) -> Option<(Make, bool)> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let hits = File::open(root.join("data/hits_subset_500k.parquet")).unwrap();
-        let groups = |own: &str, file: &str, column: &str, filter: &str| {
-            let small = root.join("tests/fixtures/features").join(file);
-            let small = File::open(small).unwrap();
-            let tables = [NativeTable::one("hits"), NativeTable::one("small")];
-            let sql = format!(
-                "SELECT COUNT(*) FROM hits JOIN small ON hits.{own} = small.{column} \
-                 WHERE small.{column} {filter}"
-            );
-            let hints = PlannerHints {
-                graph_rows: Some(LOCAL_GRAPH_ROWS),
-                ..PlannerHints::native(None)
-            };
-            let request = PlanRequest {
-                max_nodes: 4,
-                batch_rows: 1024,
-                job: json_job(&tables, &sql, 10, hints),
-                files: [&hits, &small]
-                    .map(|file| TableFile::Parquet(footer(file).unwrap()))
-                    .into(),
-                iceberg: Vec::new(),
-                append: None,
-                statistics: Vec::new(),
-                min_bytes_per_node: None,
-                hash_reducers: None,
-            };
-            let JobPlan::Made(exec, Make::Set(_)) = plan(&request).unwrap() else {
-                return None;
-            };
-            let ExecutionPlan::Graph(graph) = exec else {
-                panic!("the footer gives the set of {column}");
-            };
-            Some(graph.tasks.iter().any(|task| match &task.program {
-                TaskProgram::Scan(scan) => !scan.output.combines().is_empty(),
-                _ => false,
-            }))
+        let table = |name, file| Table::new(name, vec![root.join(file)]);
+        let tables = Tables::open(vec![
+            table("hits", "data/hits_subset_500k.parquet"),
+            table("small", &format!("tests/fixtures/features/{small}.parquet")),
+        ]);
+        let query = Query::new(Arc::new(tables.unwrap()), sql, Limits::new(4, 1 << 30));
+        let first = query.planned(Threads::new(4)).unwrap().first.unwrap();
+        let JobPlan::Made(exec, make @ (Make::Set(_) | Make::Bits(..))) = first else {
+            return None;
         };
-        assert_eq!(
-            groups("WatchID", "decimals.parquet", "id", "<> 3"),
-            Some(false)
-        );
+        let ExecutionPlan::Graph(graph) = exec else {
+            panic!("the footer gives the set of {sql}");
+        };
+        let groups = graph.tasks.iter().any(|task| match &task.program {
+            TaskProgram::Scan(scan) => !scan.output.combines().is_empty(),
+            _ => false,
+        });
+        Some((make, groups))
+    }
+
+    /// The step that finds a set groups its values, so that each counts once towards the most a
+    /// set may have, but not integers near each other, which its scans mark as bits. No step runs
+    /// for more of a key's values than that, where the footer tells.
+    #[test]
+    fn a_sets_step_groups_only_values_far_apart() {
+        let groups = |own: &str, file: &str, column: &str, filter: &str| {
+            let sql = format!(
+                "SELECT COUNT(*) FROM small WHERE small.{column} {filter} AND small.{column} < \
+                 (SELECT MAX(Age) FROM hits WHERE hits.{own} = small.{column})"
+            );
+            sets_step(file, &sql).map(|(_, groups)| groups)
+        };
+        assert_eq!(groups("WatchID", "decimals", "id", "<> 3"), Some(false));
         // A set may have 138, seven in ten of what `SearchEngineID` can by its footer.
-        let few = groups(
-            "SearchEngineID",
-            "decimals.parquet",
-            "id",
-            "BETWEEN 1 AND 9",
-        );
-        assert_eq!(few, Some(false));
-        let many = groups(
-            "SearchEngineID",
-            "decimals.parquet",
-            "id",
-            "BETWEEN 1 AND 160",
-        );
-        assert_eq!(many, None);
-        // 22 counters in 200 rows, and ids drawn at random, which many rows may share.
-        for column in ["CounterID", "UserID"] {
+        let of_search = |filter| groups("SearchEngineID", "decimals", "id", filter);
+        assert_eq!(of_search("BETWEEN 1 AND 9"), Some(false));
+        assert_eq!(of_search("BETWEEN 1 AND 160"), None);
+        // 22 counters in 200 rows, and ids drawn at random.
+        for (column, grouped) in [("CounterID", false), ("UserID", true)] {
             assert_eq!(
-                groups("WatchID", "codec_snappy.parquet", column, "<> 3"),
-                Some(true)
+                groups("WatchID", "codec_snappy", column, "<> 3"),
+                Some(grouped)
             );
         }
+    }
+
+    /// An IN of more integers than a list has takes them as bits, and no join.
+    #[test]
+    fn a_large_set_of_integers_is_read_as_bits() {
+        let is_bits = |tested: &str, of: &str| {
+            let sql =
+                format!("SELECT COUNT(*) FROM hits WHERE {tested} IN (SELECT {of} FROM hits)");
+            matches!(
+                sets_step("tiny", &sql),
+                Some((Make::Bits(_, Nulls::Tested), false))
+            )
+        };
+        assert!(is_bits("EventTime", "EventTime"));
+        // Integers from one end of 64 bits to the other.
+        assert!(!is_bits("WatchID", "WatchID"));
+        // What an IN compares as other than integers.
+        assert!(!is_bits("EventTime + 0.5", "EventTime"));
+        assert!(!is_bits("EventTime", "EventTime + 1"));
     }
 
     /// A job whose step, or the graph that tests for what it found, has too little memory runs again
@@ -773,22 +772,24 @@ mod tests {
     #[test]
     fn a_refused_job_runs_again_without_its_implied_sets() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let [hits, tiny] = [
+        let [hits, small] = [
             "data/hits_subset_500k.parquet",
-            "tests/fixtures/features/tiny.parquet",
+            "tests/fixtures/features/codec_snappy.parquet",
         ]
         .map(|file| File::open(root.join(file)).unwrap());
-        let tables = [NativeTable::one("hits"), NativeTable::one("tiny")];
-        let sql = "SELECT COUNT(*) FROM hits JOIN tiny ON RegionID = id WHERE n = 70";
+        let tables = [NativeTable::one("hits"), NativeTable::one("small")];
+        // Keys that repeat, which a scan can't look up.
+        let sql = "SELECT COUNT(*) FROM hits JOIN small ON hits.RegionID = small.CounterID \
+                   WHERE small.CounterID <> 20";
         let hints = PlannerHints {
             graph_rows: Some(LOCAL_GRAPH_ROWS),
-            ..PlannerHints::native(None)
+            ..PlannerHints::native(Some(1 << 30))
         };
         let request = PlanRequest {
             max_nodes: 4,
             batch_rows: 1024,
             job: json_job(&tables, sql, 10, hints),
-            files: [&hits, &tiny]
+            files: [&hits, &small]
                 .map(|file| TableFile::Parquet(footer(file).unwrap()))
                 .into(),
             iceberg: Vec::new(),
@@ -797,7 +798,7 @@ mod tests {
             min_bytes_per_node: None,
             hash_reducers: None,
         };
-        let sources = [Source::File(&hits), Source::File(&tiny)];
+        let sources = [Source::File(&hits), Source::File(&small)];
         let on = Runner::new(&sources, Order::Tiers.into());
         let JobPlan::Made(exec, make) = plan(&request).unwrap() else {
             panic!("no step finds the set");

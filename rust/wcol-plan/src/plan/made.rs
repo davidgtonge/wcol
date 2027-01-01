@@ -5,6 +5,7 @@ use std::sync::Arc;
 use wcol_data::error::WcolResult;
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::lookup::{Lookup, LookupOf};
+use wcol_exec::tasks::scan::program::BitsOf;
 use wcol_predicate::Bits;
 
 use crate::plan::sql_parser::{Answer, Value};
@@ -16,6 +17,19 @@ pub enum Make {
     Lookup(LookupOf),
     /// A set of integers that scans test for.
     Set(SetOf),
+    /// The same, of rows that hold them as bits ([`Keep::Bits`]).
+    ///
+    /// [`Keep::Bits`]: wcol_exec::tasks::scan::program::Keep::Bits
+    Bits(BitsOf, Nulls),
+}
+
+/// What a NULL among a set's rows is to its reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nulls {
+    /// Nothing: no key equals it.
+    Unmatched,
+    /// Another value, by which a test that finds no match is NULL: no bits have it.
+    Tested,
 }
 
 /// What [`Make::read`] made.
@@ -45,6 +59,7 @@ impl Make {
         Ok(match self {
             Self::Lookup(of) => Made::Lookup(Lookup::read(rows, of)?.map(Arc::new)),
             Self::Set(of) => Made::Set(of.read(rows)?),
+            &Self::Bits(of, nulls) => Made::Set(bits(rows, of, nulls)?.map(Answer::Ints)),
         })
     }
 }
@@ -61,6 +76,29 @@ impl SetOf {
         Ok((integers.len() as u64 <= self.listed)
             .then(|| Answer::Values(integers.into_iter().map(Value::Int).collect())))
     }
+}
+
+/// The integers of row frames `rows`, whose one column has them as `of` says: `None` of more than are
+/// of use, or with a NULL that counts.
+fn bits(rows: &[u8], of: BitsOf, nulls: Nulls) -> WcolResult<Option<Bits>> {
+    let (mut words, mut is_null) = (Vec::new(), false);
+    for batch in batches(rows)? {
+        let mut storage = Vec::new();
+        let view = batch.view_with(&mut storage);
+        for column in view.columns {
+            for row in 0..view.row_count {
+                match column.entry(row)? {
+                    None => is_null = true,
+                    Some(Entry::Int(row)) => words.push(((row >> 32) as u32, row as u32)),
+                    Some(_) => return Err("the bits of a set that are no integers".into()),
+                }
+            }
+        }
+    }
+    let bits = Bits::joined(of.least, of.span, words.into_iter());
+    let bits = bits.ok_or("the bits of a set past its greatest integer")?;
+    let is_of_use = bits.count() as u64 <= of.most && !(is_null && nulls == Nulls::Tested);
+    Ok(is_of_use.then_some(bits))
 }
 
 /// The integers of column `column` in row frames `rows`, but for its NULLs, which equal no key.

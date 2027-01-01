@@ -157,7 +157,8 @@ fn answers_are_the_joins(at: usize, least: i64, step: i64, repeated: bool) {
     let named = |name, path: &TempPath| Table::new(name, vec![path.to_path_buf()]);
     let tables = vec![named("big", &big_path), named("small", &small_path)];
     let tables = Arc::new(Tables::open(tables).unwrap());
-    for less in [5, 1, 0] {
+    // The rows without a key have a 7.
+    for less in [8, 5, 1, 0] {
         let mut matches = BTreeMap::<i64, u64>::new();
         let kept = || small.iter().filter(|(_, value)| *value < less);
         for key in kept().filter_map(|(key, _)| *key) {
@@ -184,6 +185,11 @@ fn answers_are_the_joins(at: usize, least: i64, step: i64, repeated: bool) {
                     Limits::new(THREADS as u32, memory),
                 );
                 let ran = query.json(0, Executor::Threads(Threads::new(THREADS)));
+                // No row is kept, which a query of its own can say sooner.
+                if case.name == "NOT IN" && side.has_null {
+                    assert!(ran.is_err(), "{sql}");
+                    continue;
+                }
                 let ran = ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
                 let answer: serde_json::Value = serde_json::from_str(&ran.json).unwrap();
                 let case = (case.name, least, step, less, memory);

@@ -36,7 +36,7 @@ use crate::plan::job::{
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
-pub use crate::plan::made::{Made, Make};
+pub use crate::plan::made::{Made, Make, Nulls};
 use crate::plan::made_rows::one_row;
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{

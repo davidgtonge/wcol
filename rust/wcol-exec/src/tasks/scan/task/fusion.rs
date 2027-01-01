@@ -148,7 +148,7 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
         ScanOutput::Rows(rows) => {
             let mut ids = rows.columns.clone();
             match &rows.keep {
-                Keep::All | Keep::Any(_) => {}
+                Keep::All | Keep::Any(_) | Keep::Bits(_) => {}
                 Keep::Top(top) => {
                     for key in &top.keys {
                         if let SortTarget::Column(column) = key.target {

@@ -46,6 +46,7 @@ mod result_types;
 mod scalar;
 mod series;
 mod split;
+mod tested;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "trino")]
@@ -78,6 +79,7 @@ use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
 pub use series::{name_unnested, Series};
+pub use tested::tested;
 #[cfg(feature = "trino")]
 pub use trino::{from_trino, Alike};
 pub use unnest::unnest;

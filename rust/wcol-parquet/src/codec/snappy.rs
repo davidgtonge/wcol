@@ -114,7 +114,9 @@ fn elements(
             let (left, end) = quick(usize::from(tag), after, pos, out);
             (rest, pos) = (&rest[rest.len() - left..], end);
         }
-        // The element it stopped at, exactly. A tag and the four bytes after it, read at once,
+        let (left, end) = numbers(rest, pos, out);
+        (rest, pos) = (&rest[rest.len() - left..], end);
+        // The element they stopped at, exactly. A tag and the four bytes after it, read at once,
         // whatever the element needs of them; the last few bytes of a piece are left to the
         // stages.
         let &[tag, b1, b2, b3, b4, ..] = rest else {
@@ -141,8 +143,9 @@ fn elements(
 
 /// Decompress elements in whole pieces, from `tag` and the bytes after it, `rest`, to `pos` in
 /// the page on: the bytes left, from the tag of the element it stops at, and where the page is
-/// written to. It stops near the end of either, and at an element to take exactly: a literal
-/// whose length follows its tag, or near the page's start; a four-byte copy; a corrupt copy.
+/// written to. It stops near the end of either; at an element to take exactly: a literal whose
+/// length follows its tag, or near the page's start; a four-byte copy; a corrupt copy; and
+/// after a run of literals and copies in turn that [`numbers`] may go on with.
 // Out of line, so that the code it would be inlined into cannot take its registers, and given
 // only what its loop uses: x86-64 has just enough, and `pos` on the stack cost it 0.37
 // instructions more per decompressed byte; the next tag there would hold up every element.
@@ -163,8 +166,9 @@ fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (us
     // place comes from this tag alone, not the table, and `rest` starts past the tag, so that
     // the place is an offset to load from, with no sum to wait for. The next tag is read before
     // the element moves, so that a branch mispredicted there does not hold it up.
+    let mut recent = 0u32;
     while let Some(next) = rest.first_chunk::<SLOP>() {
-        if out[pos..].len() < SLOP {
+        if out[pos..].len() < SLOP || recent == IN_TURN {
             break;
         }
         let form = FAST[tag] as usize;
@@ -185,9 +189,53 @@ fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (us
         } else {
             copy_back(out, pos, offset, len);
         }
+        // By its length, which is at hand, rather than its tag, for want of registers.
+        recent = recent << 1 | u32::from(len < 4);
         (tag, rest, pos) = (next_tag, &rest[skip + 1..], pos + len);
     }
     (rest.len() + 1, pos)
+}
+
+/// The last 32 elements, a bit each, the latest lowest and set for one of fewer than 4 bytes,
+/// as only a literal is: 16 such literals and 16 copies in turn, a copy last.
+const IN_TURN: u32 = 0xaaaa_aaaa;
+
+/// Decompress a run of numbers from the tag that `rest` starts with, to `pos` in the page on:
+/// what is left, as [`quick`] gives it. A number is that of `offset` bytes before it but for its
+/// low bytes, as most are in a column in no order: a literal of 1 to 4 bytes, then a copy of
+/// the others, 8 bytes in all at most, from at least 8 back.
+///
+/// It takes the two elements in one step of the chain from tag to tag, as the word that holds
+/// the literal's tag holds the copy's too; and it writes them as one word, which is what the
+/// next number like it reads. But it finds each number by a branch, which string pages would
+/// mispredict, so `quick` looks out for a run of them.
+// Out of line, as `quick`.
+#[inline(never)]
+fn numbers(mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (usize, usize) {
+    while let (Some(&head), true) = (rest.first_chunk::<8>(), out.len() - pos >= 8) {
+        let word = u64::from_le_bytes(head);
+        let tag = (word & 0xff) as usize;
+        // Past the literal: its tag is four times its length less one, so twice it is that in
+        // bits. The shift takes only the low 6 bits of `word` doubled, which saves masking it.
+        let after = (word >> 16).wrapping_shr((word as u32) << 1);
+        let copy = (after & 0xff) as usize;
+        let form = usize::from(TAGS[copy]);
+        // 0 if it is not a copy, or is a four-byte one.
+        let offset = form & 0x700 | (after >> 8) as usize & MASKS[copy & 3] as usize;
+        let len = (tag >> 2) + 1 + (form & 0xff);
+        if tag & 0xf3 != 0 || len > 8 || !(8..=pos).contains(&offset) {
+            break;
+        }
+        let Some(&earlier) = out[pos - offset..].first_chunk::<8>() else {
+            break;
+        };
+        let low = u64::MAX >> (56 - 2 * tag);
+        let number = word >> 8 & low | u64::from_le_bytes(earlier) & !low;
+        out[pos..][..8].copy_from_slice(&number.to_le_bytes());
+        // Two offsets, as the first is known sooner.
+        (rest, pos) = (&rest[(tag >> 2) + 3..][copy & 3..], pos + len);
+    }
+    (rest.len(), pos)
 }
 
 /// The bytes of the word after a tag that the fast loop takes as its offset: one or two for

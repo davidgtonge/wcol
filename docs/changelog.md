@@ -4,7 +4,11 @@ What each release changed for the people who use it. [The releases](https://gith
 
 ## v0.3.0
 
-1 January 2027. WCOL's engine is on crates.io, for programs in Rust. Two kinds of query that were refused now run.
+1 January 2027. WCOL's engine is on crates.io, for programs in Rust. This release also puts right a wrong answer that v0.2.4 can give with little memory, so move to it if you use v0.2.4. Two kinds of query that were refused now run.
+
+### A wrong answer, now right
+
+- **A `LIMIT` in a nested query could be lost in v0.2.4, with no error.** It took a query that keeps the rows whose key is in a list, as `WHERE id IN (SELECT … LIMIT 10)`, a join inside that list's query, and a memory limit near the least that the query runs in. In our tests that was about 8 MB for each thread or less. Earlier versions were not affected. Queries with joins and as little memory could also fail with `Parquet footer: its Thrift is not well-formed`. Now they answer, or say that they need more memory. ([#932](https://github.com/davidgtonge/wcol/pull/932))
 
 ### For programs in Rust
 

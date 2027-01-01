@@ -107,7 +107,7 @@ export function howItWorks(diagram: string): string {
 </ul>
 
 <h2>Step by step</h2>
-<p>Four pages show the parts at work, with real data:</p>
+<p>Five pages show the parts at work, with real data:</p>
 ${walkthroughList}
 <p>Read more in the <a href="${MAIN}/docs/architecture.md">architecture document</a> and the <a href="${GITHUB}/tree/main/docs/diary">notes on what we tried</a>.</p>`;
 }

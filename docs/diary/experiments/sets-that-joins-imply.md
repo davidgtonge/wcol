@@ -1,6 +1,6 @@
 # Sets that joins imply: which to try, and how to hold them
 
-> **Partial** · adopted: [#862](https://github.com/davidgtonge/wcol/pull/862), [#907](https://github.com/davidgtonge/wcol/pull/907), [#908](https://github.com/davidgtonge/wcol/pull/908), [#909](https://github.com/davidgtonge/wcol/pull/909) and sets for an EXISTS · not adopted: a bitmap, cheaper lists, a stricter rule
+> **Partial** · adopted: [#862](https://github.com/davidgtonge/wcol/pull/862), [#907](https://github.com/davidgtonge/wcol/pull/907), [#908](https://github.com/davidgtonge/wcol/pull/908), [#909](https://github.com/davidgtonge/wcol/pull/909) and sets for an EXISTS · adopted since: a list that holds its numbers as bits · not adopted: bits sent from the step to the scan, a stricter rule
 
 ## Hypothesis
 
@@ -41,4 +41,6 @@ At scale 1 with 4 threads it gained with 18,721 keys (128 → 104) and lost with
 
 Partial. Lists stay, and the step that finds a set stops at the first value too many. Where the footers tell that a filter keeps too many keys, as in Q4, no step runs. The stricter rule was rejected.
 
-The bitmap is open. It could help Q4, at most as the table shows, but not Q12 at 4 threads, and needs a second form of a set's values from the step to the scan.
+A list now holds its numbers as bits itself (`wcol-predicate/src/list.rs`), where those take at most 16 bytes a number or 128 KiB. Before, the scan looked each row's key up in a hash table, which was 11% of Q9's processor time and 10.5% of Q7's. The list still travels as values, so nothing but the test changed. At scale 5 with 4 threads the processor time of Q7, Q8, Q9, Q17 and Q20 fell by 6 to 15%. Testing every list this way, however far apart its numbers, would have cost more memory than a list may hold.
+
+Sending the bits from the step to the scan is open. It could help Q4, at most as the table shows, but not Q12 at 4 threads, and needs a second form of a set's values from the step to the scan.

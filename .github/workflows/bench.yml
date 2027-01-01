@@ -3,7 +3,7 @@ name: Bench
 on:
   workflow_dispatch:
     inputs:
-      base: { default: dda9ee28a29a, type: string }
+      base: { default: dda9ee28a4f3f7abf94bf5f3867c0e9cfb6b661e, type: string }
       scale: { default: '10', type: string }
       runs: { default: '4', type: string }
 permissions:

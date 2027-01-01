@@ -27,10 +27,10 @@ use wcol_data::mask::words_for;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_predicate::Predicate;
 
+use super::keys;
 use super::program::{JoinKind, JoinProgram, KeyPair, Renamed, Sides};
 use super::table::{
-    key_text, no_rows, parted_by_match, table_bytes, with_text_ids, BuildTable, JOINED_TEXT_BYTES,
-    KEY_PART_BYTES,
+    no_rows, parted_by_match, table_bytes, with_text_ids, BuildTable, JOINED_TEXT_BYTES,
 };
 use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
@@ -269,7 +269,8 @@ impl JoinTask {
             }
             Stage::Probing(probing) => {
                 if let Some(batch) = probing.probes.pop_front() {
-                    probing.probe = Probe::start(&self.key, &mut self.probe_hashes, batch)?;
+                    probing.probe =
+                        Probe::start(&probing.table, &self.key, &mut self.probe_hashes, batch)?;
                     return Ok(JoinAction::Progress);
                 }
             }
@@ -468,10 +469,8 @@ impl JoinTask {
         let Stage::Holding(held) = &mut self.stage else {
             return Err("a second table over a probe's build rows".into());
         };
-        let rows = 1 + (held.rows.iter().map(OwnedWcolBatch::row_count)).sum::<usize>();
         let bytes: usize = held.rows.iter().map(OwnedWcolBatch::heap_bytes).sum();
-        let text = held.rows.iter().map(|rows| key_text(rows, &self.key)).sum();
-        let table = table_bytes(rows, self.key.len(), text)
+        let table = table_bytes(&held.rows, &self.key)?
             .saturating_add(bytes)
             .saturating_add(self.spill.held());
         let copying = table.saturating_add(bytes);
@@ -617,8 +616,8 @@ pub fn task_bytes(
         Some(filter(&program.filter) + filter(&program.residual)),
         // Its kept mask, a probe batch's matched flags and a batch's pairs' probe rows.
         Some(words_for(batch_rows) * size_of::<u32>() + batch_rows * (1 + size_of::<usize>())),
-        // A probe batch's keys, a text part's bytes within its rows'.
-        Some(batch_rows * (program.keys.len() * KEY_PART_BYTES + size_of::<usize>() + 1)),
+        // A probe batch's keys, a text part's bytes within its rows', and where their chains start.
+        Some(batch_rows * (keys::row_bytes(program.keys.len()) + 2 * size_of::<u32>())),
         // The rows of the one slot it reads at a time, decoded, and copied once as it takes
         // them; then a joined batch.
         slots.decoded_input().and_then(|rows| rows.checked_mul(2)),

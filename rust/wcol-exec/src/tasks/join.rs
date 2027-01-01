@@ -3,6 +3,8 @@
 //! SEMI or ANTI, on integer and text keys. It holds its build side's rows in memory: past its grant
 //! they spill ([`task`]).
 
+mod chains;
+mod keys;
 pub mod program;
 mod table;
 pub mod task;

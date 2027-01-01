@@ -719,6 +719,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   depends on the threads too:** what the number of tasks may change (above) may differ between two
   machines, or two `--threads`. The host says how many it has as it plans
   (`PlannerHints::threads`), and Workers and the browser say nothing.
+- **A window has a task for each 2 million rows** (`window_task_count`), however many threads there
+  are. A task under a rank's limit cuts the rows it holds as they come, and every scan soon waits on
+  it, having two buffers for each task: of few large tasks one cuts at a time, the other threads
+  idle ([diary](diary/experiments/window-task-count.md)).
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as

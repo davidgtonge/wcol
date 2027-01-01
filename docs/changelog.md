@@ -12,9 +12,10 @@ What each release changed for the people who use it. [The releases](https://gith
 - **Whole numbers past 2⁵³** beside a number with a point, as in `id = 9007199254740993.0`, could match the numbers next to them. ([#800](https://github.com/davidgtonge/wcol/pull/800))
 - **Very large `DECIMAL` sums.** Where a group's sum needs more than 18 digits, `HAVING` could take two sums that differ by a cent as equal. ([#827](https://github.com/davidgtonge/wcol/pull/827))
 - **Files written by Parquet.Net.** They can give the wrong range for a column of timestamps. WCOL believed it, so `MIN`, `MAX` and filters could be wrong. ([#734](https://github.com/davidgtonge/wcol/pull/734))
-- **A query nested in another, where both join three tables,** could read a column of the wrong query. ([#553](https://github.com/davidgtonge/wcol/pull/553))
+- **A query nested in another, where both join three tables,** could read a column of the wrong query. Such a query is now refused. ([#553](https://github.com/davidgtonge/wcol/pull/553))
 - **Files that change while a query reads them.** A file on your machine that was overwritten in place could give an answer made of two versions. Now the query fails and says so, in the browser too. ([#595](https://github.com/davidgtonge/wcol/pull/595), [#573](https://github.com/davidgtonge/wcol/pull/573))
-- Two rare forms are refused, as WCOL cannot run them as DuckDB does: a count with a zero before it in a pattern, as `a{01}`, and a fraction as the default of a `LAG` or `LEAD` of a computed `DECIMAL`. ([#885](https://github.com/davidgtonge/wcol/pull/885), [#614](https://github.com/davidgtonge/wcol/pull/614))
+- **`1_000`** in a `SELECT` list, with no name after it, was read as 1. ([#806](https://github.com/davidgtonge/wcol/pull/806))
+- Some rare forms that gave wrong answers are now refused: in a pattern, a count with a zero before it, as `a{01}`, or a set within a set, as `[a&&b]`; a window's frame that ends before it starts; and a fraction as the default of a `LAG` or `LEAD` of a whole number times a fraction, as `LAG(n * 0.5, 1, 0.35)`. ([#885](https://github.com/davidgtonge/wcol/pull/885), [#772](https://github.com/davidgtonge/wcol/pull/772), [#870](https://github.com/davidgtonge/wcol/pull/870), [#614](https://github.com/davidgtonge/wcol/pull/614))
 
 ### More SQL
 
@@ -31,7 +32,7 @@ What each release changed for the people who use it. [The releases](https://gith
 ### Faster
 
 - **Windows.** A query that keeps the first rows of each group, as with `WHERE rn = 1`, drops the other rows as it reads them. Windows over many rows use more of the threads. ([#629](https://github.com/davidgtonge/wcol/pull/629), [#902](https://github.com/davidgtonge/wcol/pull/902))
-- **Joins.** A join runs on every thread, skips rows of the large table that the small one cannot match, and several joins run in a better order. ([#894](https://github.com/davidgtonge/wcol/pull/894), [#862](https://github.com/davidgtonge/wcol/pull/862), [#818](https://github.com/davidgtonge/wcol/pull/818))
+- **Joins.** A join runs on every thread, skips rows of the large table that the small one cannot match, and several joins run in a better order. TPC-H's 22 queries took 28% of the time they did at scale 1. At scale 10, 18 of them took 42%, and four that failed now run. ([#894](https://github.com/davidgtonge/wcol/pull/894), [#862](https://github.com/davidgtonge/wcol/pull/862), [#818](https://github.com/davidgtonge/wcol/pull/818))
 - **Sorted Parquet exports** sort on every thread, where memory has room. ([#717](https://github.com/davidgtonge/wcol/pull/717))
 
 ### Also new
@@ -49,7 +50,7 @@ You can also build these from source. They are not in the downloads yet: a [quer
 - **A column named `all`** needs quotes: `"all"`.
 - **Exit codes.** A file that changes while it is read gives 3. Text that is not SQL, such as a string that never ends, gives 1 and a message that starts with `invalid sql`.
 - **Cloudflare.** Deploy both Workers together. A build needs Node 22.18 and `wasm-metadce`, which comes with `wasm-opt`.
-- **Rust programs** that take Arrow get it from a crate of its own, `wcol-arrow`. [How to use it](arrow.md)
+- **Rust programs** that take Arrow get it from a crate of its own, `wcol-arrow`, and some public types have changed. [How to use it](arrow.md)
 
 ## v0.2.3
 

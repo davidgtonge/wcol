@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { benchmarks } from "../site/benchmarks.ts";
 import { home } from "../site/home.ts";
 import { page, playground } from "../site/pages.ts";
-import { latestRun, readGrid, readPublished } from "../site/results.ts";
+import { latestRun, readGrid, readLowMemory, readPublished } from "../site/results.ts";
 import { ROOT } from "../scripts/harness.ts";
 
 const read = (file: string) => fs.readFileSync(path.join(ROOT, file), "utf8");
@@ -33,11 +33,12 @@ test("theme.css alone names colours, each for light and for dark", () => {
 test("the contents and the links from elsewhere lead to headings of the Benchmarks page", () => {
   const results = path.join(ROOT, "docs/results");
   const [run, grid, published] = [latestRun(results), readGrid(path.join(results, "scaling-grid.csv")), readPublished(path.join(results, "clickbench-published.csv"))];
-  const html = benchmarks(run, grid, published);
+  const html = benchmarks(run, grid, published, readLowMemory(path.join(results, "low-memory-5a0c1e4.csv")));
   const ids = [...html.matchAll(/<h[23] id="([^"]+)"/g)].map((match) => match[1]!);
   const contents = html.slice(html.indexOf('<nav id="contents"'), html.indexOf("</nav>"));
   assert.deepEqual([...contents.matchAll(/href="#([^"]+)"/g)].map((match) => match[1]), ids);
   assert.equal(new Set(ids).size, ids.length);
+  assert.match(html, /<td>96 MB<\/td><td>588 s<\/td><td>103 s<\/td><td>40\.1 GB<\/td>/);
   const links = [...`${home(run, grid, published, 0)}${read("site/build.ts")}`.matchAll(/"\/benchmarks\/#([^"]+)"/g)].map((match) => match[1]!);
   // The Scaling page, now part of this one, had the first two.
   for (const id of ["cores", "startup", ...links]) assert.ok(ids.includes(id), id);

@@ -190,6 +190,23 @@ export function readPublished(file: string): Published[] {
   return published;
 }
 
+/** WCOL over ClickBench's 43 queries, with each query's whole process held to a limit. */
+export type LowMemory = { readonly limitMb: number; readonly seconds: number; readonly slowest: number; readonly writtenGb: number };
+
+const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
+
+/** The first pass at each limit, the least memory last. */
+export function readLowMemory(file: string): LowMemory[] {
+  const rows = parseCsv<"pass" | "memory_limit_mb" | "query" | "seconds" | "spill_written_mb">(fs.readFileSync(file, "utf8"));
+  return distinct(rows.map((row) => Number(row.memory_limit_mb))).reverse().map((limitMb) => {
+    const at = rows.filter((row) => Number(row.memory_limit_mb) === limitMb);
+    const pass = at.filter((row) => row.pass === at[0]!.pass);
+    if (pass.length !== 43) throw new Error(`${pass.length} queries at ${limitMb} MB in ${file}`);
+    const seconds = pass.map((row) => Number(row.seconds));
+    return { limitMb, seconds: sum(seconds), slowest: Math.max(...seconds), writtenGb: sum(pass.map((row) => Number(row.spill_written_mb))) / 1000 };
+  });
+}
+
 export const memoryName = (mib: number) => (mib < 1024 ? `${mib} MiB` : `${mib / 1024} GiB`);
 /** The machine's cores. */
 export const CORES = 6;

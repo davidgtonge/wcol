@@ -41,8 +41,11 @@ pub const BATCH_ROWS: u32 = 8192;
 /// Where an export goes: a name that nothing has yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// One Parquet file.
     File(PathBuf),
+    /// Parquet files in a folder, which the export makes.
     Folder {
+        /// The folder.
         path: PathBuf,
         /// The result's columns its files are split by, each value in a folder of its own.
         partition_by: Vec<String>,
@@ -360,12 +363,15 @@ impl Write for Out {
     }
 }
 
-/// What was written: rows, and files with their bytes.
+/// What was written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Written {
+    /// The answer's rows.
     pub rows: u64,
+    /// The bytes of all the files.
     pub bytes: u64,
+    /// How many files there are.
     pub files: usize,
 }
 
@@ -391,13 +397,16 @@ impl Written {
     }
 }
 
-/// An export's end: what it wrote, and the tasks its graphs ran, at most `most_tasks` a stage in
-/// the one with the least room, if any had too little for more.
+/// What an export did.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Exported {
+    /// What it wrote.
     pub written: Written,
+    /// The tasks it ran.
     pub tasks: usize,
+    /// If the memory had room for fewer tasks than usual, the most it let a stage have: more
+    /// memory may make such an export faster.
     pub most_tasks: Option<u32>,
 }
 

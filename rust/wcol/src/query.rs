@@ -51,10 +51,11 @@ pub struct Table {
     pub name: String,
     /// Its files, in order, of one schema.
     pub files: Vec<PathBuf>,
-    /// What columns hold that the files do not say, or their samples say wrong
-    /// ([`source_type`](wcol_plan::plan::job::source_type)), by name.
+    /// What columns hold that the files do not say, or their samples say wrong, by name:
+    /// [`Logical::Date`], [`Logical::String`], or a [`Logical::Timestamp`] in seconds and not in UTC.
     pub types: Vec<(String, Logical)>,
-    /// Whether a CSV file of it is read as one split ([`TableFile::uncut`]).
+    /// Whether a CSV file of it is read as one split, on one thread: for one whose quoted text
+    /// looks like rows.
     pub uncut: bool,
 }
 
@@ -107,8 +108,11 @@ struct Named {
 /// to since it was opened ([`ErrorClass::Retryable`]).
 #[non_exhaustive]
 pub struct Query {
+    /// The tables it may name.
     pub tables: Arc<Tables>,
+    /// Its text.
     pub sql: String,
+    /// What each run keeps to.
     pub limits: Limits,
 }
 
@@ -127,7 +131,9 @@ impl Query {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Column {
+    /// Its name in the query, or the one SQL gives it.
     pub name: String,
+    /// What its values mean.
     pub ty: ResultType,
 }
 
@@ -146,7 +152,9 @@ impl Column {
 /// integers, whatever its type.
 #[non_exhaustive]
 pub struct Batch {
+    /// How many rows there are.
     pub rows: usize,
+    /// Their values, a column after the other.
     pub columns: Vec<OwnedColumn>,
 }
 

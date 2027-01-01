@@ -108,6 +108,7 @@ fn ended(query: JoinHandle<WcolResult<()>>) -> WcolResult<()> {
 }
 
 impl<T> Answer<T> {
+    /// The answer's columns, known before its rows.
     pub fn columns(&self) -> &[Column] {
         &self.columns
     }

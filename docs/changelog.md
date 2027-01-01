@@ -31,7 +31,7 @@ What each release changed for the people who use it. [The releases](https://gith
 
 ### Faster
 
-- **Windows.** A query that keeps the first rows of each group, as with `WHERE rn = 1`, drops the other rows as it reads them. Windows over many rows use more of the threads. ([#629](https://github.com/davidgtonge/wcol/pull/629), [#902](https://github.com/davidgtonge/wcol/pull/902))
+- **Windows.** A query that keeps the first rows of each group, as with `WHERE rn = 1`, drops the other rows as it reads them. Windows over many rows use more of the threads. Six window queries over 100 million rows took 104 s in all on a 4-CPU arm64 machine, where v0.2.3 took 184 s. ([#629](https://github.com/davidgtonge/wcol/pull/629), [#902](https://github.com/davidgtonge/wcol/pull/902))
 - **Joins.** A join runs on every thread, skips rows of the large table that the small one cannot match, and several joins run in a better order. TPC-H's 22 queries took 28% of the time they did at scale 1. At scale 10, 18 of them took 42%, and four that failed now run. ([#894](https://github.com/davidgtonge/wcol/pull/894), [#862](https://github.com/davidgtonge/wcol/pull/862), [#818](https://github.com/davidgtonge/wcol/pull/818))
 - **Sorted Parquet exports** sort on every thread, where memory has room. ([#717](https://github.com/davidgtonge/wcol/pull/717))
 

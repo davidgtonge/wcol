@@ -3,7 +3,7 @@
 import { type Axis, finishedPanel, heatPanel, heatScale, legend, linePanel, lookOf, type Measure, ratioChart, type Row, rowsPanel, type Scale, secondsText, startupPanel } from "./charts.ts";
 import { contents, type Entry } from "./contents.ts";
 import { GITHUB, MAIN, snippet } from "./pages.ts";
-import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, listed, meanRatio, memoryName, middleStartup, NAME, type Published, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
+import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, listed, type LowMemory, meanRatio, memoryName, middleStartup, NAME, type Published, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
 
 /** The runner and its method are on a branch of their own, in draft pull request #75. */
 const METHOD = `${GITHUB}/blob/ff5251f5/docs/matrix.md`;
@@ -56,7 +56,7 @@ const configurations = (cells: readonly Cell[]) =>
     .map((threads) => `${threadsName(threads)} with ${listed(distinct(cells.filter((cell) => cell.threads === threads).map((cell) => cell.memoryMib)).map(memoryName))}`)
     .join("; ");
 
-export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid, published: readonly Published[]): string {
+export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid, published: readonly Published[], lowMemory: readonly LowMemory[]): string {
   const meanText = (rows: readonly BenchRow[]) => `${meanRatio(rows).toFixed(2)}×`;
   const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/${run}">${text}</a>`;
   const commitLink = (commit: string) => `<a href="${GITHUB}/commit/${commit}">${commit}</a>`;
@@ -259,6 +259,8 @@ export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm:
     return seconds !== null && cell.seconds !== null && seconds < cell.seconds;
   });
 
+  const tightest = lowMemory.at(-1)!;
+
   const sections: readonly Section[] = [
     {
       id: "clickbench",
@@ -284,6 +286,7 @@ ${publishedTable}
       body: `${table(["CPU", "WCOL", "DuckDB", "WCOL / DuckDB", "WCOL faster on"], [ofRun("x86-64", x86), ofRun("arm64", arm)])}
 <p>The ratio is the geometric mean over the queries, with 10 ms added to each time, as ClickBench does. Each engine had 4 threads and 12 GiB of memory on a 4-vCPU GitHub machine. Times are the fastest of five runs, with the file's footer already read.</p>
 <p>WCOL's answers matched DuckDB's on ${matched(x86).length} queries. Q17 has a <code>LIMIT</code> without an <code>ORDER BY</code>, so it has many right answers and was only timed. It is also WCOL's largest lead: without it the ratios are ${meanText(matched(x86))} and ${meanText(matched(arm))}.</p>
+<p>Joins are another matter, and DuckDB is still faster at them. Over the 22 queries of TPC-H, most of which join tables, WCOL took 1.5 to 1.7 times as long as DuckDB in ${runLink("53154772016", "our own run")}. Its answers were all right.</p>
 <p>From ${runLink(x86.run, "this CI run")} on ${dayText(x86.date)}, of commit ${commitLink(x86.commit)}. The numbers are in <a href="${MAIN}/docs/results/${x86.file}">one CSV file</a>.</p>`,
       parts: [
         {
@@ -297,11 +300,6 @@ ${ratioChart(x86, arm)}
 <summary>All timings, in milliseconds</summary>
 ${timings}
 </details>`,
-        },
-        {
-          id: "less-memory",
-          title: "With 1 GiB or less",
-          body: `<p>On 20 December an older build, commit ${commitLink("8c1dd409")}, ran the same queries with 1 GiB for each engine. Both finished all 43, and WCOL took 0.64× DuckDB's time on x86-64 and 0.65× on arm64. With 0.5 GiB WCOL refused 6 of the queries, and with 0.25 GiB it refused 28, because they need more than that to start. GitHub marks ${runLink("50595273163", "the run")} as failed for that reason.</p>`,
         },
       ],
     },
@@ -423,6 +421,17 @@ ${finishedPanels.join("\n")}
 <summary>Which queries failed, and why</summary>
 ${failuresTable}
 </details>`,
+        },
+        {
+          id: "least-memory",
+          title: `All of ClickBench in ${tightest.limitMb} MB`,
+          body: `<p>This is WCOL on the same machine and the same 14.8 GB file, with one thread. We held each query's whole process, the file cache included, to ${tightest.limitMb} MB. It answered all 43 queries in ${(tightest.seconds / 60).toFixed(0)} minutes, and every answer was right.</p>
+${table(
+  ["Memory limit", "All 43 queries", "Slowest query", "Written to disk, all 43"],
+  lowMemory.map(({ limitMb, seconds, slowest, writtenGb }) => [`${limitMb} MB`, `${seconds.toFixed(0)} s`, `${slowest.toFixed(0)} s`, `${writtenGb.toFixed(1)} GB`]),
+)}
+<p>DuckDB 2.0.1 finished 19 of the 43 in ${tightest.limitMb} MB, and WCOL v0.2.4 all of them, on GitHub's machines with one thread each. DuckDB ran out of memory on the other 24 with each of <a href="${GITHUB}/blob/v0.2.4/docs/results/low-memory-duckdb-2.0.1.csv">the six memory settings we tried</a>.</p>
+<p>What does not fit in memory goes to the disk, so it needs a fast one. <a href="${MAIN}/docs/benchmarks.md#in-96-mb-of-memory">How we ran it, and every query's time</a>.</p>`,
         },
         {
           id: "queries-by-memory",

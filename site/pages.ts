@@ -7,7 +7,7 @@ export const GITHUB = "https://github.com/davidgtonge/wcol";
 export const MAIN = `${GITHUB}/blob/main`;
 export const LATEST = `${GITHUB}/releases/latest/download`;
 /** The latest release, for the footer and the features. */
-export const RELEASE = "v0.2.3";
+export const RELEASE = "v0.2.4";
 
 const NAV = [
   ["/", "WCOL"],
@@ -25,7 +25,7 @@ function nav(current: Route): string {
   return `<nav class="site-nav" aria-label="Site">${links.join("")}<theme-toggle></theme-toggle></nav>`;
 }
 
-const FOOTER = `<footer class="site-footer"><a href="${GITHUB}">GitHub</a><a href="${MAIN}/LICENSE">MIT licence</a><a href="${GITHUB}/releases/tag/${RELEASE}">${RELEASE}</a><a href="${MAIN}/ROADMAP.md">Roadmap</a><span>Dave Tonge</span></footer>`;
+const FOOTER = `<footer class="site-footer"><a href="${GITHUB}">GitHub</a><a href="${MAIN}/LICENSE">MIT licence</a><a href="${GITHUB}/releases/tag/${RELEASE}">${RELEASE}</a><a href="/docs/changelog/">Changelog</a><a href="${MAIN}/ROADMAP.md">Roadmap</a><span>Dave Tonge</span></footer>`;
 
 /** What the links and their toggle need. The script comes before anything is drawn. */
 const NAV_HEAD = `<script src="/theme.js"></script>

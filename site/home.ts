@@ -1,7 +1,7 @@
 /** The home page: the README's text, shortened, with the evidence for its claims and the downloads. */
 
 import { quickstart } from "./docs.ts";
-import { GITHUB, LATEST, MAIN } from "./pages.ts";
+import { GITHUB, LATEST } from "./pages.ts";
 import { type BenchRun, bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME, type Published, totalSeconds } from "./results.ts";
 
 const DOWNLOADS = [
@@ -41,14 +41,14 @@ export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: Bench
   return `<h1>A high-performance query engine written in safe, readable Rust</h1>
 <p class="lead">WCOL runs SQL on Parquet files, CSV and Iceberg tables, in very little memory. The same engine runs on your machine, in your browser and on Cloudflare. <a href="/docs/#features">See what works where</a>.</p>
 <p class="actions"><a class="primary" href="/playground/">Try it in your browser</a><a href="${GITHUB}">Source on GitHub</a></p>
-<p class="downloads" id="download"><span>Download (3 MB) for</span>${DOWNLOADS.map(([file, label]) => `<a href="${LATEST}/${file}">${label}</a>`).join("")}</p>
+<p class="downloads" id="download"><span>Download (4 MB) for</span>${DOWNLOADS.map(([file, label]) => `<a href="${LATEST}/${file}">${label}</a>`).join("")}</p>
 
 <ul class="points">
 ${[
   point(
     "Very memory efficient",
     "WCOL can execute queries that process gigabytes of data using less than 100 MB of RAM. All 43 ClickBench queries, over 100 million rows in a 14.8 GB file, ran with the whole process held to 96 MB.",
-    `${MAIN}/docs/benchmarks.md#in-96-mb-of-memory`,
+    "/benchmarks/#least-memory",
     "How we measured",
   ),
   point(

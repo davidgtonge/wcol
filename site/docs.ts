@@ -26,6 +26,7 @@ const FILES = {
   server: "Keep tables open and answer SQL over HTTP. Built from source, as no release has it yet.",
   athena: "Answer Athena's queries on your own machine where WCOL can, and let Athena run the rest. Not yet tried in a real AWS account.",
   adbc: "Load WCOL in a program that speaks ADBC, and query a folder of Parquet files. A prototype.",
+  changelog: "What each release added, fixed and made faster.",
 } as const;
 
 type Name = keyof typeof FILES;

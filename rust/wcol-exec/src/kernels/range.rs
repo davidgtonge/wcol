@@ -83,26 +83,22 @@ pub(crate) fn split_owned_batch(
             return Ok(parts);
         }
     }
-    split_rows(&batch, staging)
+    let mut columns = Vec::new();
+    split_rows(&batch.view_with(&mut columns), staging)
 }
 
-/// `batch`'s rows as one batch a part, each of the rows `parts` lists for it. Empty parts are
+/// `view`'s rows as one batch a part, each of the rows `parts` lists for it. Empty parts are
 /// empty batches: an empty batch may have no columns at all.
 pub(crate) fn split_rows(
-    batch: &OwnedWcolBatch,
+    view: &WcolBatch<'_>,
     parts: Vec<Vec<usize>>,
 ) -> WcolResult<Vec<OwnedWcolBatch>> {
-    if parts.iter().all(Vec::is_empty) {
-        return Ok(parts.iter().map(|_| OwnedWcolBatch::empty()).collect());
-    }
-    let mut columns = Vec::new();
-    let view = batch.view_with(&mut columns);
     parts
         .into_iter()
         .map(|indices| {
             let mut part = OwnedWcolBatch::empty();
             if !indices.is_empty() {
-                part.refill_from(&view, &indices)?;
+                part.refill_from(view, &indices)?;
             }
             Ok(part)
         })

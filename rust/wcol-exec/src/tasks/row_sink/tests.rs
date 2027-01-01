@@ -155,7 +155,7 @@ fn a_parquet_sink_keeps_the_writers_class() {
 /// partition.
 #[test]
 fn a_hash_split_sends_each_key_to_one_partition() {
-    use wcol_data::{IntValues, WcolColumn};
+    use wcol_data::WcolColumn;
     let catalog = vec![CatalogColumn {
         name: "k".into(),
         physical: PhysicalType::Int64,
@@ -168,33 +168,52 @@ fn a_hash_split_sends_each_key_to_one_partition() {
     let keys: Vec<i64> = (0..200).map(|row| row % 37).collect();
     let batch =
         OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, keys.clone(), vec![1; 200])]).unwrap();
-    let mut hashes = RowHashes::new(&[0], &catalog).unwrap();
-    let parts = split_by_hash(&mut hashes, 4, &batch).unwrap();
-    assert_eq!(parts.iter().filter(|rows| rows.row_count() > 0).count(), 4);
-    let mut seen = Vec::new();
-    for (part, rows) in parts.iter().enumerate() {
-        if rows.row_count() == 0 {
-            continue;
-        }
+    let send = RowSend::Hash {
+        keys: vec![0],
+        partitions: 4,
+    };
+    let odd = [0xaaaa_aaaa; 7];
+    for (selected, rows) in [(None, 200), (Some(&odd[..]), 100)] {
+        let mut sink = RowSink::open(&send, &[0], &catalog, 1 << 16).unwrap();
         let mut columns = Vec::new();
-        let view = rows.view_with(&mut columns);
-        let WcolColumn::I64 {
-            values: IntValues::I64(values),
-            ..
-        } = view.columns[0]
-        else {
-            panic!("an integer column");
+        let view = batch.view_with(&mut columns);
+        // The last word's rows past the batch are none of its.
+        let selected = selected.map(|words| {
+            let mut words = words.to_vec();
+            mask::clear_tail(&mut words, 200);
+            words
+        });
+        assert_eq!(
+            sink.push_selected(&view, selected.as_deref()).unwrap(),
+            rows
+        );
+        sink.end().unwrap();
+        let RowSink::Hash { ports, .. } = &mut sink else {
+            panic!("a sink by hash");
         };
-        let all: Vec<u32> = (0..rows.row_count() as u32).collect();
-        for &hash in hashes.hash(&view, &all).unwrap() {
-            assert_eq!(route(hash, 4) as usize, part);
+        let mut seen = Vec::new();
+        for (part, port) in ports.iter_mut().enumerate() {
+            let mut reader = wcol_data::RowBatchWcsIngress::new();
+            reader.feed(&port.egress.drain_to_vec().unwrap()).unwrap();
+            for batch in reader.take_batches() {
+                let mut columns = Vec::new();
+                let view = batch.view_with(&mut columns);
+                let WcolColumn::I64 { values, .. } = view.columns[0] else {
+                    panic!("an integer column");
+                };
+                let all: Vec<u32> = (0..batch.row_count() as u32).collect();
+                let mut hashes = RowHashes::new(&[0], &catalog).unwrap();
+                for &hash in hashes.hash(&view, &all).unwrap() {
+                    assert_eq!(route(hash, 4) as usize, part);
+                }
+                seen.extend(values.iter().map(|key| (key, part)));
+            }
         }
-        seen.extend(values.iter().map(|&key| (key, part)));
+        assert_eq!(seen.len(), rows);
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 37, "each key in one partition: {seen:?}");
     }
-    assert_eq!(seen.len(), 200);
-    seen.sort_unstable();
-    seen.dedup();
-    assert_eq!(seen.len(), 37, "each key in one partition: {seen:?}");
 }
 
 /// Every frame of a part's stream, its end too, names the part: a reader takes a data frame's

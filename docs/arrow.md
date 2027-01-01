@@ -4,13 +4,16 @@ The `wcol` crate answers SQL inside your program, over Parquet and CSV files and
 [Arrow](https://arrow.apache.org) tables you hold in memory, and hands the answers over as Arrow. It
 is native only, and new: its names may still change.
 
-It is not on crates.io. The crate called `wcol` there is another project. Depend on the repository,
-at a commit of your choice, and leave its default features out: they are for the `wcol` command.
+On crates.io it is [`wcol-engine`](https://crates.io/crates/wcol-engine), as the crate called `wcol`
+there is another project. Your code still says `use wcol::`. Leave its default features out: they are
+for the `wcol` command.
 
 ```toml
 [dependencies]
-wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", default-features = false, features = ["zstd"] }
+wcol-engine = { version = "0.3", default-features = false, features = ["zstd"] }
 ```
+
+It needs Rust 1.94.
 
 ## Choose what you compile
 
@@ -25,9 +28,9 @@ wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", default-featu
 **You do not need `wcol-arrow` to use Arrow.** `wcol` alone gives an answer as an
 `ArrowArrayStream`, the
 [C struct](https://arrow.apache.org/docs/format/CStreamInterface.html) that every version of every
-Arrow library reads. Add `wcol-arrow`, from the same repository and commit, if your program has
-version 60 of those crates already, or if you would rather write no `unsafe`. Neither way copies
-more than the other.
+Arrow library reads. Add [`wcol-arrow`](https://crates.io/crates/wcol-arrow), in the same version, if
+your program has version 60 of those crates already, or if you would rather write no `unsafe`.
+Neither way copies more than the other.
 
 `wcol` with no feature has no procedural macro in it, nor C to compile, which is much of what makes
 Rust slow to build. `tests/architecture.test.ts` keeps it so.

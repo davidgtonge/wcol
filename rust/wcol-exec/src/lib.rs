@@ -1,8 +1,8 @@
-//! Execution: the stateful tasks a job's graph runs (scan, reduce, finalise, page copy, and
-//! with the `kmeans` feature iterative), the kernels they call, the programs that configure them, the ports and spill
-//! protocol between a task and its host, the session a host steps a task through, and the Wasm
-//! exports. Each module uses only those below it: `ffi`, `stream_pool`, `tasks`, `transport`,
-//! `kernels`, `program`.
+//! Execution: the stateful tasks a job's graph runs (scan, reduce, finalise, page copy, and with
+//! the `kmeans` feature iterative), the kernels they call, the programs that configure them, the
+//! ports and spill protocol between a task and its host, the session a host steps a task through,
+//! and the Wasm exports. Each module uses only those below it: `ffi`, `stream_pool`, `tasks`,
+//! `transport`, `kernels`, `program`.
 
 #![deny(unused, dead_code)]
 // Only `ffi` holds `unsafe`; tests also fill and read a session's slots as a host does.

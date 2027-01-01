@@ -22,7 +22,7 @@ impl<'a> Parser<'a> {
             query = self.set_operation(op, query, right)?;
         }
         query.from.with = with;
-        let keys = std::mem::take(&mut self.first_of);
+        let keys = std::mem::take(&mut self.distinct_on);
         if self.cur.kind == TokKind::KwOrder {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
@@ -162,7 +162,7 @@ impl<'a> Parser<'a> {
         let Some(&op) = ops.iter().find(|op| self.cur_is(word(op))) else {
             return Ok(None);
         };
-        if !self.first_of.is_empty() {
+        if !self.distinct_on.is_empty() {
             return Err(self.first_of_operand());
         }
         self.bump()?;
@@ -269,7 +269,7 @@ impl<'a> Parser<'a> {
             distinct &= !all.grouped;
             group_by = all.keys;
         }
-        self.first_of = keys;
+        self.distinct_on = keys;
         Ok(Query {
             distinct,
             select,

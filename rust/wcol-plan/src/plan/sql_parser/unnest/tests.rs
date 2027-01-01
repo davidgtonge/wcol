@@ -687,9 +687,9 @@ fn a_constant_beside_aggregates_alone_is_selected_from_their_group() {
     rewrites(plain, plain);
 }
 
-/// A JOIN that is a side of another is nested as that side, selecting each column the rest reads
-/// of its tables once, the SELECT list keeping its names, an expression's too; so inward, for three; and the WHERE's
-/// conjuncts of its tables alone go with it, but where the outer JOIN pads them.
+/// A JOIN that is a side of another is nested as that side, selecting each column the rest reads of
+/// its tables once, the SELECT list keeping its names, an expression's too; so inward, for three;
+/// and the WHERE's conjuncts of its tables alone go with it, but where the outer JOIN pads them.
 #[test]
 fn nests_a_join_of_a_join() {
     rewrites(

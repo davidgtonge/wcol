@@ -67,28 +67,30 @@ pub(super) fn mark_runs(
     };
     starts[first >> 5] |= 1 << (first & 31);
     for k in 0..parts {
-        let (rows, present) = (rows.clone(), columns.key_holds_null(k));
+        let (rows, holds_null) = (rows.clone(), columns.key_holds_null(k));
         match *columns.key(k) {
             WcolColumn::I64 {
                 values, present: n, ..
             } => match values {
-                IntValues::I64(v) => slice_changes(starts, kept, rows, present.then_some(n), v),
-                IntValues::I32(v) => slice_changes(starts, kept, rows, present.then_some(n), v),
-                IntValues::Bools(v) => slice_changes(starts, kept, rows, present.then_some(n), v),
+                IntValues::I64(v) => slice_changes(starts, kept, rows, holds_null.then_some(n), v),
+                IntValues::I32(v) => slice_changes(starts, kept, rows, holds_null.then_some(n), v),
+                IntValues::Bools(v) => {
+                    slice_changes(starts, kept, rows, holds_null.then_some(n), v)
+                }
             },
             WcolColumn::F64 {
                 values, present: n, ..
             } => match values {
-                FloatValues::F64(v) => changes(starts, kept, rows, present.then_some(n), |r| {
+                FloatValues::F64(v) => changes(starts, kept, rows, holds_null.then_some(n), |r| {
                     canonical(v[r]).to_bits()
                 }),
-                FloatValues::F32(v) => changes(starts, kept, rows, present.then_some(n), |r| {
+                FloatValues::F32(v) => changes(starts, kept, rows, holds_null.then_some(n), |r| {
                     canonical(f64::from(v[r])).to_bits()
                 }),
             },
             WcolColumn::DictId {
                 ids, present: n, ..
-            } => slice_changes(starts, kept, rows, present.then_some(n), ids),
+            } => slice_changes(starts, kept, rows, holds_null.then_some(n), ids),
             WcolColumn::Utf8 {
                 offsets,
                 lengths,

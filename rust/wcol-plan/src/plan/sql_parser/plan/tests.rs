@@ -1343,9 +1343,9 @@ fn a_row_order_by_names_the_select_alias_first() {
     assert_eq!(ordinal.project(), Some(&[2, 1][..]));
 }
 
-/// A name is one thing: in an aggregate, or an expression to order by, the column before an
-/// alias, as a HAVING's is where the query groups by it; of a nested query that selects `*` first, the table's column before the item; and a
-/// nested query's constant is no ordinal.
+/// A name is one thing: in an aggregate, or an expression to order by, the column before an alias,
+/// as a HAVING's is where the query groups by it; of a nested query that selects `*` first, the
+/// table's column before the item; and a nested query's constant is no ordinal.
 #[test]
 fn a_name_an_alias_and_a_column_share_is_one_of_them() {
     let same = |sql: &str, unshared: &str| {

@@ -1,9 +1,8 @@
-//! A JOIN's graph: each side's scans send the
-//! columns the join reads by their key's hash to the join's tasks, which join each partition
-//! and run the rest of the query over the joined rows through a scan's output stage, into the
-//! shape a scan's rows would feed. An INNER, FULL or LEFT JOIN builds the side
-//! taken to send less once filtered; a SEMI or ANTI JOIN its right side, and probes with the left,
-//! whose rows it keeps.
+//! A JOIN's graph: each side's scans send the columns the join reads by their key's hash to the
+//! join's tasks, which join each partition and run the rest of the query over the joined rows
+//! through a scan's output stage, into the shape a scan's rows would feed. An INNER, FULL or LEFT
+//! JOIN builds the side taken to send less once filtered; a SEMI or ANTI JOIN its right side, and
+//! probes with the left, whose rows it keeps.
 
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::WcolLogicalPlan;

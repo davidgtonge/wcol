@@ -8,12 +8,12 @@
 //! - `GET /status`: how current each table is, and what was read.
 //!
 //! A bounded number of queries run at once, each within its own share of the memory, in the order
-//! they came. Of heavy ones, which scan much, only half as many run at once, and in the
-//! background, so that others always have a turn to wait for and cores to run on. One that waits too
-//! long for its turn is answered 503, so that a crowd is told to come back rather than all being
-//! slow. One stops at its time limit, or once its client has gone ([`stop`](wcol_request::stop)), and an
-//! answer is held only while there is [`room`](wcol_request::room). There is no authentication: a proxy's
-//! job. A web page is not heard, though ([`callers`](crate::callers)).
+//! they came. Of heavy ones, which scan much, only half as many run at once, and in the background,
+//! so that others always have a turn to wait for and cores to run on. One that waits too long for
+//! its turn is answered 503, so that a crowd is told to come back rather than all being slow. One
+//! stops at its time limit, or once its client has gone ([`stop`](wcol_request::stop)), and an
+//! answer is held only while there is [`room`](wcol_request::room). There is no authentication: a
+//! proxy's job. A web page is not heard, though ([`callers`](crate::callers)).
 //!
 //! With an Athena beside it (`wcol-athena`), every query that is not answered here goes
 //! there: one that the engine refuses or fails, that comes when no turn is free, or that Athena may

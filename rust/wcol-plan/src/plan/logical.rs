@@ -6,8 +6,8 @@ use wcol_exec::program::types::{AggExpr, GroupValue, SortKey, Window};
 use wcol_predicate::Predicate;
 
 /// What a query asks of one table: a scan, its filter, its rows' windows and projection or an
-/// aggregate, then a sort and a limit, each at most once and in that order. Byte offsets and node ids are
-/// not representable here.
+/// aggregate, then a sort and a limit, each at most once and in that order. Byte offsets and node
+/// ids are not representable here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WcolLogicalPlan {
     pub table: String,

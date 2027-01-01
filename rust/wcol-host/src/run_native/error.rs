@@ -11,7 +11,8 @@ pub enum NativeError {
     Graph(String),
     /// The host could not do what the run needs of it: start a thread.
     Host(String),
-    /// A task did not open: its own error, or its host's (a host's is unclassed, a [`ErrorClass::Bug`]).
+    /// A task did not open: its own error, or its host's (a host's is unclassed, a
+    /// [`ErrorClass::Bug`]).
     Open {
         task: u32,
         error: WcolError,

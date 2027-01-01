@@ -45,9 +45,9 @@ pub enum Shape {
         sink: Sink,
         writers: u32,
     },
-    /// A sorted export without LIMIT or OFFSET on two or more nodes: the scans split their rows
-    /// by `sort` at `splits`, which may have values of its first keys alone, and each of `splits.len() + 1` range workers sorts its range,
-    /// projects it and writes it.
+    /// A sorted export without LIMIT or OFFSET on two or more nodes: the scans split their rows by
+    /// `sort` at `splits`, which may have values of its first keys alone, and each of the
+    /// `splits.len() + 1` range workers sorts its range, projects it and writes it.
     RangeSort {
         sort: Vec<SortKey>,
         splits: Vec<Vec<Literal>>,

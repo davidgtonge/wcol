@@ -14,7 +14,7 @@ name = "wcol_node"
 crate-type = ["cdylib"]
 
 [dependencies]
-# ZSTD pages are libzstd's C, so a build needs a clang for wasm32 (`README.md`).
+# ZSTD pages are libzstd's C, so a build needs a clang for wasm32 (`CONTRIBUTING.md`).
 wcol-exec = { path = "../wcol-exec", features = ["zstd"] }
 
 [features]

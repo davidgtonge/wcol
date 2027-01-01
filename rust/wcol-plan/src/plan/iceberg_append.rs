@@ -239,7 +239,8 @@ fn file_column(plan: &Plan, leaf: u32, range: Option<(i64, i64)>, column: &Colum
 ///   the places of those without, which the table is not given; `added` is null if all are.
 /// - `head`, `{target, snapshotId}` with a load-table answer: `{"committed": true}` if the table
 ///   has the snapshot, else `{"committed": false, "manifestList": path | null, "state": text}` of
-///   the snapshot a commit would build on. `state` differs once any branch has a new commit. A table no longer the target is an error.
+///   the snapshot a commit would build on. `state` differs once any branch has a new commit. A
+///   table no longer the target is an error.
 /// - `commit`, `{target, snapshotId, added, manifestList, nowMs, jobId}` with the load-table
 ///   answer and that manifest list (empty if none): `{"request": text}`, the update-table
 ///   request's body, and the new manifest list to write at `manifestList` first.

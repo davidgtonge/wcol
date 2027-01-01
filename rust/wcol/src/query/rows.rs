@@ -346,7 +346,8 @@ mod tests {
     }
 
     /// Within a budget that has room for the last graph's floors, but not beside the batches its
-    /// sinks make, it is planned with fewer tasks, as one with no room for the floors is.
+    /// sinks make, it is planned with fewer tasks, as one with no room for the floors is. Of such
+    /// budgets it takes the largest: a scan may ask for a large page's room past its floor.
     #[test]
     fn an_answers_batches_count_where_its_graph_is_checked() {
         let hits =
@@ -373,7 +374,7 @@ mod tests {
             };
             fits(None) == (true, false) && fits(Some(1)).1
         };
-        let memory = (64..256).map(|mib| mib << 20).find(tips).unwrap();
+        let memory = (64..256).map(|mib| mib << 20).rfind(tips).unwrap();
         let rows = |memory| {
             let rows = AtomicUsize::new(0);
             let count = |batch: Batch| {

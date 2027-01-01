@@ -21,7 +21,7 @@ pub enum FloatPred {
     Never,
     /// The values listed by their [`float_key`], or, `negated`, all others.
     In {
-        list: List<u64>,
+        list: List,
         negated: bool,
     },
 }
@@ -32,6 +32,12 @@ pub(crate) fn in_span(lo: f64, hi: f64, nan: bool, v: f64) -> bool {
     in_range(lo, hi, v) | (nan & v.is_nan())
 }
 
+/// `v`'s [`float_key`] as a [`List`] holds it.
+#[inline(always)]
+fn listed_key(v: f64) -> i64 {
+    float_key(v).cast_signed()
+}
+
 impl FloatPred {
     #[inline]
     pub fn test(&self, v: f64) -> bool {
@@ -39,7 +45,7 @@ impl FloatPred {
             FloatPred::Range { lo, hi, nan } => in_span(*lo, *hi, *nan, v),
             FloatPred::NotEq(x) => v != *x,
             FloatPred::Never => false,
-            FloatPred::In { list, negated } => list.holds(float_key(v)) != *negated,
+            FloatPred::In { list, negated } => list.holds(listed_key(v)) != *negated,
         }
     }
 }
@@ -83,7 +89,9 @@ pub(crate) fn compile_compare(op: CmpOp, value: &Literal) -> Option<FloatPred> {
 /// The floats `values` lists, or, `negated`, all others; `None` where one is a text that names
 /// none.
 pub(crate) fn compile_in(values: &[Literal], negated: bool) -> Option<FloatPred> {
-    let keys = values.iter().map(|value| literal_f64(value).map(float_key));
+    let keys = values
+        .iter()
+        .map(|value| literal_f64(value).map(listed_key));
     let list = List::of(keys.collect::<Option<Vec<_>>>()?);
     Some(if !negated && list.is_empty() {
         FloatPred::Never

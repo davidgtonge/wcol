@@ -2,7 +2,7 @@
 
 use wcol_data::IntValues;
 
-use crate::list::List;
+use crate::list::{Bits, List};
 use crate::mask;
 use crate::spec::{CmpOp, Literal};
 
@@ -28,7 +28,7 @@ pub enum IntPred {
     /// `NOT IN` cost any compare 3 to 12 instructions more for each row (arm64, 2026-12-27): the
     /// test was then too large to inline.
     In {
-        list: List<i64>,
+        list: List,
         negated: bool,
     },
 }
@@ -267,7 +267,7 @@ fn range(lo: i64, hi: i64) -> IntPred {
     }
 }
 
-fn listed(list: List<i64>, negated: bool) -> IntPred {
+fn listed(list: List, negated: bool) -> IntPred {
     if !negated && list.is_empty() {
         IntPred::Never
     } else {
@@ -337,6 +337,9 @@ fn retain_values<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
         IntPred::Range { lo, hi } => Some((lo, hi, true)),
         IntPred::NotEq(x) => Some((x, x, false)),
         IntPred::In { ref list, negated } => {
+            if let Some(bits) = list.bits() {
+                return retain_bits(mask, start, values, present, bits, !negated);
+            }
             let test = |v| list.holds(v) != negated;
             return retain_selected(mask, start, values, present, test);
         }
@@ -351,6 +354,21 @@ fn retain_values<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
     };
     let test = |v| in_range(lo, hi, v);
     mask::retain_each(mask, start, values, present, within, test);
+}
+
+/// [`retain_ints`] of one width against a list's bits, 32 rows at a time. Not inlined, so that
+/// the loops of a range around it compile as they would alone.
+#[inline(never)]
+fn retain_bits<T: Copy + Into<i64>>(
+    mask: &mut [u32],
+    start: usize,
+    values: &[T],
+    present: &[u8],
+    bits: &Bits,
+    wanted: bool,
+) {
+    let test = |v: T| bits.holds(v.into());
+    mask::retain_each(mask, start, values, present, wanted, test);
 }
 
 /// [`retain_ints`] of one width, a selected row at a time. Generic over the test so that each has

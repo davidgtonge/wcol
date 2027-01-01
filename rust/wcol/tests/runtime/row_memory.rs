@@ -695,7 +695,7 @@ fn a_graph_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
             fits => panic!("{sql} within {budget}: {fits:?}"),
         }
     };
-    for (sql, budget, most) in [(join, 100 << 20, 2), (group, 40 << 20, 1)] {
+    for (sql, budget, most) in [(join, 80 << 20, 2), (group, 40 << 20, 1)] {
         first(sql, budget, None);
         let whole = answer_of(sql, 4, None, (one, None)).unwrap();
         let [graph] = whole.graphs.as_slice() else {

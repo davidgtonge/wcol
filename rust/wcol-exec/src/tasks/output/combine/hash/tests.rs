@@ -73,8 +73,7 @@ fn a_rows_hash_is_its_groups() {
     }
 }
 
-/// A batch's keys are written where each starts, whatever the batch before held: a batch of
-/// short texts after one of long texts hashes as it would alone.
+/// A batch hashes as it would alone, whatever the batch before held.
 #[test]
 fn a_batch_hashes_alike_after_another() {
     let text_batch = |texts: &[&str]| {

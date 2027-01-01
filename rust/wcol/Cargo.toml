@@ -69,6 +69,8 @@ alloc-track-native = ["wcol-host/alloc-track-native"]
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 # Iceberg tables in a job: `wcol-server` reads them, the `wcol` command does not; the tests turn it on.
 iceberg = ["wcol-plan/iceberg"]
+# Delta Lake tables in folders on this machine, for a program or the command; off while it is new.
+delta = ["iceberg", "wcol-plan/delta"]
 # What tests run a graph with and no program does: a source held in memory (`Source::Memory`), I/O
 # that answers late (`Threads::io_jitter`), an export of a plan of their own (`run_export`) and a
 # query planned by a config of their own (`plan_with`).
@@ -149,6 +151,11 @@ path = "tests/runtime/spreads.rs"
 name = "iceberg"
 path = "tests/runtime/iceberg.rs"
 required-features = ["native"]
+
+[[test]]
+name = "delta"
+path = "tests/runtime/delta.rs"
+required-features = ["native", "delta"]
 
 [[test]]
 name = "csv"

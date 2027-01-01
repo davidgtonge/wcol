@@ -1400,6 +1400,7 @@ dependencies = [
  "serde_json",
  "wcol-aggregate",
  "wcol-data",
+ "wcol-delta",
  "wcol-exec",
  "wcol-iceberg",
  "wcol-parquet",

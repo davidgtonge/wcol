@@ -42,7 +42,7 @@ export function hostsPage(trace: Trace): string {
       title: "More work",
       shows: kind("claim"),
       text: "Each scan is dealt some row groups at the start. It asks for each one in turn, and gets it from whichever scan has the most left, so a fast scan takes over work from a slow one. The last request of each scan finds nothing left.",
-      answers: { native: "a list in memory, shared by the threads.", browser: "no need to ask: there is one scan, which has every row group.", cloudflare: "the coordinator keeps the list, and the scans call it." },
+      answers: { native: "a list in memory, shared by the threads.", browser: "one worker keeps the list, and the scans in the other workers ask it.", cloudflare: "the coordinator keeps the list, and the scans call it." },
     },
     {
       title: "Bytes of the file",
@@ -54,13 +54,13 @@ export function hostsPage(trace: Trace): string {
       title: "Send a buffer",
       shows: (event) => isScan(event) && kind("send")(event),
       text: "A scan fills a buffer for each reducer, here of about 64 KiB. When one is full, or the scan is done, it goes to the reducer.",
-      answers: { native: "the other task gets the buffer itself, so nothing is copied.", browser: "it is copied to the other task, in the same worker.", cloudflare: "it is streamed to another Durable Object." },
+      answers: { native: "the other task gets the buffer itself, so nothing is copied.", browser: "it is copied to the other task, which may be in another worker.", cloudflare: "it is streamed to another Durable Object." },
     },
     {
       title: "Wait for room",
       shows: kind("wait"),
       text: "Until a full buffer is taken, the scan has nowhere to put more. It stops, and goes on when there is room. That is how a slow reducer slows down the scans, instead of data piling up in memory.",
-      answers: { native: "the thread runs another task meanwhile.", browser: "the worker runs the other task meanwhile.", cloudflare: "the stream takes no more until the other side has read some." },
+      answers: { native: "the thread runs another task meanwhile.", browser: "the worker runs another task meanwhile.", cloudflare: "the stream takes no more until the other side has read some." },
     },
     {
       title: "More memory",
@@ -78,7 +78,7 @@ export function hostsPage(trace: Trace): string {
       title: "Read it back",
       shows: kind("read back"),
       text: "Now a reducer takes one part at a time, and merges what each spill wrote of it. All of a group is in the same part, so when a part is done, so are its groups. Only one part has to fit in memory, and one that does not is split again.",
-      answers: { native: "read from the temporary file.", browser: "nothing to read.", cloudflare: "read from R2 storage." },
+      answers: { native: "read from the temporary file.", browser: "read from that file.", cloudflare: "read from R2 storage." },
     },
     {
       title: "Send the result",

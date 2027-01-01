@@ -26,7 +26,7 @@ export function planPage({ plans, skipsBy, fileBytes, footerBytes }: Recorded): 
   const [few, many, skip, sort] = [tasksOf(plans.few), tasksOf(plans.many), tasksOf(plans.skip), tasksOf(plans.sort)];
   if (plans.footer.kind !== "footer") throw new Error("the footer should answer COUNT(*)");
   const drawn = (plan: Tasks, rowGroups = rowCounts(plan)) => planFigure({ ...plan, rowGroups }, captionOf(plan, fileBytes));
-  const ranges = skipsBy.map(([least, greatest]) => (least === greatest ? `${least} only` : `${least} to ${greatest}`));
+  const ranges = skipsBy.map(([least, greatest]) => (least === greatest ? `${least}` : `${least} to ${greatest}`));
   const others = new Set(ranges.filter((_, group) => !skip.rowGroups[group]!.read));
 
   const parts: readonly Part[] = [
@@ -46,7 +46,7 @@ ${drawn(many)}
       title: "Skipping data",
       body: `${sql(skip.sql)}
 ${drawn(skip, skip.rowGroups.map(({ read }, group) => ({ note: ranges[group]!, read })))}
-<p>The footer gives the smallest and largest <code>CounterID</code> of each row group, shown in the boxes. Only the first can hold a 17: the others hold ${listed([...others])}. The planner skips those, and one scan is enough for what is left.</p>`,
+<p>The footer gives the smallest and largest <code>CounterID</code> of each row group, shown in the boxes. Only the first can hold a 17: the others hold only ${listed([...others])}. The planner skips those, and one scan is enough for what is left.</p>`,
     },
     {
       title: "Sorting",

@@ -19,6 +19,8 @@ figure [data-at] { opacity: var(--mark, 1); }
 
 /* The buttons: radio buttons drawn as pills, and Back and Next, which walkthroughs.js adds. */
 .walk fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; margin: 0; padding: 0; border: 0; font: 0.9rem/1.3 var(--sans); }
+/* In sight while a step's text is read: on a phone that starts a screen below. */
+.walk .steps { position: sticky; top: 0; z-index: 1; padding-block: 0.5rem; background: var(--bg); }
 .walk legend, .walk [type="radio"], .choices ~ .parts h2 { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
 .walk label { position: relative; }
 .walk label span, .walk button { display: block; padding: 0.35rem 0.6rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--muted); font: inherit; cursor: pointer; }

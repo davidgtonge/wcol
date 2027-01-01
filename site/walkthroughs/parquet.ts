@@ -108,6 +108,6 @@ ${table(["Rows", "Id", text.name], stretches(ids.body.runs.flatMap((run) => run.
     },
   ];
 
-  return `<p>WCOL reads its tables from Parquet files. A file keeps each column together, in row groups, with a footer that says where everything is. This is a whole one: ${bytes.length} bytes, with ${rows.rows.length} rows and two columns of our sample. WCOL wrote it when this page was built.</p>
+  return `<p>WCOL reads Parquet files, on their own or as the data of an Iceberg table. A file keeps each column together, in row groups, with a footer that says where everything is. This is a whole one: ${bytes.length} bytes, with ${rows.rows.length} rows and two columns of our sample. WCOL wrote it when this page was built.</p>
 ${steps(bytesFigure(bytes, parts.flatMap(({ marks }) => marks)), parts)}`;
 }

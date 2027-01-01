@@ -289,7 +289,7 @@ fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
     let typed = answer_types(&host, &[]).unwrap_err();
     assert_eq!(typed.class(), ErrorClass::Refused);
     assert!(typed.as_str().ends_with(" at 7"), "{typed}");
-    assert_eq!(Some(typed), plan_rows(&host, &[], None).err());
+    assert_eq!(Some(typed), plan_rows(&host, &[], Savings::default()).err());
 }
 
 /// The fetches of the limits `plan`'s root runs.
@@ -571,7 +571,7 @@ fn an_answers_columns_are_its_one_graphs() {
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"fingerprintRows":1,"output":{{"format":"json","rowCap":0}}}}"#
         );
         let host = request(job_sources(&body).unwrap().0, vec![footer.clone()], 2);
-        let first = plan_rows(&host, &[], None).unwrap();
+        let first = plan_rows(&host, &[], Savings::default()).unwrap();
         assert!(
             matches!(first, JobPlan::Json(stage, _) if stage == runs_as),
             "{sql}"

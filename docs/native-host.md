@@ -705,6 +705,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   as much. Where none fits, the last is run: with less room for a sort under a limit if that is all
   it is over by (above), and else refused with its own sum. A count the job fixes (`hashReducers`)
   stays, and so does the count of scans.
+  - **Sets that joins imply are given up last.** They take memory and only save time. A job that is
+    refused with them runs again from its first graph with none (`run_steps`): which steps a job has
+    depends on its sets, so the rows that steps gave with them fit no plan without.
   - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an
     unordered `LIMIT` keeps, the last digits of a sum of floats, and how many files an export to a
     folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.

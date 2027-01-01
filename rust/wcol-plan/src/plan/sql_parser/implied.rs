@@ -150,16 +150,27 @@ fn column(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> Option<(KeyKind, f64)> {
 
 /// [`Subquery::most`] of nested query `id` of `query`: `None` of one that no join implies.
 pub fn implied_most(query: &Written<'_>, id: usize) -> Option<u64> {
-    fn of(expr: &Expr<'_>, id: usize) -> Option<u64> {
+    most_of(query, &|set| set.id == id)
+}
+
+/// Whether `query` tests for a set that a join implies.
+#[cfg(feature = "native")]
+pub fn implies_sets(query: &Written<'_>) -> bool {
+    most_of(query, &|_| true).is_some()
+}
+
+/// [`Subquery::most`] of the first set in `query` that a join implies and that is one `of` those.
+fn most_of(query: &Written<'_>, of: &impl Fn(&Subquery<'_>) -> bool) -> Option<u64> {
+    fn within(expr: &Expr<'_>, of: &impl Fn(&Subquery<'_>) -> bool) -> Option<u64> {
         match expr {
-            Expr::InQuery { query, .. } if query.id == id => query.most,
-            _ => children(expr).into_iter().find_map(|child| of(child, id)),
+            Expr::InQuery { query, .. } if of(query) && query.most.is_some() => query.most,
+            _ => (children(expr).into_iter()).find_map(|child| within(child, of)),
         }
     }
-    let own = exprs(query).into_iter().find_map(|expr| of(expr, id));
+    let own = exprs(query).into_iter().find_map(|expr| within(expr, of));
     own.or_else(|| {
         let nested = nested(query).into_iter();
-        nested.fold(None, |found, one| found.or_else(|| implied_most(one, id)))
+        nested.fold(None, |found, one| found.or_else(|| most_of(one, of)))
     })
 }
 

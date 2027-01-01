@@ -456,8 +456,9 @@ pub(crate) fn write_export(
     to: Unfinished,
 ) -> WcolResult<Whole> {
     let steps = run_steps(
+        request,
         job,
-        |steps, most_tasks| plan_next_within(request, steps, most_tasks),
+        plan_next_within,
         |job, held| on.check(job, held),
         |exec, tables| on.run_graph(exec, tables),
     )?;

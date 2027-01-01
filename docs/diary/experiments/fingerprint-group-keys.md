@@ -1,6 +1,6 @@
 # Grouping a long text key by its fingerprint
 
-> **Open** (draft, awaiting review) · [PR #367](https://github.com/davidgtonge/wcol/pull/367)
+> **Adopted** · [PR #367](https://github.com/davidgtonge/wcol/pull/367)
 
 ## Hypothesis
 
@@ -48,4 +48,4 @@ Not built:
 
 ## Decision
 
-Open. The trade to accept is exactness: two different texts with one fingerprint would be counted as one group, a chance of about 5 in 10²⁵ among the 18.3 million URLs of hits. `docs/sql.md` states it.
+Adopted, merged on 2026-12-25. The trade that was accepted is exactness: two different texts with one fingerprint would be counted as one group, a chance of about 5 in 10²⁵ among the 18.3 million URLs of hits. `docs/sql.md` states it.

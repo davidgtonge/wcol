@@ -1,7 +1,4 @@
-//! Record batches of the `arrow` crates as tables, and answers as record batches
-//! (`docs/arrow.md`), for a program that has those crates already. Both go through
-//! [`wcol::arrow_c`], without a copy.
-
+#![doc = include_str!("../README.md")]
 #![warn(clippy::unwrap_used)]
 #![deny(unsafe_code)] // Allowed where Arrow's C structs change hands.
 

@@ -14,6 +14,7 @@ use crate::query::{Batch, Column, Planned, Query};
 use wcol_host::run_native::Threads;
 
 /// What is said of a query that panicked, in place of the query's own error.
+#[doc(hidden)]
 pub const PANICKED: &str = "a panic, whose message is on stderr";
 
 impl Query {

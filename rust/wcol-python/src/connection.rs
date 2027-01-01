@@ -90,7 +90,9 @@ impl Connection {
             let on = Executor::Threads(threads);
             Ok(query.export(Target::named(to), None, on, &stop, begin)?)
         })?;
-        let Written { rows, bytes, files } = exported.written;
+        let Written {
+            rows, bytes, files, ..
+        } = exported.written;
         Ok((rows, bytes, files))
     }
 

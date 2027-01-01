@@ -123,6 +123,7 @@ impl ArrowTable {
         Ok(())
     }
 
+    /// How many rows it holds.
     pub fn rows(&self) -> u64 {
         self.chunks.iter().map(|chunk| chunk.length as u64).sum()
     }

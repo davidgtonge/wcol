@@ -71,7 +71,7 @@ impl Table {
 }
 
 /// How much of the machine a query's graphs take.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Limits {
     /// The most scans a graph has ([`Tables::scans`]).
@@ -125,17 +125,36 @@ impl Query {
 
 /// A column of an answer. Its type never depends on the rows ([`ResultType`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Column {
     pub name: String,
     pub ty: ResultType,
 }
 
+impl Column {
+    /// The column `name`, of values of `ty`.
+    pub fn new(name: impl Into<String>, ty: ResultType) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+        }
+    }
+}
+
 /// Rows of an answer, by value: one vector of values for each of its [`Column`]s, in their
 /// order, none of them a dictionary's. A column whose rows here are all NULL may come as
 /// integers, whatever its type.
+#[non_exhaustive]
 pub struct Batch {
     pub rows: usize,
     pub columns: Vec<OwnedColumn>,
+}
+
+impl Batch {
+    /// `rows` rows, each of `columns` with a value or a NULL for every one.
+    pub fn new(rows: usize, columns: Vec<OwnedColumn>) -> Self {
+        Self { rows, columns }
+    }
 }
 
 impl Tables {

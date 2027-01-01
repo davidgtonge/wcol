@@ -1,9 +1,12 @@
-//! An answer, or a table a query reads ([`ArrowTable`]), through [Arrow's C interface](https://arrow.apache.org/docs/format/CDataInterface.html),
-//! which every version of every Arrow library reads (`docs/arrow.md`). It is five structs of plain
-//! fields, so it takes no Arrow crate. The types follow from the columns'
-//! ([`ResultType`](wcol_plan::plan::ResultType)), never from the rows. Vectors that are already as
-//! Arrow has them are lent as they are: 64-bit numbers, and text with its offsets. NULLs, a byte a
-//! row, are packed to bits.
+//! An answer, or a table a query reads ([`ArrowTable`]), through
+//! [Arrow's C interface](https://arrow.apache.org/docs/format/CDataInterface.html), which every
+//! version of every Arrow library reads: [the guide][guide] has examples. It is five structs of
+//! plain fields, so it takes no Arrow crate. The types follow from the columns'
+//! ([`ResultType`](crate::ResultType)), never from the rows. Vectors that are already as Arrow has
+//! them are lent as they are: 64-bit numbers, and text with its offsets. NULLs, a byte a row, are
+//! packed to bits.
+//!
+//! [guide]: https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md
 //!
 //! Who frees what is the interface's rule: a struct whose `release` is set is live, and whoever
 //! holds it calls that once. Dropping one of these does.

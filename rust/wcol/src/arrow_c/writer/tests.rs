@@ -30,7 +30,7 @@ fn array(rows: usize, data: Vec<OwnedData>, types: &[ResultType]) -> WcolResult<
     };
     let columns = data.into_iter().map(column).collect();
     let types: Vec<Column> = types.iter().map(named).collect();
-    ArrowArray::of_batch(&types, Batch { rows, columns })
+    ArrowArray::of_batch(&types, Batch::new(rows, columns))
 }
 
 /// Who reads an array takes its lengths on trust, and anyone can make a [`Batch`]: one whose

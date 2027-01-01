@@ -1,12 +1,13 @@
 //! A query's rows as Parquet files on this machine's disk: one file, or a folder of them. The
-//! plan and its tasks are those of a job that exports to a bucket (`docs/job-api.md`); only
-//! where each task writes is decided here.
+//! plan and its tasks are those of
+//! [a job that exports to a bucket](https://github.com/davidgtonge/wcol/blob/main/docs/job-api.md);
+//! only where each task writes is decided here.
 //!
-//! - **Each task that writes has its file,** or, by `partitionBy`, one or more for each value
-//!   (`split.rs`), in a hidden folder beside the target ([`Unfinished`]).
+//! - **Each task that writes has its file,** or, by [`partition_by`](Target::Folder::partition_by),
+//!   one or more for each value, in a hidden folder beside the target ([`Unfinished`]).
 //! - **Nothing has the target's name until it is whole.** A folder is then renamed to it. For one
-//!   file, the others' pages are first copied after those of the first (`join.rs`), which gets the
-//!   name. If the run fails, the hidden folder goes with all it holds.
+//!   file, the others' pages are first copied after those of the first, which gets the name. If the
+//!   run fails, the hidden folder goes with all it holds.
 
 mod join;
 mod split;
@@ -361,6 +362,7 @@ impl Write for Out {
 
 /// What was written: rows, and files with their bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Written {
     pub rows: u64,
     pub bytes: u64,
@@ -392,6 +394,7 @@ impl Written {
 /// An export's end: what it wrote, and the tasks its graphs ran, at most `most_tasks` a stage in
 /// the one with the least room, if any had too little for more.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Exported {
     pub written: Written,
     pub tasks: usize,

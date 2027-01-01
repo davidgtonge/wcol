@@ -268,8 +268,8 @@ impl Tables {
         memory.saturating_sub(held.sum())
     }
 
-    /// The scans of a query on `workers` within `memory` bytes, if it is not told.
-    #[doc(hidden)]
+    /// The scans of a query on `workers` within `memory` bytes, if it is not told: more if a file is
+    /// in S3 or at a URL.
     pub fn scans(&self, workers: usize, memory: u64) -> u32 {
         match self.any_elsewhere() {
             true => remote_scans(workers, memory),
@@ -277,8 +277,7 @@ impl Tables {
         }
     }
 
-    /// The threads of a query on `workers`.
-    #[doc(hidden)]
+    /// The threads of a query on `workers`: more to read with if a file is in S3 or at a URL.
     pub fn threads(&self, workers: usize) -> Threads {
         let mut threads = Threads::new(workers);
         if self.any_elsewhere() {

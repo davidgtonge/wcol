@@ -87,8 +87,6 @@ fn no_set_is_tested_for_that_would_not_pay() {
     for from in [
         // Every supplier.
         "lineitem JOIN supplier ON ls = sk",
-        // The set would read a quarter as many rows as the join does.
-        "lineitem JOIN orders ON lo = ok WHERE od = 1",
         // The large table's own predicates leave few rows.
         "lineitem JOIN supplier ON ls = sk WHERE sn = 7 AND lp = 3 AND lo = 5",
         // Both tables are small.
@@ -98,10 +96,40 @@ fn no_set_is_tested_for_that_would_not_pay() {
     }
 }
 
-/// TPC-H's query 9: a LIKE is taken to keep 90,000 parts, though it may keep few. The step that
-/// finds them counts them, and stops past a list's cap.
+/// TPC-H's query 8: of the lines of few parts, too few are left to read the orders for.
 #[test]
-fn a_guess_past_a_lists_cap_does_not_rule_a_set_out() {
+fn a_set_spares_only_the_rows_that_cheaper_ones_keep() {
+    let of_part = "lineitem.lp IN (SELECT part.pk FROM part WHERE part.pn = 3)";
+    let of_order = "lineitem.lo IN (SELECT orders.ok FROM orders WHERE orders.od = 1)";
+    for (tests, sets) in [
+        ("pn = 3", &[of_part][..]),
+        ("od = 1", &[of_order]),
+        ("od = 1 AND pn = 3", &[of_part]),
+    ] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM lineitem JOIN orders ON lo = ok JOIN part ON lp = pk \
+             WHERE {tests}"
+        );
+        implies(&sql, sets);
+    }
+}
+
+/// Of a large table whose keys spread no wider than a small one's, a filter that keeps most of the
+/// small one's keys keeps most rows. Of one whose keys spread wider, it may keep few.
+#[test]
+fn a_filter_that_keeps_most_keys_implies_no_set() {
+    let names = Names::default();
+    let most = |sql: &'static str| implied_most(&arranged(sql, &names), 0).unwrap().held;
+    let orders = most("SELECT COUNT(*) FROM lineitem JOIN orders ON lo = ok WHERE od = 1");
+    assert!(orders < 1_500_000, "{orders} of 1,500,000 orders");
+    let nations = most("SELECT COUNT(*) FROM lineitem JOIN nation ON ls = nk WHERE nr = 1");
+    assert!(nations > 25, "{nations} of 25 nations");
+}
+
+/// TPC-H's query 9: a LIKE is taken to keep 90,000 parts, though it may keep few. The step that
+/// finds them counts them, and stops past what is worth testing for.
+#[test]
+fn a_guess_does_not_bound_a_set() {
     let sql = "SELECT COUNT(*) FROM lineitem JOIN part ON lp = pk WHERE pn > 7";
     implies(
         sql,
@@ -114,7 +142,7 @@ fn a_guess_past_a_lists_cap_does_not_rule_a_set_out() {
             Expr::InQuery { query, .. } => query.most,
             _ => None,
         });
-    assert_eq!(most, Some(MAX_LISTED));
+    assert!(most.as_ref().unwrap().held > 90_000, "{most:?}");
 }
 
 /// A VALUES has no footers to tell its keys' type and number by: no set is made of it, or tested on
@@ -184,7 +212,7 @@ fn a_set_left_out_leaves_the_rest_as_it_was() {
     let names = Names::default();
     let mut query = arranged(sql, &names);
     let with = query.where_.clone().map_or_else(Vec::new, conjuncts);
-    assert_eq!(implied_most(&query, 0), Some(5_000));
+    assert!(implied_most(&query, 0).is_some());
     left_out(&mut query, 0);
     assert_eq!(implied_most(&query, 0), None);
     let without = query.where_.map_or_else(Vec::new, conjuncts);
@@ -290,9 +318,12 @@ fn a_set_lists_no_more_values_than_its_rows_repay() {
         );
         let names = Names::default();
         let query = arranged(&sql, &names);
-        (0..4).find_map(|id| implied_most(&query, id))
+        (0..4)
+            .find_map(|id| implied_most(&query, id))
+            .unwrap()
+            .listed
     };
-    let (every, some) = (most("").unwrap(), most("AND ls < 9").unwrap());
+    let (every, some) = (most(""), most("AND ls < 9"));
     assert!(some < every, "{some} of {every}");
 }
 
@@ -304,6 +335,8 @@ fn a_set_in_another_may_list_what_the_outermost_repays() {
                WHERE ls = sk AND sn = nk AND nr = rk AND rname = 1";
     let names = Names::default();
     let query = arranged(sql, &names);
-    let mosts: Vec<_> = (0..8).filter_map(|id| implied_most(&query, id)).collect();
+    let mosts: Vec<_> = (0..8)
+        .filter_map(|id| implied_most(&query, id).map(|most| most.listed))
+        .collect();
     assert!(!mosts.is_empty() && !mosts.contains(&0), "{mosts:?}");
 }

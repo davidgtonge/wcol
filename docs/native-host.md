@@ -676,8 +676,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
   has them, are already in `task_bytes`.
 - **The host reserves what no task owns,** with the floors (`Memory::host`, `host_bytes`):
-  each task's encoded program and scheduling state, and each edge's channels, about 0.3 MiB at
-  16 workers, and its I/O submission queue's places. Its queues carry only tasks' buffers: a
+  each task's program and scheduling state, and each edge's channels, about 0.3 MiB at 16 workers,
+  its I/O submission queue's places, and the sets that scans test for, each once however many scans
+  share it (`set_bytes`): a scan opens from its program as planned, not from a copy of its bytes. Its queues carry only tasks' buffers: a
   read lands in its scan's own, and a spill op goes from and to its reducer's own blocks.
 - **A counted run checks every reservation.** Each task's heap is measured around its own
   calls (open, steps, completions), as edge buffers move between tasks in host code, and
@@ -705,6 +706,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   as much. Where none fits, the last is run: with less room for a sort under a limit if that is all
   it is over by (above), and else refused with its own sum. A count the job fixes (`hashReducers`)
   stays, and so does the count of scans.
+  - **Sets that joins imply are given up last.** They take memory and only save time. A job that is
+    refused with them runs again from its first graph with none (`run_steps`), as each of its graphs
+    is planned from what the steps before it gave.
   - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an
     unordered `LIMIT` keeps, the last digits of a sum of floats, and how many files an export to a
     folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.

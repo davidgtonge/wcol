@@ -49,9 +49,9 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::check_exported;
 use crate::plan::sources::{SourceTable, Sources};
-use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 #[cfg(feature = "native")]
-use crate::plan::sql_parser::{result_types, ResultType};
+use crate::plan::sql_parser::{self, result_types, ResultType};
+use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
@@ -162,18 +162,48 @@ fn needs_iceberg(request: &JobRequest) -> bool {
 /// ([`Stage::Step`]) gave in the order they ran: root rows, or a table's footers. Planned again
 /// from the job alone, as each was: a new attempt runs every step again.
 pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    plan_next_within(host, steps, None)
+    plan_next_within(host, steps, Savings::default())
 }
 
-/// [`plan_next`], with at most `most_tasks` tasks in each stage of that graph but its scans, for a
-/// host without the memory to open more, or with one and no set that a join implies where that is
-/// none. A count that the job fixes stays.
+/// What a host without the memory for a graph has it planned again with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Savings {
+    /// The most tasks in each stage of the graph but its scans. A count that the job fixes stays.
+    pub most_tasks: Option<u32>,
+    pub sets: Sets,
+}
+
+/// The sets that a job's joins imply ([`implies_sets`]), which steps find and scans test for.
+/// Those steps are among the job's, so each of its graphs is planned with the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sets {
+    /// Those that repay their steps.
+    #[default]
+    Implied,
+    LeftOut,
+}
+
+/// [`plan_next`], with `savings`.
 pub fn plan_next_within(
     host: &PlanRequest,
     steps: &[&[u8]],
-    most_tasks: Option<u32>,
+    savings: Savings,
 ) -> WcolResult<JobPlan> {
-    json_at_root(plan_graph(host, steps, most_tasks)?, host.job.hints.host)
+    json_at_root(plan_graph(host, steps, savings)?, host.job.hints.host)
+}
+
+/// Whether the job `host` asks for has steps for sets that its joins imply.
+#[cfg(feature = "native")]
+pub fn implies_sets(host: &PlanRequest) -> WcolResult<bool> {
+    let job = &host.job;
+    let (JobRequest::Json { sql, .. } | JobRequest::Parquet { sql: Some(sql), .. }) = &job.request
+    else {
+        return Ok(false);
+    };
+    let sources = job_tables(host)?;
+    let (shapes, names) = (sources.shapes(), Names::default());
+    let written = parse_arranged(job.written(sql), &shapes, &names, job.hints.graph_rows)?;
+    Ok(sql_parser::implies_sets(&written))
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
@@ -216,12 +246,8 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
 /// [`plan_next_within`] for a host that hands a JSON job's rows on, typed ([`answer_types`]):
 /// every sink of its last graph sends some of them as row frames, one if they are in order.
 #[cfg(feature = "native")]
-pub fn plan_rows(
-    host: &PlanRequest,
-    steps: &[&[u8]],
-    most_tasks: Option<u32>,
-) -> WcolResult<JobPlan> {
-    let mut plan = plan_graph(host, steps, most_tasks)?;
+pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]], savings: Savings) -> WcolResult<JobPlan> {
+    let mut plan = plan_graph(host, steps, savings)?;
     if let JobPlan::Json(Stage::Last, graph) = &mut plan {
         crate::plan::execution_graph::write_rows_at_producers(&mut graph.exec);
     }
@@ -256,7 +282,7 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
 }
 
 /// The next graph of [`plan_next_within`], a JSON job's last with a root that sends row frames.
-fn plan_graph(host: &PlanRequest, steps: &[&[u8]], most_tasks: Option<u32>) -> WcolResult<JobPlan> {
+fn plan_graph(host: &PlanRequest, steps: &[&[u8]], savings: Savings) -> WcolResult<JobPlan> {
     let &PlanRequest {
         max_nodes, ref job, ..
     } = host;
@@ -267,8 +293,11 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]], most_tasks: Option<u32>) -> W
         )));
     }
     let mut config = job_config(host)?;
-    if let Some(tasks) = most_tasks {
+    if let Some(tasks) = savings.most_tasks {
         config.at_most(tasks);
+    }
+    if savings.sets == Sets::LeftOut {
+        config.graph_rows = None;
     }
     match &job.request {
         #[cfg(not(feature = "kmeans"))]

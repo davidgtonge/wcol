@@ -26,6 +26,8 @@ pub use wcol_aggregate::frame::Origin;
 use wcol_data::error::{WcolError, WcolResult};
 
 use self::driver::Driver;
+#[cfg(feature = "native")]
+use crate::tasks::scan::program::ScanProgram;
 use crate::transport::port_budget::Slots;
 use crate::transport::ports::{
     first_ports, InPort, OutPort, Ports, MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS,
@@ -111,15 +113,17 @@ impl StreamPoolSession {
         Self::open(ports, driver)
     }
 
-    /// Open the scan `program` runs of `table`, a table in memory, which its bytes cannot hold.
+    /// Open the scan `program` runs, of `table` if it reads one in memory. What the program shares
+    /// with other scans', as a set its filter tests for, stays shared, where its bytes would have
+    /// each scan hold its own.
     #[cfg(feature = "native")]
-    pub fn open_held_scan(
-        program: &[u8],
+    pub fn open_scan(
+        program: &ScanProgram,
         ports: PoolPorts,
-        table: std::sync::Arc<dyn crate::tasks::scan::held::HeldTable>,
+        table: Option<std::sync::Arc<dyn crate::tasks::scan::held::HeldTable>>,
     ) -> WcolResult<Self> {
         ports.validate()?;
-        Self::open(ports, Driver::open_held(program, ports, table)?)
+        Self::open(ports, Driver::open_scan(program, ports, table)?)
     }
 
     fn open(ports: PoolPorts, driver: Driver) -> WcolResult<Self> {

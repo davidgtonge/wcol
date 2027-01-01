@@ -55,6 +55,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
+use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_exec::tasks::scan::program::ScanInput;
 use wcol_plan::plan::execution_graph::{
     decode_task_program, ExecutionGraph, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
@@ -74,7 +75,7 @@ pub use memory::{room_to_grow, Memory};
 pub use run::{Asked, BadTransition, Life, State};
 pub use single::Order;
 use spill::Spill;
-use task::{Opening, Slot, Unopened};
+use task::{Program, Slot, Unopened};
 pub use threads::{Threads, IO_PLACES};
 use wiring::{wire, TaskPorts};
 
@@ -257,7 +258,7 @@ struct Ends {
 /// and the edges.
 fn assemble<W: Write, E>(
     tasks: &[ExecutionTask],
-    (programs, pool): (Vec<Vec<u8>>, Pool),
+    (programs, pool): (Vec<Program>, Pool),
     wired: impl Iterator<Item = (TaskPorts, Ends)>,
     sources: &[Source<'_>],
     executor: E,
@@ -276,7 +277,7 @@ fn assemble<W: Write, E>(
             outs: Outs::new(ends.outs),
             ins: ends.ins,
             spill: Spill::default(),
-            opening: opening(task, sources)?,
+            table: held_table(task, sources)?,
         };
         slots.push(Slot::Unopened { task, queued: true });
     }
@@ -288,18 +289,21 @@ fn assemble<W: Write, E>(
     })
 }
 
-/// What `task` opens with: the table in memory it scans, if its program is of one.
-fn opening(task: &ExecutionTask, sources: &[Source<'_>]) -> Result<Opening, NativeError> {
+/// The table in memory that `task` scans, if its program is of one.
+fn held_table(
+    task: &ExecutionTask,
+    sources: &[Source<'_>],
+) -> Result<Option<Arc<dyn HeldTable>>, NativeError> {
     let TaskProgram::Scan(scan) = &task.program else {
-        return Ok(Opening::Program);
+        return Ok(None);
     };
     let input = &scan.source.input;
     let ScanInput::Held(_) = input else {
-        return Ok(Opening::Program);
+        return Ok(None);
     };
     let source = input.source().and_then(|at| sources.get(usize::from(at)));
     match source {
-        Some(Source::Held(table)) => Ok(Opening::HeldScan(Arc::clone(table))),
+        Some(Source::Held(table)) => Ok(Some(Arc::clone(table))),
         _ => Err(NativeError::Graph(format!(
             "task {} scans a table in memory that the run lacks",
             task.id

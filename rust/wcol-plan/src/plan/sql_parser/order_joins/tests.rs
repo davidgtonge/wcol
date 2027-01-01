@@ -163,7 +163,7 @@ fn every_predicate_is_kept_once() {
         }
     }
     assert_eq!(count(&query.from.source), 2);
-    assert_eq!(conjuncts(query.where_.unwrap()).len(), 3);
+    assert_eq!(asked(query).len(), 3);
 }
 
 /// Two tables, and an outer join's sides, stay as written.

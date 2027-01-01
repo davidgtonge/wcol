@@ -22,21 +22,25 @@ use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
     excluded, implied_most, left_out, listed, null_type, set_joined, subquery, Answer, CastKind,
-    Expr, Inlined, Nesting, NumberKind, Query, Reads, Value, Written, MAX_LISTED,
+    Expr, Inlined, KeyKind, MostValues, Nesting, NumberKind, Query, Reads, Value, Written,
+    MAX_LISTED,
 };
 use crate::plan::table_files::TableFiles;
 use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
 use wcol_data::date::civil_from_days;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{Entry, RowBatchWcsIngress};
+use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolBatch, WcolColumn};
 use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportColumn;
+use wcol_predicate::Bits;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
 /// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
-/// The list is also every scan's literals, which a host carries to each.
+/// The list is also every scan's literals, which a host carries to each. A set of integers that a
+/// join implies is no list, and has more room where the host says what its memory is
+/// (`GraphMemory::set`).
 const MAX_SET_BYTES: usize = MAX_LISTED as usize * wcol_predicate::in_value_bytes(None);
 
 /// What a query job's nested queries answered, from the steps run so far.
@@ -131,15 +135,11 @@ fn answer_each<'a>(
             continue;
         }
         if let Some(most) = implied_most(&written, id) {
-            answers.push(
-                match answer_implied(nested, most, sources, given, batch_rows, config)? {
-                    Some(values) => Answer::Values(values),
-                    None => {
-                        left_out(&mut written, id);
-                        Answer::Merged
-                    }
-                },
-            );
+            let set = answer_implied(nested, most, sources, given, batch_rows, config)?;
+            if set.is_none() {
+                left_out(&mut written, id);
+            }
+            answers.push(set.unwrap_or(Answer::Merged));
             continue;
         }
         if let Nesting::Operand { first, count } = nesting {
@@ -158,7 +158,7 @@ fn answer_each<'a>(
             continue;
         }
         let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_LISTED);
-        let step = plan_nested(nested, sources, batch_rows, config)?;
+        let step = plan_nested(capped(nested), sources, batch_rows, config)?;
         if nesting == Nesting::Listed && !cut && may_be_past_cap(step.1) {
             if let Some(joined) = set_joined(&written, id) {
                 let answer = answer_set(&joined, &answers, sources, given, batch_rows, config)?;
@@ -202,19 +202,36 @@ fn no_longer_merged(written: &Written<'_>, answers: &[Answer]) -> WcolResult<Opt
     Ok(None)
 }
 
+/// The rows a set's step gives, eight bytes each, may take this many times the room of the set. They
+/// are read once for each graph after it, and no scan holds them.
+const ROWS_OF_A_SET: usize = 4;
+
 /// The values of `set`, which a join implies: `None` where they are more than `most`, or no list
 /// has them, or no step of its own can give them, or the host has no room for them, as the join
 /// runs without it. Its step has run by then all the same, and is one of those `given`.
 fn answer_implied(
     mut set: Inlined<'_>,
-    most: u64,
+    most: MostValues,
     sources: &Sources,
     given: &mut Given<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> Result<Option<Vec<Value>>, Stop> {
+) -> Result<Option<Answer>, Stop> {
+    let read = set_column(&set.query, sources)?;
+    let integers = read
+        .filter(|(table, column)| table.key_kind(column) == Some(KeyKind::Integer))
+        .map(|(table, column)| table.integers_between(column));
+    let room = (config.memory).map_or(MAX_SET_BYTES, |memory| memory.set());
+    let listed = most.listed.min(MAX_LISTED);
+    let most = match integers {
+        // The footers may not tell how far apart they are: then the step may.
+        Some(between) if between.is_none_or(|between| between / 8 <= room as u64) => most
+            .held
+            .min((room / size_of::<i64>() * ROWS_OF_A_SET) as u64),
+        _ => listed,
+    };
     set.query.limit = Some(most + 1);
-    let keyed = key_table(&set.query, sources)?;
+    let keyed = read.and_then(|(table, column)| table.looks_like_key(column).then_some(table));
     if keyed.is_some() {
         // To group them would drop none, and read them all where the limit stops sooner.
         set.query.group_by.clear();
@@ -229,24 +246,38 @@ fn answer_implied(
         return Ok(None);
     }
     let (rows, columns) = given.take(step)?;
-    if !config.implied_sets {
-        return Ok(None);
+    if integers.is_some() {
+        let found = integers_in(&rows, columns.results[0].column)?;
+        let all = found.len() as u64 <= most;
+        return Ok(all.then(|| set_of(&found, room, listed)).flatten());
     }
-    let listed = values(&rows, &columns)?.ok();
-    Ok(listed.filter(|values| values.len() as u64 <= most))
+    let values = values(&rows, &columns)?.ok();
+    let values = values.filter(|values| values.len() as u64 <= most);
+    Ok(values.map(Answer::Values))
 }
 
-/// The table `set` reads, where what it selects looks like its key
-/// ([`SourceTable::looks_like_key`]).
-fn key_table<'s>(set: &Query<'_>, sources: &'s Sources) -> WcolResult<Option<&'s SourceTable>> {
+/// The set of `integers`, as bits where `room` bytes hold them, and where they are too far apart
+/// for that as a list of at most `listed`.
+fn set_of(integers: &[i64], room: usize, listed: u64) -> Option<Answer> {
+    if let Some(bits) = Bits::of(integers.iter().copied(), room) {
+        return Some(Answer::Ints(bits));
+    }
+    (integers.len() as u64 <= listed)
+        .then(|| Answer::Values(integers.iter().copied().map(Value::Int).collect()))
+}
+
+/// The table `set` reads and the one column of it that it selects, where that is all it is.
+fn set_column<'s, 'q>(
+    set: &Query<'q>,
+    sources: &'s Sources,
+) -> WcolResult<Option<(&'s SourceTable, &'q str)>> {
     let (Some(table), [item]) = (set.from.table(), &set.select[..]) else {
         return Ok(None);
     };
     let (Expr::Ident(column) | Expr::Qualified { column, .. }) = &item.expr else {
         return Ok(None);
     };
-    let table = sources.table(table.0)?;
-    Ok(table.looks_like_key(column.0).then_some(table))
+    Ok(Some((sources.table(table.0)?, column.0)))
 }
 
 /// The rows of `files` that `step`, a graph of their scans, keeps, where the footers tell
@@ -284,7 +315,7 @@ fn answer_set(
     let (footers, columns) = given.take(plan_nested(set, sources, batch_rows, config)?)?;
     let table = sources.add(id, &footers, columns)?;
     if sources.table(&table)?.files().rows() <= MAX_LISTED {
-        let listed = listed(&table).map_err(sql_error)?;
+        let listed = capped(listed(&table).map_err(sql_error)?);
         let (rows, columns) = given.take(plan_nested(listed, sources, batch_rows, config)?)?;
         if let Ok(values) = values(&rows, &columns)? {
             return Ok(Answer::Values(values));
@@ -367,10 +398,21 @@ fn plan_union(
     Ok(steps)
 }
 
+/// `nested`, a subquery's to give at most one row past what is taken: past [`MAX_LISTED`] for IN,
+/// past one for a value, so that more are refused.
+fn capped(mut nested: Inlined<'_>) -> Inlined<'_> {
+    let cap = match nested.nesting {
+        Nesting::Listed => MAX_LISTED + 1,
+        Nesting::Value => 2,
+        Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => return nested,
+    };
+    let limit = &mut nested.query.limit;
+    *limit = Some(limit.map_or(cap, |limit| limit.min(cap)));
+    nested
+}
+
 /// The graph of `nested`, a query of one table among `sources`, a JOIN of two or a VALUES. A
-/// subquery's root prints its one column, at most one row past what is taken: past [`MAX_LISTED`]
-/// for IN, past one for a value, so that more are refused. A table step's tasks write its rows as
-/// Parquet.
+/// subquery's root prints its one column. A table step's tasks write its rows as Parquet.
 fn plan_nested(
     nested: Inlined<'_>,
     sources: &Sources,
@@ -378,19 +420,13 @@ fn plan_nested(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Step> {
     let Inlined {
-        mut query,
+        query,
         written,
         nesting,
     } = nested;
     let mut config = config.clone();
     match nesting {
         Nesting::Listed | Nesting::Value => {
-            let cap = if nesting == Nesting::Listed {
-                MAX_LISTED + 1
-            } else {
-                2
-            };
-            query.limit = Some(query.limit.map_or(cap, |limit| limit.min(cap)));
             // Every row of it, whatever cap the job's answer has.
             config.sink = Sink::ROWS;
         }
@@ -466,16 +502,11 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
             "a subquery of a TIME or UUID column, or of a TIMESTAMP in nanoseconds",
         )));
     }
-    let mut ingress = RowBatchWcsIngress::new();
-    ingress.feed(rows)?;
-    ingress.finish_feed()?;
     let (mut values, mut listed) = (Vec::new(), 0usize);
-    for batch in ingress.take_batches() {
+    for batch in batches(rows)? {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
-        let found = (view.columns.iter())
-            .find(|found| found.column() == column.column)
-            .ok_or("a subquery's rows lack its column")?;
+        let found = of_column(&view, column.column)?;
         for row in 0..view.row_count {
             let value = match found.entry(row)? {
                 None => null_value(columns),
@@ -525,6 +556,38 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
         ))));
     }
     Ok(Ok(values))
+}
+
+/// The integers of column `column` in row frames `rows`, but for its NULLs, which equal no key.
+fn integers_in(rows: &[u8], column: u32) -> WcolResult<Vec<i64>> {
+    let mut integers = Vec::new();
+    for batch in batches(rows)? {
+        let mut storage = Vec::new();
+        let view = batch.view_with(&mut storage);
+        let found = of_column(&view, column)?;
+        for row in 0..view.row_count {
+            match found.entry(row)? {
+                None => {}
+                Some(Entry::Int(value)) => integers.push(value),
+                Some(_) => return Err("an integer key whose rows hold another value".into()),
+            }
+        }
+    }
+    Ok(integers)
+}
+
+/// The batches in row frames `rows`.
+fn batches(rows: &[u8]) -> WcolResult<Vec<OwnedWcolBatch>> {
+    let mut ingress = RowBatchWcsIngress::new();
+    ingress.feed(rows)?;
+    ingress.finish_feed()?;
+    Ok(ingress.take_batches())
+}
+
+/// The one column of a subquery's rows.
+fn of_column<'a>(batch: &WcolBatch<'a>, column: u32) -> WcolResult<&'a WcolColumn<'a>> {
+    let found = batch.columns.iter().find(|found| found.column() == column);
+    found.ok_or_else(|| "a subquery's rows lack its column".into())
 }
 
 /// What `value`, of a column that prints as `print`, stands for: `None` of a day or time outside

@@ -26,6 +26,8 @@ const CHUNK_BYTES: usize = 1 << 20;
 #[derive(Default)]
 pub struct StepTables {
     files: Vec<StepFile>,
+    /// The bytes of the rows that steps printed, which the job's memory holds beside them.
+    printed: u64,
 }
 
 impl StepTables {
@@ -34,9 +36,14 @@ impl StepTables {
         self.files.len()
     }
 
-    /// The bytes they hold in memory.
+    /// The bytes they hold in memory, and the rows steps printed.
     pub(super) fn held(&self) -> u64 {
-        self.files.iter().map(StepFile::held).sum()
+        self.printed + self.files.iter().map(StepFile::held).sum::<u64>()
+    }
+
+    /// Count `bytes` more of rows that a step printed.
+    pub(super) fn print(&mut self, bytes: usize) {
+        self.printed += bytes as u64;
     }
 
     /// The bytes that each of a step's `sinks` files may hold in memory, in a job of `memory`.

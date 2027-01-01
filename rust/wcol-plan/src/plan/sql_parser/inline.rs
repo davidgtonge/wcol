@@ -13,12 +13,15 @@ use super::{
     SetOp, Source, Subquery, Written,
 };
 use wcol_data::date::civil_from_days;
+use wcol_predicate::Bits;
 
 /// What a nested query gave, by its id, once the steps before it ran.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     /// A subquery's values: of its one column, in each of its rows.
     Values(Vec<Value>),
+    /// The integers of a set a join implies, each once.
+    Ints(Bits),
     /// The name of the table a step wrote a CTE's or derived table's rows to ([`merges`]), or a
     /// UNION ALL's operand its own.
     Table(String),

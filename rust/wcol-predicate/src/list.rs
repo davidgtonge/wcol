@@ -1,5 +1,7 @@
 //! The numbers of an `IN`.
 
+use std::sync::Arc;
+
 use rustc_hash::FxHashSet;
 
 /// An `IN`'s numbers, each once, which [`crate::IntPred::excludes`] counts on. A float is
@@ -16,11 +18,12 @@ enum Numbers {
     Hashed(FxHashSet<i64>),
 }
 
-/// The numbers `least + i` for each bit `i` that is set.
-#[derive(Clone, Debug)]
-pub(crate) struct Bits {
-    least: i64,
-    words: Vec<u64>,
+/// The numbers `least + i` for each bit `i` that is set. A clone shares them, so that a set is held
+/// once however many scans test for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bits {
+    pub least: i64,
+    pub words: Arc<[u64]>,
 }
 
 /// The most numbers a list compares with each in turn.
@@ -33,20 +36,62 @@ const BITS_NUMBER_BYTES: usize = 16;
 pub(crate) const BITS_BYTES: usize = 128 << 10;
 
 impl Bits {
-    /// `numbers`, more than none, unless they are too sparse.
-    fn of(numbers: &[i64]) -> Option<Self> {
-        let (least, most) = (*numbers.iter().min()?, *numbers.iter().max()?);
+    /// `numbers`, more than none, where they lie close enough for `most_bytes` to hold them.
+    pub fn of(numbers: impl Iterator<Item = i64> + Clone, most_bytes: usize) -> Option<Self> {
+        let (least, most) = (numbers.clone().min()?, numbers.clone().max()?);
         let span = most.abs_diff(least);
-        let most_bytes = BITS_BYTES.max(numbers.len().saturating_mul(BITS_NUMBER_BYTES));
         if span / 8 >= most_bytes as u64 {
             return None;
         }
-        let mut words = vec![0; span as usize / 64 + 1];
+        // Made where it is shared from: a copy would hold them twice.
+        let mut words: Arc<[u64]> = (0..=span as usize / 64).map(|_| 0).collect();
+        let own = Arc::make_mut(&mut words);
         for number in numbers {
             let bit = number.abs_diff(least);
-            words[bit as usize / 64] |= 1 << (bit % 64);
+            own[bit as usize / 64] |= 1 << (bit % 64);
         }
         Some(Self { least, words })
+    }
+
+    /// What they hold.
+    pub fn bytes(&self) -> usize {
+        size_of_val(&*self.words)
+    }
+
+    /// How many numbers they are.
+    pub fn count(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// How many of them lie within `min..=max`.
+    pub fn count_within(&self, min: i64, max: i64) -> usize {
+        let words = self.within(min, max);
+        words.map(|word| word.count_ones() as usize).sum()
+    }
+
+    /// Whether any of them lies within `min..=max`.
+    pub(crate) fn any_within(&self, min: i64, max: i64) -> bool {
+        self.within(min, max).any(|word| word != 0)
+    }
+
+    /// The words that hold those within `min..=max`, without the bits of any others.
+    fn within(&self, min: i64, max: i64) -> impl Iterator<Item = u64> + '_ {
+        let end = self.words.len() as u64 * 64;
+        // Past its words where `max` is before the least of them: no bit is before it.
+        let first = min.max(self.least).abs_diff(self.least).min(end);
+        let past = match max.checked_sub(self.least) {
+            Some(last) if last < 0 => 0,
+            Some(last) => (last as u64 + 1).min(end),
+            None if max < self.least => 0,
+            None => end,
+        };
+        let from = first as usize / 64;
+        let words = &self.words[from..(past.div_ceil(64) as usize).max(from)];
+        (words.iter().zip(from as u64..)).map(move |(&word, at)| {
+            let low = first.saturating_sub(at * 64);
+            let high = ((at + 1) * 64).saturating_sub(past);
+            word & (u64::MAX << low) & (u64::MAX >> high)
+        })
     }
 
     /// Whether `v` is one of them, without a branch that goes by `v` if it lies in their range.
@@ -66,11 +111,18 @@ impl Bits {
     }
 }
 
+impl From<Bits> for List {
+    fn from(bits: Bits) -> Self {
+        Self(Numbers::Bits(bits))
+    }
+}
+
 impl List {
     pub fn of(numbers: impl IntoIterator<Item = i64>) -> Self {
         let mut numbers: Vec<i64> = numbers.into_iter().collect();
         if numbers.len() > FEW {
-            if let Some(bits) = Bits::of(&numbers) {
+            let most_bytes = BITS_BYTES.max(numbers.len().saturating_mul(BITS_NUMBER_BYTES));
+            if let Some(bits) = Bits::of(numbers.iter().copied(), most_bytes) {
                 return Self(Numbers::Bits(bits));
             }
         }
@@ -85,7 +137,7 @@ impl List {
     pub(crate) fn len(&self) -> usize {
         match &self.0 {
             Numbers::Few(numbers) => numbers.len(),
-            Numbers::Bits(bits) => bits.words.iter().map(|w| w.count_ones() as usize).sum(),
+            Numbers::Bits(bits) => bits.count(),
             Numbers::Hashed(numbers) => numbers.len(),
         }
     }
@@ -123,15 +175,52 @@ impl List {
         (listed.chain(hashed).copied()).chain(bits.into_iter().flat_map(Bits::iter))
     }
 
-    /// Those of its numbers that pass `keep`.
-    pub(crate) fn keeping(&self, keep: impl Fn(i64) -> bool) -> Self {
-        Self::of(self.iter().filter(|&v| keep(v)))
+    /// Those of its numbers that pass `keep`; `None` of a set that is held once for every scan, as
+    /// each would copy it.
+    pub(crate) fn keeping(&self, keep: impl Fn(i64) -> bool) -> Option<Self> {
+        match &self.0 {
+            Numbers::Bits(bits) if bits.bytes() > BITS_BYTES => None,
+            _ => Some(Self::of(self.iter().filter(|&v| keep(v)))),
+        }
+    }
+
+    /// Whether any of its numbers lies within `min..=max`.
+    pub(crate) fn any_within(&self, min: i64, max: i64) -> bool {
+        match &self.0 {
+            Numbers::Bits(bits) => bits.any_within(min, max),
+            _ => self.iter().any(|v| (min..=max).contains(&v)),
+        }
+    }
+
+    /// How many of its numbers lie within `min..=max`.
+    pub(crate) fn count_within(&self, min: i64, max: i64) -> usize {
+        match &self.0 {
+            Numbers::Bits(bits) => bits.count_within(min, max),
+            _ => self.iter().filter(|v| (min..=max).contains(v)).count(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bits hold what they are given, whatever its sign and wherever it lies, and a clone is the
+    /// same ones.
+    #[test]
+    fn bits_hold_numbers_near_each_other_wherever_they_lie() {
+        for least in [i64::MIN, -65, 0, i64::MAX - 130] {
+            let numbers = [0, 1, 63, 64, 130].map(|i| least + i);
+            let bits = Bits::of(numbers.into_iter(), 24).expect("131 bits in three words");
+            assert_eq!((bits.bytes(), bits.count()), (24, 5));
+            assert!(bits.iter().eq(numbers));
+            assert!(Arc::ptr_eq(&bits.words, &bits.clone().words));
+            assert_eq!(Bits::of(numbers.into_iter(), 16), None);
+        }
+        let far = [i64::MIN, i64::MAX];
+        assert_eq!(Bits::of(far.into_iter(), 1 << 20), None);
+        assert_eq!(Bits::of(std::iter::empty(), 1), None);
+    }
 
     /// However it holds them, a list holds each of its numbers once, however often it was given,
     /// and no other.
@@ -162,13 +251,26 @@ mod tests {
             let near = numbers
                 .iter()
                 .flat_map(|&v| [v.wrapping_sub(1), v, v.wrapping_add(1)]);
-            for v in near.chain([i64::MIN, 0, i64::MAX]) {
+            let ends: Vec<i64> = near.chain([i64::MIN, 0, i64::MAX]).collect();
+            for &v in &ends {
                 assert_eq!(list.holds(v), numbers.contains(&v), "{v} of {given:?}");
             }
+            for &min in &ends {
+                for &max in &ends {
+                    let within = numbers.iter().filter(|&&v| min <= v && v <= max).count();
+                    let found = (list.count_within(min, max), list.any_within(min, max));
+                    assert_eq!(found, (within, within > 0), "{min}..={max} of {given:?}");
+                }
+            }
             let small: Vec<i64> = numbers.iter().copied().filter(|&v| v < 3).collect();
-            let mut kept: Vec<i64> = list.keeping(|v| v < 3).iter().collect();
-            kept.sort_unstable();
-            assert_eq!(kept, small);
+            match list.keeping(|v| v < 3) {
+                None => assert!(bits),
+                Some(list) => {
+                    let mut kept: Vec<i64> = list.iter().collect();
+                    kept.sort_unstable();
+                    assert_eq!(kept, small);
+                }
+            }
         }
     }
 }

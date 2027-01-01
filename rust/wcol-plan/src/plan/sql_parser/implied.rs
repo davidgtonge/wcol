@@ -9,13 +9,13 @@ use super::lower::same_name;
 use super::nest_join::reads_only;
 use super::order_joins::{is_plain, keeps, JoinGraph, Leaf, Link};
 use super::walk::{children, exprs, exprs_mut, nested, nested_mut, visit_mut};
-use super::{Expr, Ident, KeyKind, Source, Subquery, Written, MAX_LISTED};
+use super::{Expr, Ident, KeyKind, MostValues, Source, Subquery, Written};
 use std::ops::Range;
 use wcol_predicate::CmpOp;
 
 /// The rows a set has to keep from the join for each row its steps read, beside what waiting for
-/// those steps is worth: a row sent to a join costs a few times one read.
-const SAVED_FOR_EACH_READ: f64 = 4.0;
+/// those steps is worth: a row sent to a join costs about twice one read.
+const SAVED_FOR_EACH_READ: f64 = 0.5;
 /// What keeping a row from the join is worth.
 pub(super) const JOINED: f64 = 1.0;
 /// What it is worth where the row would be grouped first, and its group then joined.
@@ -24,7 +24,7 @@ pub(super) const GROUPED: f64 = 4.0;
 /// at about 0.7 ms for 1,000 values, while the rows it spares are shared among them all.
 const ROWS_FOR_EACH_VALUE: f64 = 50.0;
 /// The part of a column's values past which testing for them drops too few rows to be worth it.
-const MOST_OF_VALUES: f64 = 0.5;
+const MOST_OF_VALUES: f64 = 0.7;
 /// The most sets one in another, each a step that waits for the last: a sale's supplier, by its
 /// nation, by its region. It also bounds the paths tried through tables all joined to each other.
 const MOST_NESTED: usize = 3;
@@ -48,11 +48,18 @@ pub(super) fn implied<'a>(
     graph_rows: u64,
 ) -> Vec<Expr<'a>> {
     let of_leaf = |at: usize| {
-        let sets = sets(at, &[], joins);
+        let mut sets = sets(at, &[], joins);
+        // The cheapest first: each after it can spare the join only the rows that those before keep.
+        sets.sort_by(|a, b| a.reads.total_cmp(&b.reads));
+        let mut rows = joins.leaves[at].kept;
         let pays = move |set: &Set<'_>| {
-            let saved = worth * joins.leaves[at].kept * (1.0 - set.keeps);
+            let saved = worth * rows * (1.0 - set.keeps);
             let waited = graph_rows as f64 * f64::from(set.steps);
-            saved >= waited.max(SAVED_FOR_EACH_READ * set.reads)
+            let pays = saved >= waited.max(SAVED_FOR_EACH_READ * set.reads);
+            if pays {
+                rows *= set.keeps;
+            }
+            pays
         };
         sets.into_iter().filter(pays).map(|set| set.test)
     };
@@ -86,11 +93,19 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
         let Source::Named(table) = small.joined.source else {
             return None;
         };
-        let (kind, values) = column(own, &leaves[at])?;
-        let (key_kind, keys) = column(key, small)?;
+        let (kind, spread) = column(own, &leaves[at])?;
+        let (key_kind, key_spread) = column(key, small)?;
         if kind != key_kind || kind == KeyKind::Other {
             return None;
         }
+        let bound = |rows: f64, spread: Option<f64>| spread.map_or(rows, |spread| rows.min(spread));
+        let keys = bound(small.rows, key_spread);
+        let values = bound(leaves[at].rows, spread);
+        // No wider spread than the small table's keys have are taken to be among those.
+        let among = spread
+            .zip(key_spread)
+            .is_some_and(|(own, keys)| own <= keys);
+        let values = if among { values.min(keys) } else { values };
 
         let mut tests: Vec<_> = (joins.rest.iter())
             .filter(|one| is_plain(one) && reads_only(one, &small.names))
@@ -119,9 +134,12 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
         let test = Expr::InQuery {
             left: own.clone(),
             query: Subquery {
-                // The step holds the set to a list's cap, not `keys`: that is a guess, and far
-                // above what a LIKE or `=` of a text often keeps.
-                most: Some((most.min(repaid) as u64).min(MAX_LISTED)),
+                // Not `keys`: that is a guess, and far above what a LIKE or `=` of a text often
+                // keeps.
+                most: Some(Box::new(MostValues {
+                    held: most as u64,
+                    listed: most.min(repaid) as u64,
+                })),
                 ..Subquery::made(rows)
             },
             negated: false,
@@ -136,30 +154,45 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
     joins.links.iter().filter_map(set).collect()
 }
 
-/// What `expr` is as a join's key, and at most how many values it has, where it is a column of the
-/// table that `leaf` is.
-fn column(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> Option<(KeyKind, f64)> {
+/// What `expr` is as a join's key, and how many values there are from its least to its greatest where
+/// that is known, if it is a column of the table that `leaf` is.
+fn column(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> Option<(KeyKind, Option<f64>)> {
     let (Expr::Qualified { column, .. }, Some(shape)) = (expr, leaf.shape) else {
         return None;
     };
     let named = |name: &&str| same_name(Ident(name), *column);
     let at = shape.columns.iter().position(named)?;
-    let bound = (shape.values)(at).map_or(leaf.rows, |bound| leaf.rows.min(bound as f64));
-    Some(((shape.key)(at)?, bound))
+    Some((
+        (shape.key)(at)?,
+        (shape.values)(at).map(|values| values as f64),
+    ))
 }
 
 /// [`Subquery::most`] of nested query `id` of `query`: `None` of one that no join implies.
-pub fn implied_most(query: &Written<'_>, id: usize) -> Option<u64> {
-    fn of(expr: &Expr<'_>, id: usize) -> Option<u64> {
+pub fn implied_most(query: &Written<'_>, id: usize) -> Option<MostValues> {
+    most_of(query, &|set| set.id == id)
+}
+
+/// Whether `query` tests for a set that a join implies.
+#[cfg(feature = "native")]
+pub fn implies_sets(query: &Written<'_>) -> bool {
+    most_of(query, &|_| true).is_some()
+}
+
+/// [`Subquery::most`] of the first set in `query` that a join implies and that is one `of` those.
+fn most_of(query: &Written<'_>, of: &impl Fn(&Subquery<'_>) -> bool) -> Option<MostValues> {
+    fn within(expr: &Expr<'_>, of: &impl Fn(&Subquery<'_>) -> bool) -> Option<MostValues> {
         match expr {
-            Expr::InQuery { query, .. } if query.id == id => query.most,
-            _ => children(expr).into_iter().find_map(|child| of(child, id)),
+            Expr::InQuery { query, .. } if of(query) && query.most.is_some() => {
+                query.most.as_deref().copied()
+            }
+            _ => (children(expr).into_iter()).find_map(|child| within(child, of)),
         }
     }
-    let own = exprs(query).into_iter().find_map(|expr| of(expr, id));
+    let own = exprs(query).into_iter().find_map(|expr| within(expr, of));
     own.or_else(|| {
         let nested = nested(query).into_iter();
-        nested.fold(None, |found, one| found.or_else(|| implied_most(one, id)))
+        nested.fold(None, |found, one| found.or_else(|| most_of(one, of)))
     })
 }
 

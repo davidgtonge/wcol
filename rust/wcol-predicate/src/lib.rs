@@ -19,6 +19,6 @@ pub use batch::{retain_text_by, CompiledPredicate, Conjunction, Filter, Tested, 
 pub use compile::{compile, in_bytes, in_value_bytes};
 pub use float::FloatPred;
 pub use integer::IntPred;
-pub use list::List;
+pub use list::{Bits, List};
 pub use spec::{CmpOp, Literal, Predicate};
 pub use text::{like, TextPred};

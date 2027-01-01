@@ -49,9 +49,6 @@ pub struct PhysicalPlannerConfig {
     /// What one more graph is worth, in rows sent to a join
     /// ([`PlannerHints::graph_rows`](crate::plan::job::PlannerHints)).
     pub graph_rows: Option<u64>,
-    /// Whether scans test for the sets that joins imply once steps have found them, whose values
-    /// each holds: not on a host without the memory for them ([`Self::at_most`]).
-    pub implied_sets: bool,
 }
 
 /// The memory a host runs a graph within.
@@ -70,7 +67,15 @@ impl GraphMemory {
     pub(crate) fn row_scan(&self) -> usize {
         self.graph / 8 * ROW_SCAN_EIGHTHS as usize
     }
+
+    /// What the integers of a set that a join implies may take, held once for the graph's scans.
+    pub(crate) fn set(&self) -> usize {
+        self.graph / SET_PART
+    }
 }
+
+/// The part of its host's memory that a set may take: one in so many bytes.
+const SET_PART: usize = 32;
 
 /// The fewest rows a fingerprint query reads, unless a job says
 /// ([`PhysicalPlannerConfig::fingerprint_rows`]). Its second graph costs 4 to 11 ms whatever
@@ -194,7 +199,6 @@ impl Default for PhysicalPlannerConfig {
             max_range_workers: range_sort::MOST,
             fingerprint_rows: FINGERPRINT_ROWS,
             graph_rows: None,
-            implied_sets: true,
         }
     }
 }
@@ -309,11 +313,8 @@ impl PhysicalPlannerConfig {
     }
 
     /// Run no stage of the graph but its scans in more than `tasks` tasks, unless the job fixes how
-    /// many it has. Of none, one, and its scans test for no set that a join implies: the least
-    /// memory the graph is planned for.
+    /// many it has.
     pub(crate) fn at_most(&mut self, tasks: u32) {
-        self.implied_sets &= tasks > 0;
-        let tasks = tasks.max(1);
         let hash = &mut self.hash_aggregate;
         hash.max_reducers = hash.max_reducers.min(tasks);
         hash.max_shards = hash.max_shards.min(tasks);

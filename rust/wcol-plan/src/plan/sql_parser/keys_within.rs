@@ -109,6 +109,7 @@ fn beside<'a>(left: Joined<'a>, right: Joined<'a>) -> Joined<'a> {
         on: None,
         using: Vec::new(),
         swapped: false,
+        looked_up: false,
     };
     read(&Source::Join(Box::new(join)), None)
 }

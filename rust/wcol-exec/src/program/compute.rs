@@ -2,8 +2,12 @@
 //! id of its own, after the table's columns, and once computed is an ordinary column of the
 //! batch its outputs see.
 
+use std::sync::Arc;
+
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_predicate::{CmpOp, Predicate};
+
+use super::lookup::{FoundValues, Lookup};
 
 /// What a computed column's rows are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +326,16 @@ pub enum ColumnExpr {
         otherwise: Option<u32>,
         of: Type,
     },
+    /// The place in `of` of the row whose key is integer column `key`'s, NULL where it has none
+    /// ([`Lookup::place`]). A program with one is opened as it was planned, never from its bytes, so
+    /// that its scans share the rows.
+    Place { key: u32, of: Arc<Lookup> },
+    /// Column `column` of the row of `of` at the place that column `place` holds.
+    Found {
+        place: u32,
+        of: Arc<Lookup>,
+        column: u32,
+    },
 }
 
 /// A computed column: its catalog id and what it holds.
@@ -332,6 +346,14 @@ pub struct Computed {
 }
 
 impl ColumnExpr {
+    /// The table it looks rows up in, if it does.
+    pub fn lookup(&self) -> Option<&Arc<Lookup>> {
+        match self {
+            Self::Place { of, .. } => Some(of),
+            _ => None,
+        }
+    }
+
     /// The one column whose values it maps value by value, if any: a dictionary's entries are
     /// mapped once each, the rows keeping their ids.
     pub fn input(&self) -> Option<u32> {
@@ -360,6 +382,7 @@ impl ColumnExpr {
             | Self::Fingerprint { text }
             | Self::FingerprintHigh { low: text }
             | Self::MapText { text, .. } => Some(text),
+            Self::Place { key: column, .. } | Self::Found { place: column, .. } => Some(column),
         }
     }
 
@@ -400,7 +423,9 @@ impl ColumnExpr {
             | Self::CharLength { text: column }
             | Self::Fingerprint { text: column }
             | Self::FingerprintHigh { low: column }
-            | Self::MapText { text: column, .. } => *column = to(*column),
+            | Self::MapText { text: column, .. }
+            | Self::Place { key: column, .. }
+            | Self::Found { place: column, .. } => *column = to(*column),
             Self::Concat { parts } => parts.iter_mut().for_each(|part| *part = to(*part)),
             Self::Case {
                 branches,
@@ -481,6 +506,11 @@ impl ColumnExpr {
             | Self::Printed { .. }
             | Self::Concat { .. } => Type::Text,
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
+            Self::Found { of, column, .. } => match of.column(*column).map(|found| &found.values) {
+                Some(FoundValues::Floats(_)) => Type::Float,
+                Some(FoundValues::Words { .. } | FoundValues::Texts { .. }) => Type::Text,
+                Some(FoundValues::Ints(_)) | None => Type::Int,
+            },
             Self::Constant(Value::Float(_))
             | Self::Math { .. }
             | Self::Round { .. }
@@ -503,7 +533,8 @@ impl ColumnExpr {
             | Self::ByteLength { .. }
             | Self::CharLength { .. }
             | Self::Fingerprint { .. }
-            | Self::FingerprintHigh { .. } => Type::Int,
+            | Self::FingerprintHigh { .. }
+            | Self::Place { .. } => Type::Int,
         }
     }
 

@@ -9,10 +9,12 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
+use wcol_exec::program::lookup::Lookup;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
@@ -21,7 +23,7 @@ use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{
-    implies_sets, plan_next, plan_next_within, JobPlan, JsonGraph, ParquetGraph, PlanRequest,
+    implies_sets, plan_next, plan_next_within, Gave, JobPlan, JsonGraph, ParquetGraph, PlanRequest,
     Savings, Sets, Stage,
 };
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
@@ -383,12 +385,13 @@ pub(crate) struct Steps {
 pub(crate) fn run_steps(
     request: &PlanRequest,
     job: &JobPlan,
-    plan: impl Fn(&PlanRequest, &[&[u8]], Savings) -> WcolResult<JobPlan>,
+    plan: impl Fn(&PlanRequest, &[Gave<'_>], Savings) -> WcolResult<JobPlan>,
     check: impl Fn(&JobPlan, u64) -> Option<Checked>,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Steps> {
     let mut run = |job, sets| {
-        let plan = |steps: &[&[u8]], most_tasks| plan(request, steps, Savings { most_tasks, sets });
+        let plan =
+            |steps: &[Gave<'_>], most_tasks| plan(request, steps, Savings { most_tasks, sets });
         run_each(job, plan, &check, &mut run_graph)
     };
     let ran = run(job, Sets::Implied);
@@ -411,19 +414,34 @@ pub(crate) fn run_steps(
     Ok(steps)
 }
 
+/// What a step gave, which the plans after it read.
+enum Kept {
+    Bytes(Vec<u8>),
+    Lookup(Option<Arc<Lookup>>),
+}
+
+impl Kept {
+    fn gave(&self) -> Gave<'_> {
+        match self {
+            Self::Bytes(bytes) => Gave::Bytes(bytes),
+            Self::Lookup(lookup) => Gave::Lookup(lookup.as_ref()),
+        }
+    }
+}
+
 /// [`run_steps`], once.
 fn run_each(
     job: &JobPlan,
-    plan: impl Fn(&[&[u8]], Option<u32>) -> WcolResult<JobPlan>,
+    plan: impl Fn(&[Gave<'_>], Option<u32>) -> WcolResult<JobPlan>,
     check: impl Fn(&JobPlan, u64) -> Option<Checked>,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Steps> {
     let mut tables = StepTables::default();
     let mut graphs = Vec::new();
-    let mut steps: Vec<Vec<u8>> = Vec::new();
+    let mut steps: Vec<Kept> = Vec::new();
     let mut next = None;
     loop {
-        let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
+        let ran: Vec<_> = steps.iter().map(Kept::gave).collect();
         let planned = next.as_ref().unwrap_or(job);
         let check = |job: &JobPlan| check(job, tables.held());
         let Fitted { smaller, runs } = fewer(planned, &ran, |most| plan(&ran, Some(most)), check)?;
@@ -431,30 +449,40 @@ fn run_each(
             next = Some(smaller);
             most
         });
-        let (JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
-        | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. })) = next.as_ref().unwrap_or(job)
-        else {
-            return Ok(Steps {
-                tables,
-                graphs,
-                last: next,
-                most_tasks,
-                runs,
-            });
+        let (exec, looked_up) = match next.as_ref().unwrap_or(job) {
+            JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
+            | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. }) => (exec, None),
+            JobPlan::Lookup(exec, of) => (exec, Some(of)),
+            JobPlan::Json(Stage::Last, _)
+            | JobPlan::Parquet(Stage::Last, _)
+            | JobPlan::CreateModel { .. } => {
+                return Ok(Steps {
+                    tables,
+                    graphs,
+                    last: next,
+                    most_tasks,
+                    runs,
+                })
+            }
         };
         let before = tables.count();
         let mut graph = run_graph(exec, &mut tables)?
             .map_err(|too_large| WcolError::from(too_large).context("a subquery"))?;
         graph.most_tasks = most_tasks;
         steps.push(if table_graph(exec).is_some() {
-            tables.footers(before)?
+            Kept::Bytes(tables.footers(before)?)
         } else {
             let rows = graph.take_root()?;
-            tables.print(rows.len());
-            rows
+            match looked_up {
+                Some(of) => Kept::Lookup(Lookup::read(&rows, of)?.map(Arc::new)),
+                None => {
+                    tables.print(rows.len());
+                    Kept::Bytes(rows)
+                }
+            }
         });
         graphs.push(graph);
-        let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
+        let ran: Vec<_> = steps.iter().map(Kept::gave).collect();
         next = Some(plan(&ran, None)?);
     }
 }
@@ -474,7 +502,7 @@ struct Fitted {
 /// here if not.
 fn fewer(
     planned: &JobPlan,
-    steps: &[&[u8]],
+    steps: &[Gave<'_>],
     plan: impl Fn(u32) -> WcolResult<JobPlan>,
     check: impl Fn(&JobPlan) -> Option<Checked>,
 ) -> WcolResult<Fitted> {
@@ -778,8 +806,8 @@ mod tests {
         };
         let ran = on.run_graph(&step.exec, &mut StepTables::default());
         let given = ran.unwrap().ok().unwrap().take_root().unwrap();
-        let steps = [given.as_slice()];
-        let tested = plan_next(&request, &steps).unwrap();
+        let steps = [Gave::Bytes(&given)];
+        let tested = plan_next_within(&request, &steps, Savings::default()).unwrap();
 
         // The scans that test for the set share one of it.
         let ExecutionPlan::Graph(graph) = tested.exec() else {

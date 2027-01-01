@@ -8,6 +8,7 @@ use wcol_data::date::add_days;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
+use wcol_exec::program::lookup::FoundValues;
 use wcol_parquet::footer::PageRanges;
 use wcol_parquet::footer_plan::SplitHint;
 
@@ -308,6 +309,11 @@ impl ParquetMetadataCatalog {
                 otherwise,
                 ..
             } => self.dictionaries_of(branches.iter().map(|branch| branch.then).chain(*otherwise)),
+            ColumnExpr::Place { .. } => None,
+            ColumnExpr::Found { of, column, .. } => match &of.column(*column)?.values {
+                FoundValues::Words { words, .. } => Some(words.byte_len() as u64),
+                _ => None,
+            },
             _ => self.dictionaries_of(expr.inputs()),
         }
     }
@@ -409,6 +415,19 @@ impl ParquetMetadataCatalog {
             // groups to the bound of the two, their product.
             ColumnExpr::FingerprintHigh { .. } => (Some(1), None),
             ColumnExpr::MapText { text, .. } => (distinct(text), None),
+            ColumnExpr::Place { ref of, .. } => {
+                let rows = of.rows();
+                (Some(rows as u64), Some((0, rows.max(1) as i64 - 1)))
+            }
+            ColumnExpr::Found { ref of, column, .. } => {
+                let found = of.column(column);
+                let range = found.and_then(|found| found.range());
+                let values = match found.map(|found| &found.values) {
+                    Some(FoundValues::Words { words, .. }) => Some(words.as_entries().len() as u64),
+                    _ => range.map(|(least, most)| most.abs_diff(least).saturating_add(1)),
+                };
+                (min_known(Some(of.rows() as u64), values), range)
+            }
             ColumnExpr::Concat { ref parts } => {
                 let product = |product: u64, &part| product.checked_mul(distinct(part)?);
                 (parts.iter().try_fold(1, product), None)

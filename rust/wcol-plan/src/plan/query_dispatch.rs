@@ -135,17 +135,17 @@ pub(crate) fn computed_catalog_column(
         Type::Int => int64.physical,
         Type::Float => PhysicalType::Double,
     };
+    let input = match expr {
+        // The rows that find none are dropped before what they find is read.
+        ColumnExpr::Place { .. } | ColumnExpr::Found { .. } => None,
+        expr => expr.input(),
+    };
     let column = CatalogColumn {
         name: "__computed".to_string(),
         physical,
         type_length: 0,
         logical: Logical::None,
-        ..expr
-            .input()
-            .map(read)
-            .transpose()?
-            .cloned()
-            .unwrap_or(int64)
+        ..input.map(read).transpose()?.cloned().unwrap_or(int64)
     };
     let may_be_null = match *expr {
         ColumnExpr::Case { .. }
@@ -181,6 +181,9 @@ pub(crate) fn computed_catalog_column(
         ColumnExpr::DatePart { column, ticks, .. } => {
             read(column)?.may_be_null() || infinite(column, ticks)
         }
+        ColumnExpr::Found { ref of, column, .. } => of
+            .column(column)
+            .is_none_or(|found| found.present.is_some()),
         ColumnExpr::Concat { ref parts } => (parts.iter()).try_fold(false, |any, &part| {
             Ok::<_, WcolError>(any || read(part)?.may_be_null())
         })?,

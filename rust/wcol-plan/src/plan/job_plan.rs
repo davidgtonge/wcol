@@ -52,10 +52,12 @@ use crate::plan::sources::{SourceTable, Sources};
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::{self, result_types, ResultType};
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
+pub use crate::plan::subquery::Gave;
 use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_exec::program::lookup::LookupOf;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
 use wcol_exec::tasks::reduce::program::SpillTarget;
@@ -74,6 +76,9 @@ pub enum JobPlan {
     Json(Stage, JsonGraph),
     /// A graph of a Parquet export.
     Parquet(Stage, ParquetGraph),
+    /// A step of either whose root's rows the next graphs look up, once the host has made them a
+    /// [`Lookup`](wcol_exec::program::lookup::Lookup) of this.
+    Lookup(ExecutionPlan, LookupOf),
 }
 
 impl JobPlan {
@@ -82,7 +87,8 @@ impl JobPlan {
         match self {
             Self::CreateModel { exec, .. }
             | Self::Json(_, JsonGraph { exec, .. })
-            | Self::Parquet(_, ParquetGraph { exec, .. }) => exec,
+            | Self::Parquet(_, ParquetGraph { exec, .. })
+            | Self::Lookup(exec, _) => exec,
         }
     }
 }
@@ -162,7 +168,8 @@ fn needs_iceberg(request: &JobRequest) -> bool {
 /// ([`Stage::Step`]) gave in the order they ran: root rows, or a table's footers. Planned again
 /// from the job alone, as each was: a new attempt runs every step again.
 pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    plan_next_within(host, steps, Savings::default())
+    let steps: Vec<_> = steps.iter().map(|step| Gave::Bytes(step)).collect();
+    plan_next_within(host, &steps, Savings::default())
 }
 
 /// What a host without the memory for a graph has it planned again with.
@@ -187,7 +194,7 @@ pub enum Sets {
 /// [`plan_next`], with `savings`.
 pub fn plan_next_within(
     host: &PlanRequest,
-    steps: &[&[u8]],
+    steps: &[Gave<'_>],
     savings: Savings,
 ) -> WcolResult<JobPlan> {
     json_at_root(plan_graph(host, steps, savings)?, host.job.hints.host)
@@ -247,7 +254,7 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
 /// [`plan_next_within`] for a host that hands a JSON job's rows on, typed ([`answer_types`]):
 /// every sink of its last graph sends some of them as row frames, one if they are in order.
 #[cfg(feature = "native")]
-pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]], savings: Savings) -> WcolResult<JobPlan> {
+pub fn plan_rows(host: &PlanRequest, steps: &[Gave<'_>], savings: Savings) -> WcolResult<JobPlan> {
     let mut plan = plan_graph(host, steps, savings)?;
     if let JobPlan::Json(Stage::Last, graph) = &mut plan {
         crate::plan::execution_graph::write_rows_at_producers(&mut graph.exec);
@@ -273,7 +280,7 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     let mut sources = job_tables(host)?;
     let sql = job.written(sql);
     match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
-        Next::Subquery(..) => Ok(None),
+        Next::Subquery(..) | Next::Lookup(..) => Ok(None),
         Next::OneRow(_, columns) => Ok(Some(columns)),
         Next::Query(planned) => Ok(Some(planned.columns(batch_rows, &config)?)),
         Next::Pick(..) | Next::Groups(..) | Next::ReadBack(..) => {
@@ -283,7 +290,7 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
 }
 
 /// The next graph of [`plan_next_within`], a JSON job's last with a root that sends row frames.
-fn plan_graph(host: &PlanRequest, steps: &[&[u8]], savings: Savings) -> WcolResult<JobPlan> {
+fn plan_graph(host: &PlanRequest, steps: &[Gave<'_>], savings: Savings) -> WcolResult<JobPlan> {
     let &PlanRequest {
         max_nodes, ref job, ..
     } = host;
@@ -320,7 +327,7 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]], savings: Savings) -> WcolResu
 /// The next graph of a JSON job of `sql`, its answer capped at `row_cap` rows.
 fn plan_json(
     host: &PlanRequest,
-    steps: &[&[u8]],
+    steps: &[Gave<'_>],
     config: PhysicalPlannerConfig,
     sql: &str,
     row_cap: u32,
@@ -354,6 +361,7 @@ fn plan_json(
             Stage::Step,
             graph(exec, columns, group_bytes),
         )),
+        Next::Lookup(exec, of) => Ok(JobPlan::Lookup(exec, of)),
         Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
             let last = graph(exec, columns, GroupBytes::NONE);
             Ok(JobPlan::Json(Stage::Last, last))
@@ -370,6 +378,8 @@ fn plan_json(
 enum Next<'s> {
     /// A nested query's step, of its estimated group bytes.
     Subquery(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
+    /// A step whose rows the next look up.
+    Lookup(ExecutionPlan, LookupOf),
     /// A late read's first step, which picks its rows.
     Pick(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A fingerprint query's first step, which picks its groups ([`fingerprint_query`]). Its
@@ -463,7 +473,7 @@ impl Planned<'_> {
 fn next_graph<'s>(
     sql: Sql<'_>,
     sources: &'s mut Sources,
-    steps: &[&[u8]],
+    steps: &[Gave<'_>],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     late: Option<Sink>,
@@ -473,7 +483,8 @@ fn next_graph<'s>(
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),
-        Answered::Next(exec, columns, group_bytes) => {
+        Answered::Next(exec, .., Some(of)) => return Ok(Next::Lookup(exec, of)),
+        Answered::Next(exec, columns, group_bytes, None) => {
             return Ok(Next::Subquery(exec, columns, group_bytes))
         }
     };
@@ -520,7 +531,7 @@ fn next_graph<'s>(
         },
         (Some(sink), [picked]) => {
             let (exec, columns) =
-                plan_late_read(&planned, &read, picked, batch_rows, config, sink)?;
+                plan_late_read(&planned, &read, picked.bytes()?, batch_rows, config, sink)?;
             Ok(Next::ReadBack(exec, columns))
         }
         (_, left) => last(Next::whole(planned, read, table), left),
@@ -528,7 +539,7 @@ fn next_graph<'s>(
 }
 
 /// `next`, the job's last graph, which no result of a step is `left` for.
-fn last<'s>(next: Next<'s>, left: &[&[u8]]) -> WcolResult<Next<'s>> {
+fn last<'s>(next: Next<'s>, left: &[Gave<'_>]) -> WcolResult<Next<'s>> {
     match left {
         [] => Ok(next),
         _ => Err("more step results than the job has steps".into()),
@@ -561,7 +572,7 @@ fn next_of_top_counts<'s>(
     planned: PlannedQuery,
     read: Table<'s>,
     table: &'s SourceTable,
-    steps: &[&[u8]],
+    steps: &[Gave<'_>],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Next<'s>> {
@@ -579,7 +590,7 @@ fn next_of_top_counts<'s>(
             Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
         }
         (Some(query), [picked]) => {
-            match query.read_back(&read, picked, batch_rows, config)? {
+            match query.read_back(&read, picked.bytes()?, batch_rows, config)? {
                 Some((exec, columns)) => Ok(Next::ReadBack(exec, columns)),
                 // Groups tie at the cut: the query's one graph orders them by text.
                 None => Ok(Next::whole(planned, read, table)),

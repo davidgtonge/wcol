@@ -1,10 +1,13 @@
 //! Syntax tree of the hand-written SQL subset.
 
 use super::lexer::number;
+use super::looked_up::FoundColumn;
 use super::Function;
 use super::NumberKind;
 use super::Series;
 use std::borrow::Cow;
+use std::sync::Arc;
+use wcol_exec::program::lookup::Lookup;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::KeyOrder;
 use wcol_predicate::Bits;
@@ -179,6 +182,9 @@ pub struct Join<'a> {
     /// Whether it was written the other way round, a RIGHT JOIN: a `*` gives the right side's
     /// columns first.
     pub swapped: bool,
+    /// Whether the left side's rows look the right side's up by the first equality of its ON, where
+    /// they are read ([`super::looked_up`]).
+    pub looked_up: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -271,7 +277,7 @@ pub struct SelectItem<'a> {
 
 impl<'a> SelectItem<'a> {
     /// The name it answers to, if any: its alias, else its column's.
-    pub(super) fn name(&self) -> Option<Ident<'a>> {
+    pub(in crate::plan) fn name(&self) -> Option<Ident<'a>> {
         match (self.alias, &self.expr) {
             (Some(alias), _) => Some(alias),
             (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
@@ -554,6 +560,13 @@ pub enum Expr<'a> {
     },
     /// `function OVER (...)`: a window function's value at each row.
     Window(Box<Window<'a>>),
+    /// A column of the row of `rows` whose key is `key`: what a JOIN that looks its right side up
+    /// gives of that side ([`super::looked_up`]).
+    Found {
+        key: Box<Expr<'a>>,
+        rows: Arc<Lookup>,
+        column: FoundColumn,
+    },
 }
 
 /// The expressions the parser, the rewrites and planning make.

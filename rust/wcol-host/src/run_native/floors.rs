@@ -3,6 +3,8 @@
 //! table sized to its share ([`reserve`]). The pool that holds what is reserved, and grants the
 //! rest, is [`memory`].
 
+use std::sync::Arc;
+
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::stream_pool::PoolPorts;
 use wcol_exec::tasks::reduce::frame_bytes;
@@ -347,17 +349,31 @@ fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize
     encoded + count * TASK_HOST_BYTES + edges as u64 * EDGE_HOST_BYTES + queue as u64
 }
 
-/// What the sets hold that `tasks`' scans test for: each once, as those that share one share its
-/// words.
+/// What the sets hold that `tasks`' scans and joins test for, and the tables they look rows up in: each once,
+/// as those that share one share its words, or the table.
 fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
-    let scans = tasks.iter().filter_map(|task| match &task.program {
-        TaskProgram::Scan(scan) => Some(scan),
-        _ => None,
+    let tested = tasks.iter().flat_map(|task| match &task.program {
+        TaskProgram::Scan(scan) => scan.sets(),
+        TaskProgram::Join(join) => join.sets(),
+        TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) => Vec::new(),
     });
-    let mut sets: Vec<_> = scans.flat_map(|scan| scan.sets()).collect();
+    let mut sets: Vec<_> = tested.collect();
     sets.sort_unstable_by_key(|set| set.words.as_ptr());
     sets.dedup_by_key(|set| set.words.as_ptr());
-    sets.iter().map(|set| set.bytes() as u64).sum()
+    let sets = sets.iter().map(|set| set.bytes() as u64).sum::<u64>();
+
+    let computed = tasks.iter().flat_map(|task| match &task.program {
+        TaskProgram::Scan(scan) => &scan.computed[..],
+        TaskProgram::Join(join) => &join.computed[..],
+        TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) => &[],
+    });
+    let mut lookups: Vec<_> = computed.filter_map(|column| column.expr.lookup()).collect();
+    lookups.sort_unstable_by_key(|lookup| Arc::as_ptr(lookup));
+    lookups.dedup_by_key(|lookup| Arc::as_ptr(lookup));
+    sets + lookups
+        .iter()
+        .map(|lookup| lookup.bytes() as u64)
+        .sum::<u64>()
 }
 
 /// A task's floor, the part of it in its output slots, and a scan's own part, its graph's

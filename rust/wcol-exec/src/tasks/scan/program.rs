@@ -201,7 +201,7 @@ impl ScanProgram {
     /// while the task opens, so the scan's floor counts it ([`super::task::task_bytes`]).
     /// Counted from lengths, as the decoder allocates its lists and strings exactly
     /// ([`crate::program::codec::exact`]): the same for the planner's program and its clone.
-    /// Not its [`Self::sets`], which clones share.
+    /// Not its [`Self::sets`] nor the tables it looks rows up in, which clones share.
     pub fn heap_bytes(&self) -> usize {
         let names = self.catalog.iter().map(|c| c.name.len());
         let units = self
@@ -214,12 +214,7 @@ impl ScanProgram {
             + self.source.input.heap_bytes()
             + vec_bytes(&self.source.claim_units)
             + units.sum::<usize>()
-            + vec_bytes(&self.computed)
-            + self
-                .computed
-                .iter()
-                .map(|c| expr_bytes(&c.expr))
-                .sum::<usize>()
+            + computed_bytes(&self.computed)
             + predicates_bytes(&self.filter)
             + output_bytes(&self.output)
     }
@@ -231,7 +226,7 @@ impl ScanProgram {
     }
 }
 
-fn sets(predicates: &[Predicate]) -> Vec<&Bits> {
+pub(in crate::tasks) fn sets(predicates: &[Predicate]) -> Vec<&Bits> {
     fn of(predicate: &Predicate) -> Vec<&Bits> {
         match predicate {
             Predicate::In { values, .. } => match &values[..] {
@@ -245,7 +240,7 @@ fn sets(predicates: &[Predicate]) -> Vec<&Bits> {
     predicates.iter().flat_map(of).collect()
 }
 
-fn vec_bytes<T>(values: &[T]) -> usize {
+pub(in crate::tasks) fn vec_bytes<T>(values: &[T]) -> usize {
     size_of_val(values)
 }
 
@@ -261,7 +256,7 @@ fn literals_bytes(literals: &[Literal]) -> usize {
 }
 
 /// The heap a list of `predicates` holds, decoded or cloned.
-pub(super) fn predicates_bytes(predicates: &[Predicate]) -> usize {
+pub(in crate::tasks) fn predicates_bytes(predicates: &[Predicate]) -> usize {
     vec_bytes(predicates) + predicates.iter().map(predicate_bytes).sum::<usize>()
 }
 
@@ -276,6 +271,12 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
             vec_bytes(branches) + branches.iter().map(branch).sum::<usize>()
         }
     }
+}
+
+/// The heap a list of `computed` columns holds, decoded or cloned.
+pub(in crate::tasks) fn computed_bytes(computed: &[Computed]) -> usize {
+    let exprs = computed.iter().map(|column| expr_bytes(&column.expr));
+    vec_bytes(computed) + exprs.sum::<usize>()
 }
 
 fn expr_bytes(expr: &ColumnExpr) -> usize {
@@ -323,11 +324,13 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
         | ColumnExpr::Fingerprint { .. }
-        | ColumnExpr::FingerprintHigh { .. } => 0,
+        | ColumnExpr::FingerprintHigh { .. }
+        | ColumnExpr::Place { .. }
+        | ColumnExpr::Found { .. } => 0,
     }
 }
 
-fn output_bytes(output: &ScanOutput) -> usize {
+pub(in crate::tasks) fn output_bytes(output: &ScanOutput) -> usize {
     match output {
         ScanOutput::Combine(combines) => {
             let each = combines

@@ -12,6 +12,7 @@
 
 use crate::plan::refusal::{bad_input, refused};
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::table_format;
@@ -21,9 +22,9 @@ use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, Sink, ESTIMA
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
-    excluded, implied_most, left_out, listed, null_type, set_joined, subquery, Answer, CastKind,
-    Expr, Inlined, KeyKind, MostValues, Nesting, NumberKind, Query, Reads, Value, Written,
-    MAX_LISTED,
+    excluded, hashed, implied_most, left_out, listed, null_type, set_joined, subquery, Answer,
+    CastKind, Expr, FoundColumn, Inlined, KeyKind, LookupTable, MostValues, Nesting, NumberKind,
+    Query, Reads, SelectItem, Value, Written, MAX_LISTED,
 };
 use crate::plan::table_files::TableFiles;
 use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
@@ -32,6 +33,7 @@ use wcol_data::date::civil_from_days;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolBatch, WcolColumn};
 use wcol_exec::program::compute::{Ticks, Type};
+use wcol_exec::program::lookup::{Lookup, LookupOf};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 use wcol_predicate::Bits;
@@ -43,13 +45,37 @@ use wcol_predicate::Bits;
 /// (`GraphMemory::set`).
 const MAX_SET_BYTES: usize = MAX_LISTED as usize * wcol_predicate::in_value_bytes(None);
 
+/// What a job's step gave.
+#[derive(Clone, Copy, Debug)]
+pub enum Gave<'s> {
+    /// The rows its root printed, or the footers of the table it wrote.
+    Bytes(&'s [u8]),
+    /// Its rows, made what the next graphs look them up in ([`Lookup::read`]): `None` where they
+    /// are none to look up.
+    Lookup(Option<&'s Arc<Lookup>>),
+}
+
+impl<'s> Gave<'s> {
+    pub(crate) fn bytes(self) -> WcolResult<&'s [u8]> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes),
+            Self::Lookup(_) => Err("a step's rows to look up, where it has others".into()),
+        }
+    }
+}
+
 /// What a query job's nested queries answered, from the steps run so far.
 pub enum Answered<'s, 'a> {
     /// The query that reads them, each one's answer, by id, and the steps after theirs.
-    All(Box<Written<'a>>, Vec<Answer>, &'s [&'s [u8]]),
+    All(Box<Written<'a>>, Vec<Answer>, &'s [Gave<'s>]),
     /// The graph of the next to run, under its result columns, and its estimated group-state
-    /// bytes.
-    Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
+    /// bytes; and what to make of its rows, where the next graphs look them up.
+    Next(
+        ExecutionPlan,
+        Vec<ResultColumn>,
+        GroupBytes,
+        Option<LookupOf>,
+    ),
 }
 
 /// A nested query's graph, its estimated group-state bytes and the columns it gives.
@@ -57,8 +83,8 @@ type Step = (ExecutionPlan, GroupBytes, StepColumns);
 
 /// Why no more nested queries are answered.
 enum Stop {
-    /// A step is yet to run.
-    Run(Box<Step>),
+    /// A step is yet to run, for rows to look up if it has what to make of them.
+    Run(Box<Step>, Option<LookupOf>),
     Failed(WcolError),
 }
 
@@ -69,7 +95,7 @@ impl<E: Into<WcolError>> From<E> for Stop {
 }
 
 /// What a job's steps gave, in the order they ran, but for those already taken.
-struct Given<'s>(&'s [&'s [u8]]);
+struct Given<'s>(&'s [Gave<'s>]);
 
 impl<'s> Given<'s> {
     /// What `step`, the job's next, gave, or the footer in its place, and its columns.
@@ -78,9 +104,22 @@ impl<'s> Given<'s> {
             ((ExecutionPlan::Footer(rows), _, columns), _) => Ok((Cow::Owned(rows), columns)),
             ((_, _, columns), [given, rest @ ..]) => {
                 self.0 = rest;
-                Ok((Cow::Borrowed(given), columns))
+                Ok((Cow::Borrowed(given.bytes()?), columns))
             }
-            (step, []) => Err(Stop::Run(Box::new(step))),
+            (step, []) => Err(Stop::Run(Box::new(step), None)),
+        }
+    }
+
+    /// The rows that `step`, the job's next, gave to look up, `of` which they are made.
+    fn lookup(&mut self, step: Step, of: LookupOf) -> Result<Option<Arc<Lookup>>, Stop> {
+        match (&step.0, self.0) {
+            (ExecutionPlan::Footer(rows), _) => Ok(Lookup::read(rows, &of)?.map(Arc::new)),
+            (_, [Gave::Lookup(given), rest @ ..]) => {
+                self.0 = rest;
+                Ok(given.cloned())
+            }
+            (_, [Gave::Bytes(_), ..]) => Err(Stop::Failed("a step without its lookup".into())),
+            (_, []) => Err(Stop::Run(Box::new(step), Some(of))),
         }
     }
 }
@@ -92,16 +131,16 @@ impl<'s> Given<'s> {
 pub fn answer_subqueries<'s, 'a>(
     written: Written<'a>,
     sources: &mut Sources,
-    steps: &'s [&'s [u8]],
+    steps: &'s [Gave<'s>],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Answered<'s, 'a>> {
     let mut given = Given(steps);
     match answer_each(written, sources, &mut given, batch_rows, config) {
         Ok((written, answers)) => Ok(Answered::All(Box::new(written), answers, given.0)),
-        Err(Stop::Run(step)) => {
+        Err(Stop::Run(step, of)) => {
             let (exec, group_bytes, columns) = *step;
-            Ok(Answered::Next(exec, columns.results, group_bytes))
+            Ok(Answered::Next(exec, columns.results, group_bytes, of))
         }
         Err(Stop::Failed(error)) => Err(error),
     }
@@ -132,6 +171,14 @@ fn answer_each<'a>(
         let nesting = nested.nesting;
         if nesting == Nesting::Merged {
             answers.push(Answer::Merged);
+            continue;
+        }
+        if let Nesting::Lookup { key } = nesting {
+            match answer_lookup(nested, key, sources, given, batch_rows, config)? {
+                Some(table) => answers.push(Answer::Lookup(table)),
+                // Its number is the same, and it is nested there as any other.
+                None => hashed(&mut written, id),
+            }
             continue;
         }
         if let Some(most) = implied_most(&written, id) {
@@ -205,6 +252,66 @@ fn no_longer_merged(written: &Written<'_>, answers: &[Answer]) -> WcolResult<Opt
 /// The rows a set's step gives, eight bytes each, may take this many times the room of the set. They
 /// are read once for each graph after it, and no scan holds them.
 const ROWS_OF_A_SET: usize = 4;
+
+/// The rows of `table`, a looked-up JOIN's right side, by its column at place `key`: `None` where
+/// the JOIN is to join them instead, as no step can give them, two are of one key, or the host has
+/// no room for them. No step runs where the footers tell that they are too many.
+fn answer_lookup(
+    mut table: Inlined<'_>,
+    key: usize,
+    sources: &Sources,
+    given: &mut Given<'_>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<Option<LookupTable>, Stop> {
+    let Some(room) = config.memory.map(|memory| memory.lookup()) else {
+        return Ok(None);
+    };
+    let most_rows = room / (size_of::<i64>() * table.query.select.len().max(1));
+    table.query.limit = Some(most_rows as u64 + 1);
+    let read = match table.query.from.table() {
+        Some(read) => sources.table(read.0)?,
+        None => return Ok(None),
+    };
+    let names: Vec<_> = table.written.iter().map(SelectItem::name).collect();
+    let step = match plan_nested(table, sources, batch_rows, config) {
+        Err(error) if error.class() == ErrorClass::Refused => return Ok(None),
+        step => step?,
+    };
+    if known_rows(&step.0, read.files()).is_some_and(|rows| rows > most_rows as f64) {
+        return Ok(None);
+    }
+    let (results, numbers) = (step.2.results.clone(), step.2.numbers.clone());
+    if results.iter().any(|column| column.print == Print::Uuid) {
+        return Ok(None);
+    }
+    let others = || (0..results.len()).filter(|&at| at != key);
+    let of = LookupOf {
+        key: results[key].column,
+        columns: others().map(|at| results[at].column).collect(),
+        room,
+        most_rows,
+    };
+    let Some(rows) = given.lookup(step, of)? else {
+        return Ok(None);
+    };
+    let mut place = 0;
+    let columns = (names.into_iter().enumerate())
+        .filter_map(|(at, name)| Some((at, name?)))
+        .map(|(at, name)| {
+            let found = (at != key).then(|| {
+                place += 1;
+                FoundColumn {
+                    at: place - 1,
+                    print: results[at].print,
+                    number: numbers[at],
+                }
+            });
+            (name.0.to_string(), found)
+        });
+    let columns = columns.collect();
+    Ok(Some(LookupTable { rows, columns }))
+}
 
 /// The values of `set`, which a join implies: `None` where the join runs without it, as no step of
 /// its own can give them, or they are more than `most`, or no list has them, or the host has no
@@ -405,7 +512,9 @@ fn capped(mut nested: Inlined<'_>) -> Inlined<'_> {
     let cap = match nested.nesting {
         Nesting::Listed => MAX_LISTED + 1,
         Nesting::Value => 2,
-        Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => return nested,
+        Nesting::Table | Nesting::Merged | Nesting::Operand { .. } | Nesting::Lookup { .. } => {
+            return nested
+        }
     };
     let limit = &mut nested.query.limit;
     *limit = Some(limit.map_or(cap, |limit| limit.min(cap)));
@@ -427,7 +536,7 @@ fn plan_nested(
     } = nested;
     let mut config = config.clone();
     match nesting {
-        Nesting::Listed | Nesting::Value => {
+        Nesting::Listed | Nesting::Value | Nesting::Lookup { .. } => {
             // Every row of it, whatever cap the job's answer has.
             config.sink = Sink::ROWS;
         }

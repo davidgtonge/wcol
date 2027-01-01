@@ -15,6 +15,7 @@ use wcol_data::{DictEntries, DictRef, EntryKind, FloatValues, IntValues, WcolBat
 
 use crate::kernels::filter::mask_bytes;
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
+use crate::program::lookup::FoundValues;
 use crate::program::row_id::{row_id, RowPosition};
 use wcol_predicate::Predicate;
 
@@ -23,6 +24,7 @@ mod compare;
 mod concat;
 mod fingerprint;
 mod ints;
+mod lookup;
 mod number;
 mod read_number;
 mod strftime;
@@ -32,6 +34,7 @@ use compare::{TextCompare, TextTest};
 use concat::{Concat, DIGITS};
 use fingerprint::Fingerprints;
 use ints::{Held, IntOf, Ints};
+use lookup::{FoundColumn, Places};
 use number::Number;
 use read_number::ReadNumber;
 pub use strftime::Format;
@@ -156,6 +159,19 @@ fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
                 rows: limits.batch_rows.saturating_mul(print.width()),
                 dictionary: 0,
             },
+            ColumnExpr::Found { of, column, .. } => {
+                match of.column(*column).map(|found| &found.values) {
+                    Some(FoundValues::Words { words, .. }) => Bound {
+                        rows: 0,
+                        dictionary: words.byte_len(),
+                    },
+                    Some(FoundValues::Texts { longest, .. }) => Bound {
+                        rows: limits.batch_rows.saturating_mul(*longest as usize),
+                        dictionary: 0,
+                    },
+                    _ => Bound::default(),
+                }
+            }
             _ => Bound::default(),
         };
         bounds.push(bound);
@@ -186,6 +202,8 @@ enum Kind {
     TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
     Strftime(Box<Strftime>),
+    Places(Places),
+    Found(Box<FoundColumn>),
     /// The same text on every row: each row's id 0, of a dictionary of it alone.
     Word {
         ids: Vec<u32>,
@@ -345,6 +363,13 @@ impl Kind {
             ColumnExpr::ByteLength { .. } => Self::Int(Ints::new(IntOf::ByteLength, 0, batch_rows)),
             ColumnExpr::CharLength { .. } => Self::Int(Ints::new(IntOf::CharLength, 0, batch_rows)),
             ColumnExpr::RowId => return Err(format!("row id {id} is the source's to fill").into()),
+            ColumnExpr::Place { of, .. } => Self::Places(Places::new(of, batch_rows)),
+            ColumnExpr::Found { of, column, .. } => {
+                let found = FoundColumn::new(of, *column, batch_rows);
+                Self::Found(Box::new(found.ok_or_else(|| {
+                    format!("computed column {id} is not in its lookup")
+                })?))
+            }
         })
     }
 }
@@ -371,11 +396,13 @@ fn boxed_bytes(expr: &ColumnExpr) -> usize {
         ColumnExpr::Case { branches, .. } => Case::own_bytes(branches.len() + 1),
         ColumnExpr::Concat { parts } => size_of::<Concat>() + size_of_val(&parts[..]),
         ColumnExpr::Strftime { .. } | ColumnExpr::Printed { .. } => size_of::<Strftime>(),
+        ColumnExpr::Found { .. } => size_of::<FoundColumn>(),
         ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
         | ColumnExpr::FingerprintHigh { .. }
         | ColumnExpr::RowId
+        | ColumnExpr::Place { .. }
         | ColumnExpr::Constant(_) => 0,
     }
 }
@@ -480,7 +507,11 @@ impl Computing {
                     ints + 4 * dictionary_bytes + name
                 }
                 ColumnExpr::FingerprintHigh { .. } => 0,
-                ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
+                // A text found is where it starts and its length, as wide as a number.
+                ColumnExpr::RowId
+                | ColumnExpr::Place { .. }
+                | ColumnExpr::Found { .. }
+                | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
                 // Its rows, and each operand's widened, which is more than two texts' mask.
                 ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
@@ -601,6 +632,15 @@ impl Computing {
                 (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
                     concat.compute(id, lent, selected, present)
                 })?,
+                (Kind::Places(places), Some(input)) => {
+                    places.compute(id, input, rows, selected, present)?
+                }
+                (Kind::Found(found), Some(places)) => {
+                    found.compute(id, places, rows, selected, present)?
+                }
+                (Kind::Places(_) | Kind::Found(_), None) => {
+                    return Err(format!("computed column {id} has no key").into())
+                }
                 (Kind::Word { .. } | Kind::Float(_), _) => {}
             }
         }
@@ -789,6 +829,12 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
         },
         Kind::TextCompare(compare) => compare.view(id, rows, present),
         Kind::Concat(concat) => concat.view(id, rows, present),
+        Kind::Places(places) => WcolColumn::I64 {
+            column: id,
+            values: IntValues::I64(&places.values[..rows]),
+            present,
+        },
+        Kind::Found(found) => found.view(id, rows, present)?,
         Kind::Word { ids, dictionary } => dict((&ids[..rows], present), dictionary),
         Kind::Float(values) => WcolColumn::F64 {
             column: id,

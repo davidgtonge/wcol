@@ -8,11 +8,14 @@ use crate::program::compute::{decode_computed, encode_computed, Computed};
 use crate::program::cursor::Cursor;
 use crate::program::error::{Malformed, ProgramKind, WireError};
 use crate::program::stream_program::{decode_catalog, encode_catalog, plan_header, OP_JOIN};
-use crate::tasks::scan::program::{decode_output, encode_output, ScanOutput};
+use crate::tasks::scan::program::{
+    computed_bytes, decode_output, encode_output, output_bytes, predicates_bytes, sets, vec_bytes,
+    ScanOutput,
+};
 use wcol_data::catalog::PhysicalType::{Boolean, Int32, Int64};
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, MAX_GROUP_KEYS};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_predicate::Predicate;
+use wcol_predicate::{Bits, Predicate};
 
 const JOIN_WIRE_VERSION: u8 = 11;
 
@@ -94,6 +97,27 @@ pub struct Renamed {
 }
 
 impl JoinProgram {
+    /// The heap the program holds, decoded or cloned, as
+    /// [`ScanProgram::heap_bytes`](crate::tasks::scan::program::ScanProgram::heap_bytes) counts a
+    /// scan's.
+    pub fn heap_bytes(&self) -> usize {
+        let names = self.catalog.iter().map(|column| column.name.len());
+        vec_bytes(&self.sides.build)
+            + vec_bytes(&self.sides.probe)
+            + vec_bytes(&self.keys)
+            + predicates_bytes(&self.residual)
+            + vec_bytes(&self.catalog)
+            + names.sum::<usize>()
+            + computed_bytes(&self.computed)
+            + predicates_bytes(&self.filter)
+            + output_bytes(&self.output)
+    }
+
+    /// The sets of integers its filter tests for, which every clone of the program shares.
+    pub fn sets(&self) -> Vec<&Bits> {
+        sets(&self.filter)
+    }
+
     /// The input ports it reads: the build side's, then the probe side's.
     pub fn input_ports(&self) -> u32 {
         self.build_ports.saturating_add(self.probe_ports)

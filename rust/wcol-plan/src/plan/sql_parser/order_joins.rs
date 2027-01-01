@@ -2,14 +2,16 @@
 //! step that writes its rows for the next, so the smallest go first. Rows are estimated from the
 //! tables' footers alone. What every branch of an OR has is first taken out of it, for the equality
 //! of two tables there to join them, and what its branches ask of one table is asked of that table
-//! too, for its scan to drop rows before any join. A pure rewrite of the syntax tree, after
-//! [`super::qualify`] has named each column's table and before [`super::nest_join`] makes each
-//! inner join a step.
+//! too, for its scan to drop rows before any join. A table small enough for the others' scans to
+//! look its rows up in is no step of that order ([`super::looked_up`]). A pure rewrite of the syntax
+//! tree, after [`super::qualify`] has named each column's table and before [`super::nest_join`]
+//! makes each inner join a step.
 
 use super::fuse::{conjunction, conjuncts};
 use super::implied::{implied, GROUPED, JOINED};
 use super::inline::grouped;
 use super::keys_within;
+use super::looked_up;
 use super::lower::same_name;
 use super::nest_join::{reads_only, tables, tables_of};
 use super::walk::{children, exprs_mut, ons_mut, visit_mut};
@@ -90,19 +92,26 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
         (ons.into_iter().chain(&mut query.where_)).for_each(|on| ask_each_table(on, &joined));
     }
     let joined = leaves(&query.from.source);
-    let sets = (scope.graph_rows.filter(|_| joined > 1)).map(|rows| {
-        let joins = JoinGraph::of(query, &scope);
-        implied(&joins, 0..joins.leaves.len(), JOINED, rows)
-    });
     if let Some(graph_rows) = scope.graph_rows {
         narrow_nested(query, &scope, graph_rows);
     }
-    let reordered = (joined > 2).then(|| reorder(query, &scope)).flatten();
+    let mut joins = (joined > 1).then(|| JoinGraph::of(query, &scope));
+    let (mut sets, mut reorders) = (Vec::new(), joined > 2);
+    if let (Some(graph_rows), Some(joins)) = (scope.graph_rows, &mut joins) {
+        let by = joins.look_up(graph_rows);
+        sets = implied(joins, 0..joins.leaves.len(), JOINED, graph_rows);
+        if by.iter().any(Option::is_some) {
+            reorders = true;
+            joins.fold(&by);
+        }
+    }
+    let joins = joins.filter(|_| reorders);
+    let reordered = joins.and_then(|joins| reorder(query, joins));
     let rows = reordered.unwrap_or_else(|| {
         rows_of(&mut query.from.source, &scope) * filter.iter().map(keeps).product::<f64>()
     });
     // No fewer rows are estimated for them: the joins drop as many.
-    if let Some(sets) = sets.filter(|sets| !sets.is_empty()) {
+    if !sets.is_empty() {
         query.where_ = conjunction(query.where_.take().into_iter().chain(sets).collect());
     }
     let rows = match (grouped(query), query.group_by.is_empty()) {
@@ -309,6 +318,23 @@ pub(super) struct Link<'a> {
     /// At most how many values the side of fewer has, each taken to be among the other's.
     values: f64,
     pub on: Expr<'a>,
+    /// Whether one leaf looks the other's rows up by it ([`super::looked_up`]).
+    pub looked_up: bool,
+}
+
+impl<'a> Link<'a> {
+    /// The leaf that leaf `at` is joined to by this, and what of `at` and of that one it compares:
+    /// `None` of a link of two others, or one that finds NULLs equal.
+    pub fn from(&self, at: usize) -> Option<(usize, &Expr<'a>, &Expr<'a>)> {
+        let Expr::Compare { left, right, .. } = &self.on else {
+            return None;
+        };
+        match self.leaves {
+            [a, b] if a == at => Some((b, left, right)),
+            [a, b] if b == at => Some((a, right, left)),
+            _ => None,
+        }
+    }
 }
 
 /// The INNER JOINs at the top of a query: what they join, the equalities of two of those, and
@@ -339,6 +365,7 @@ impl<'a: 's, 's> JoinGraph<'a, 's> {
                     leaves: at,
                     values,
                     on: predicate,
+                    looked_up: false,
                 }),
                 None => rest.push(predicate),
             }
@@ -349,21 +376,63 @@ impl<'a: 's, 's> JoinGraph<'a, 's> {
             rest,
         }
     }
+
+    /// The leaves that another looks up ([`looked_up::trees`]), their links marked.
+    fn look_up(&mut self, graph_rows: u64) -> Vec<Option<(usize, usize)>> {
+        let by = looked_up::trees(self, graph_rows);
+        for (_, link) in by.iter().flatten() {
+            self.links[*link].looked_up = true;
+        }
+        by
+    }
+
+    /// Each leaf and those it looks up made one, as `by` has it: an equality of two in one is then
+    /// asked of its rows.
+    fn fold(&mut self, by: &[Option<(usize, usize)>]) {
+        let root = |mut at: usize| {
+            while let Some((from, _)) = by[at] {
+                at = from;
+            }
+            at
+        };
+        let roots: Vec<_> = (0..by.len()).filter(|&at| by[at].is_none()).collect();
+        let place = |at: usize| roots.partition_point(|&before| before < root(at));
+        let folded = |&at: &usize| {
+            let (joined, keeps) = looked_up::joined(at, self, by);
+            let Leaf { shape, rows, .. } = self.leaves[at];
+            Leaf {
+                names: tables(&joined),
+                joined,
+                shape,
+                rows,
+                kept: (rows * keeps).max(1.0),
+            }
+        };
+        self.leaves = roots.iter().map(folded).collect();
+        for mut link in std::mem::take(&mut self.links) {
+            link.leaves = link.leaves.map(place);
+            match link {
+                link if link.looked_up => {}
+                link if link.leaves[0] == link.leaves[1] => self.rest.push(link.on),
+                link => self.links.push(link),
+            }
+        }
+    }
 }
 
-/// `query`'s INNER JOINs, three or more leaves, as one after another, in the order whose joins make
-/// the fewest rows ([`sequence`]). Each equality of two leaves is in the ON of the join that first
+/// `query`'s INNER JOINs, those of `joins`, as one after another, in the order whose joins make the
+/// fewest rows ([`sequence`]). Each equality of two leaves is in the ON of the join that first
 /// has both, every other predicate in the WHERE. An outer join comes first, as it is a step wherever
 /// it is, and a join of leaves before it would be one more. A leaf that nothing equates with those
 /// before it comes last, unless every join has an ON as written, which may equate it with several:
 /// `None` then, and `query` as it was. The rows it is estimated to have.
-fn reorder<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> Option<f64> {
+fn reorder<'a>(query: &mut Written<'a>, joins: JoinGraph<'a, '_>) -> Option<f64> {
     let on_each = on_each(&query.from.source);
     let JoinGraph {
         leaves,
         links,
         rest,
-    } = JoinGraph::of(query, scope);
+    } = joins;
 
     let (sequence, rows) = sequence(&leaves, &links, on_each)?;
     if let Some(joined) = joined_in(&sequence, leaves, links) {
@@ -385,7 +454,8 @@ fn sequence(
     links: &[Link<'_>],
     on_each: bool,
 ) -> Option<(Vec<usize>, f64)> {
-    let outer = |leaf: &Leaf<'_, '_>| matches!(leaf.joined.source, Source::Join(_));
+    let outer =
+        |leaf: &Leaf<'_, '_>| matches!(&leaf.joined.source, Source::Join(join) if !join.looked_up);
     let outer = leaves.iter().position(outer);
     let is_first = |&at: &usize| match outer {
         Some(outer) => at == outer,
@@ -481,6 +551,7 @@ fn joined_in<'a>(
                     right,
                     on: conjunction(own.into_iter().map(|link| link.on).collect()),
                     swapped: false,
+                    looked_up: false,
                 })),
                 alias: None,
             },

@@ -36,6 +36,12 @@ const BITS_NUMBER_BYTES: usize = 16;
 pub(crate) const BITS_BYTES: usize = 128 << 10;
 
 impl Bits {
+    /// Of no number.
+    pub fn none() -> Self {
+        let words = Arc::from([]);
+        Self { least: 0, words }
+    }
+
     /// `numbers`, more than none, where they lie close enough for `most_bytes` to hold them.
     pub fn of(numbers: impl Iterator<Item = i64> + Clone, most_bytes: usize) -> Option<Self> {
         let (least, most) = (numbers.clone().min()?, numbers.clone().max()?);

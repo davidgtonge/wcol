@@ -14,7 +14,7 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, MAX_G
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 10;
+const JOIN_WIRE_VERSION: u8 = 11;
 
 /// A side of a join: the one whose rows a table holds, or the one that probes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -161,6 +161,10 @@ pub(crate) fn computed_catalog_column(
         } => true,
         ColumnExpr::Arith { left, right, .. }
         | ColumnExpr::Compare { left, right, .. }
+        | ColumnExpr::Like {
+            text: left,
+            pattern: right,
+        }
         | ColumnExpr::AddDays {
             column: left,
             days: right,

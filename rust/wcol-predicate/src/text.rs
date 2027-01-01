@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use memchr::memmem::Finder;
+use memchr::memmem::{self, Finder};
+use memchr::{memchr, memrchr};
 use rustc_hash::FxHashSet;
 
 use crate::spec::CmpOp;
@@ -49,23 +50,103 @@ pub enum LikeMatcher {
     Contains(Box<Finder<'static>>),
     /// General pattern: the parts between `%`s. The first starts the text and the last ends
     /// it, unless empty: then the pattern starts or ends with `%`.
-    Segments(Vec<Segment>),
+    Segments(Vec<Compiled>),
 }
 
-/// Literal bytes and `_` (one UTF-8 character) between two `%`s.
+/// What a pattern has between two `%`s: literal bytes and `_`s (one UTF-8 character each). LIKE
+/// matches one the same way whether the pattern was compiled, as a query's own is, or is read as
+/// it is written, as a row's is.
+trait Segment<'p>: Copy {
+    fn tokens(self) -> impl Iterator<Item = Token<&'p [u8]>>;
+
+    fn is_empty(self) -> bool;
+
+    /// The first place in `text` it may match: where its leading literal is, if it starts with one.
+    fn lead(self, text: &[u8]) -> Option<usize>;
+
+    /// Where it starts in `text` if `text` ends with it.
+    fn start(self, text: &[u8]) -> Option<usize>;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Token<T> {
+    Literal(T),
+    AnyChar,
+}
+
+/// A [`Segment`] ready to match many texts.
 #[derive(Clone, Debug)]
-pub struct Segment {
-    tokens: Vec<Token>,
+pub struct Compiled {
+    tokens: Vec<Token<Arc<[u8]>>>,
     /// The search for its leading literal, if it starts with one.
     lead: Option<Finder<'static>>,
     /// Characters the segment spans (literal characters plus one per `_`).
     chars: usize,
 }
 
-#[derive(Clone, Debug)]
-enum Token {
-    Literal(Arc<[u8]>),
-    AnyChar,
+impl<'p> Segment<'p> for &'p Compiled {
+    fn tokens(self) -> impl Iterator<Item = Token<&'p [u8]>> {
+        self.tokens.iter().map(|token| match token {
+            Token::Literal(bytes) => Token::Literal(&bytes[..]),
+            Token::AnyChar => Token::AnyChar,
+        })
+    }
+
+    fn is_empty(self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    fn lead(self, text: &[u8]) -> Option<usize> {
+        match &self.lead {
+            Some(lead) => lead.find(text),
+            None => Some(0),
+        }
+    }
+
+    fn start(self, text: &[u8]) -> Option<usize> {
+        back_chars(text, self.chars)
+    }
+}
+
+/// A [`Segment`] as its pattern writes it, which takes nothing to make.
+#[derive(Clone, Copy)]
+struct Written<'p>(&'p [u8]);
+
+impl<'p> Segment<'p> for Written<'p> {
+    fn tokens(self) -> impl Iterator<Item = Token<&'p [u8]>> {
+        let mut rest = self.0;
+        std::iter::from_fn(move || {
+            let (token, len) = match memchr(b'_', rest).unwrap_or(rest.len()) {
+                0 if rest.is_empty() => return None,
+                0 => (Token::AnyChar, 1),
+                len => (Token::Literal(&rest[..len]), len),
+            };
+            rest = &rest[len..];
+            Some(token)
+        })
+    }
+
+    fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn lead(self, text: &[u8]) -> Option<usize> {
+        match self.tokens().next() {
+            Some(Token::Literal(bytes)) => memmem::find(text, bytes),
+            _ => Some(0),
+        }
+    }
+
+    /// Of literal bytes alone by their number, so that bytes that are not UTF-8 match themselves.
+    fn start(self, text: &[u8]) -> Option<usize> {
+        match memchr(b'_', self.0) {
+            None => text.len().checked_sub(self.0.len()),
+            Some(_) => {
+                let chars = self.0.iter().filter(|&&byte| byte & 0xc0 != 0x80);
+                back_chars(text, chars.count())
+            }
+        }
+    }
 }
 
 pub(crate) fn compile_text_compare(op: CmpOp, text: &str) -> Option<TextPred> {
@@ -92,15 +173,15 @@ pub(crate) fn compile_text_in(values: &[&str], negated: bool) -> TextPred {
 /// Compile a `LIKE` pattern. As in DuckDB: case-sensitive, no escape character, `%` is any
 /// run of characters and `_` exactly one UTF-8 character.
 pub(crate) fn compile_like(pattern: &str, negated: bool) -> TextPred {
-    let segments: Vec<Segment> = pattern.split('%').map(segment_of).collect();
+    let segments: Vec<Compiled> = pattern.split('%').map(compile_segment).collect();
     let has_any_char = pattern.contains('_');
-    let literal = |seg: &Segment| -> Arc<[u8]> {
+    let literal = |seg: &Compiled| -> Arc<[u8]> {
         match seg.tokens.first() {
             Some(Token::Literal(bytes)) => Arc::clone(bytes),
             _ => Arc::from(&b""[..]),
         }
     };
-    let non_empty: Vec<&Segment> = segments
+    let non_empty: Vec<&Compiled> = segments
         .iter()
         .filter(|seg| !seg.tokens.is_empty())
         .collect();
@@ -124,33 +205,20 @@ pub(crate) fn compile_like(pattern: &str, negated: bool) -> TextPred {
     TextPred::Like { matcher, negated }
 }
 
-fn segment_of(part: &str) -> Segment {
-    let mut tokens = Vec::new();
-    let mut literal = Vec::new();
-    let mut chars = 0usize;
-    for ch in part.chars() {
-        chars += 1;
-        if ch == '_' {
-            if !literal.is_empty() {
-                tokens.push(Token::Literal(Arc::from(std::mem::take(&mut literal))));
-            }
-            tokens.push(Token::AnyChar);
-        } else {
-            let mut buf = [0u8; 4];
-            literal.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-        }
-    }
-    if !literal.is_empty() {
-        tokens.push(Token::Literal(Arc::from(literal)));
-    }
+fn compile_segment(part: &str) -> Compiled {
+    let owned = |token| match token {
+        Token::Literal(bytes) => Token::Literal(Arc::from(bytes)),
+        Token::AnyChar => Token::AnyChar,
+    };
+    let tokens: Vec<Token<Arc<[u8]>>> = Written(part.as_bytes()).tokens().map(owned).collect();
     let lead = match tokens.first() {
         Some(Token::Literal(bytes)) => Some(Finder::new(&bytes[..]).into_owned()),
         _ => None,
     };
-    Segment {
+    Compiled {
         tokens,
         lead,
-        chars,
+        chars: part.chars().count(),
     }
 }
 
@@ -248,7 +316,7 @@ fn retain_like<'a>(
         }
         LikeMatcher::Segments(segments) => {
             crate::mask::retain(mask, |row| {
-                slice_of(row).is_some_and(|s| match_segments(segments, s) != negated)
+                slice_of(row).is_some_and(|s| match_compiled(segments, s) != negated)
             });
         }
     }
@@ -261,49 +329,64 @@ fn like_match(matcher: &LikeMatcher, haystack: &[u8]) -> bool {
         LikeMatcher::Prefix(needle) => haystack.starts_with(needle.as_ref()),
         LikeMatcher::Suffix(needle) => haystack.ends_with(needle.as_ref()),
         LikeMatcher::Contains(finder) => finder.find(haystack).is_some(),
-        LikeMatcher::Segments(segments) => match_segments(segments, haystack),
+        LikeMatcher::Segments(segments) => match_compiled(segments, haystack),
+    }
+}
+
+/// Whether `text` is LIKE `pattern`, as the matcher [`compile_like`] makes of it says, without
+/// making one: for a pattern of one row, where making it would cost more than the match.
+pub fn like(text: &[u8], pattern: &[u8]) -> bool {
+    let Some(at) = memchr(b'%', pattern) else {
+        return match_segments(Written(pattern), std::iter::empty(), None, text);
+    };
+    let (first, rest) = (&pattern[..at], &pattern[at + 1..]);
+    let (middle, last) = match memrchr(b'%', rest) {
+        Some(at) => (&rest[..at], &rest[at + 1..]),
+        None => (&rest[..0], rest),
+    };
+    let middle = middle.split(|&byte| byte == b'%').map(Written);
+    match_segments(Written(first), middle, Some(Written(last)), text)
+}
+
+fn match_compiled(segments: &[Compiled], text: &[u8]) -> bool {
+    match segments {
+        [] => false,
+        [only] => match_segments(only, std::iter::empty(), None, text),
+        [first, middle @ .., last] => match_segments(first, middle.iter(), Some(last), text),
     }
 }
 
 /// Segments in order: the first at 0, each middle one at its leftmost match, the last ending
-/// at the end; an empty one anywhere. A segment spans a fixed number of characters, so the
-/// leftmost match also ends earliest and no backtracking is needed: O(len * pattern).
-fn match_segments(segments: &[Segment], text: &[u8]) -> bool {
-    let last = segments.len() - 1;
-    if last == 0 {
-        // No `%`: the whole value must match the one segment.
-        return segment_at(&segments[0], text, 0) == Some(text.len());
-    }
-    let mut pos = 0usize;
-    for (index, segment) in segments.iter().enumerate() {
-        if segment.tokens.is_empty() {
-            continue;
-        }
-        if index == 0 {
-            match segment_at(segment, text, 0) {
-                Some(end) => pos = end,
-                None => return false,
-            }
-        } else if index == last {
-            let Some(start) = back_chars(text, segment.chars) else {
-                return false;
-            };
-            return start >= pos && segment_at(segment, text, start) == Some(text.len());
-        } else {
-            match find_segment(segment, text, pos) {
-                Some(end) => pos = end,
-                None => return false,
-            }
+/// at the end; an empty one anywhere. Without a `last` the pattern has no `%`, and the first is
+/// the whole text. A segment spans a fixed number of characters, so the leftmost match also ends
+/// earliest and no backtracking is needed: O(len * pattern).
+fn match_segments<'p, S: Segment<'p>>(
+    first: S,
+    middle: impl Iterator<Item = S>,
+    last: Option<S>,
+    text: &[u8],
+) -> bool {
+    let Some(mut pos) = segment_at(first, text, 0) else {
+        return false;
+    };
+    let Some(last) = last else {
+        return pos == text.len();
+    };
+    for segment in middle.filter(|segment| !segment.is_empty()) {
+        match find_segment(segment, text, pos) {
+            Some(end) => pos = end,
+            None => return false,
         }
     }
-    true
+    last.start(text)
+        .is_some_and(|start| start >= pos && segment_at(last, text, start) == Some(text.len()))
 }
 
 /// End of `segment` matched at byte `at`, if it matches there.
-fn segment_at(segment: &Segment, text: &[u8], mut at: usize) -> Option<usize> {
+fn segment_at<'p>(segment: impl Segment<'p>, text: &[u8], mut at: usize) -> Option<usize> {
     #[cfg(test)]
     tests::TRIED.set(tests::TRIED.get() + 1);
-    for token in &segment.tokens {
+    for token in segment.tokens() {
         match token {
             Token::Literal(bytes) => {
                 if !text.get(at..)?.starts_with(bytes) {
@@ -323,14 +406,10 @@ fn segment_at(segment: &Segment, text: &[u8], mut at: usize) -> Option<usize> {
 }
 
 /// End of the leftmost match of `segment` starting at or after `from`.
-fn find_segment(segment: &Segment, text: &[u8], from: usize) -> Option<usize> {
+fn find_segment<'p>(segment: impl Segment<'p>, text: &[u8], from: usize) -> Option<usize> {
     let mut start = from;
     while start <= text.len() {
-        let candidate = match &segment.lead {
-            // Jump to the next place the leading literal occurs.
-            Some(lead) => start + lead.find(text.get(start..)?)?,
-            None => start,
-        };
+        let candidate = start + segment.lead(&text[start..])?;
         if let Some(end) = segment_at(segment, text, candidate) {
             return Some(end);
         }
@@ -384,8 +463,12 @@ mod tests {
         }
     }
 
-    fn like(pattern: &str, text: &str) -> bool {
-        test_bytes(&compile_like(pattern, false), text.as_bytes())
+    /// Whether `text` is LIKE `pattern`: compiled and as written, which must agree.
+    fn matches(pattern: &str, text: &str) -> bool {
+        let compiled = test_bytes(&compile_like(pattern, false), text.as_bytes());
+        let written = like(text.as_bytes(), pattern.as_bytes());
+        assert_eq!(compiled, written, "{pattern:?} on {text:?}");
+        compiled
     }
 
     #[test]
@@ -436,7 +519,7 @@ mod tests {
 
     #[test]
     fn like_contains_and_not() {
-        assert!(like("%google%", "xgoogley"));
+        assert!(matches("%google%", "xgoogley"));
         let not = compile_like("%.google.%", true);
         assert!(!test_bytes(&not, b"www.google.com"));
         assert!(test_bytes(&not, b"evil.com"));
@@ -449,7 +532,7 @@ mod tests {
                 let p: Vec<char> = pattern.chars().collect();
                 let t: Vec<char> = text.chars().collect();
                 assert_eq!(
-                    like(pattern, text),
+                    matches(pattern, text),
                     oracle(&p, &t),
                     "{pattern:?} on {text:?}"
                 );
@@ -459,10 +542,10 @@ mod tests {
 
     #[test]
     fn underscore_matches_one_utf8_character() {
-        assert!(like("_да", "еда"));
-        assert!(!like("__да", "еда"));
-        assert!(like("_едь%", "ведь это"));
-        assert!(like("%ь_э%", "ведь это"));
+        assert!(matches("_да", "еда"));
+        assert!(!matches("__да", "еда"));
+        assert!(matches("_едь%", "ведь это"));
+        assert!(matches("%ь_э%", "ведь это"));
     }
 
     #[test]
@@ -486,7 +569,7 @@ mod tests {
             let p: Vec<char> = pattern.chars().collect();
             let t: Vec<char> = text.chars().collect();
             assert_eq!(
-                like(&pattern, &text),
+                matches(&pattern, &text),
                 oracle(&p, &t),
                 "{pattern:?} on {text:?}"
             );
@@ -570,6 +653,23 @@ mod tests {
         assert_eq!(cases, (0..19).collect::<Vec<_>>());
     }
 
+    /// A row's pattern and text may hold bytes that are not UTF-8: each is itself, and to `_` a
+    /// character.
+    #[test]
+    fn stray_bytes_match_themselves() {
+        let text = b"a\xff\xc3\xa9\x80";
+        for (pattern, holds) in [
+            (&b"a\xff%"[..], true),
+            (b"%\xff%\x80", true),
+            (b"%\xa9\x80", true),
+            (b"a_%", true),
+            (b"%\xfe%", false),
+            (b"\xff%", false),
+        ] {
+            assert_eq!(like(text, pattern), holds, "{pattern:?}");
+        }
+    }
+
     std::thread_local! {
         /// The places of a text at which [`segment_at`] tried a segment, on this thread.
         pub(super) static TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -583,8 +683,9 @@ mod tests {
         let text = "a".repeat(200);
         for pattern in ["%a%a%a%q%", "%a%a%a_q%", "%_a%_a%_a%_q%", "a%_a%_a%q"] {
             TRIED.set(0);
-            assert!(!like(pattern, &text));
-            let most = text.len() + pattern.split('%').count();
+            assert!(!matches(pattern, &text));
+            // Compiled, and as written.
+            let most = 2 * (text.len() + pattern.split('%').count());
             assert!(TRIED.get() <= most, "{pattern}: {} tries", TRIED.get());
         }
     }

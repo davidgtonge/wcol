@@ -48,6 +48,10 @@ fn expressions_round_trip() {
             column: 3,
             days: 300,
         },
+        ColumnExpr::Like {
+            text: 3,
+            pattern: 300,
+        },
         ColumnExpr::Strftime {
             column: 3,
             ticks: Ticks::Of(TimeUnit::Millis),

@@ -83,7 +83,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["Casts of numbers, to <code>DECIMAL</code> too, of text to numbers, and of dates to text, and <code>TRY_CAST</code>", EVERYWHERE, "Not of text to <code>DECIMAL</code>, <code>BOOLEAN</code> or <code>DATE</code>."],
       ["Conditions as values, as <code>a &gt; b AS over</code>, and <code>IS DISTINCT FROM</code>", EVERYWHERE],
       ["<code>SQRT</code>, <code>LN</code>, <code>LOG</code>, <code>EXP</code>, <code>POWER</code>", EVERYWHERE],
-      ["<code>LIKE</code>, regular expressions and common text functions, <code>REGEXP_EXTRACT</code>, <code>SPLIT_PART</code> and <code>MD5</code> among them", EVERYWHERE, "Without <code>\\B</code> and <code>\\p</code>."],
+      ["<code>LIKE</code>, regular expressions and common text functions, <code>REGEXP_EXTRACT</code>, <code>SPLIT_PART</code> and <code>MD5</code> among them", EVERYWHERE, "Without <code>\\B</code> and <code>\\p</code>. A pattern from a column is for <code>LIKE</code> alone, without <code>ESCAPE</code>."],
       ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, <code>STRFTIME</code>, adding an <code>INTERVAL</code>, a <code>DATE</code> with a number of days added or taken away, the days from one <code>DATE</code> to another, <code>CURRENT_DATE</code>, <code>NOW()</code>, and comparing dates", EVERYWHERE],
       ["Functions of JSON and of lists", NOWHERE],
     ],

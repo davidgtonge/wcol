@@ -22,7 +22,8 @@ mod linux {
 
     /// The highest `nice` value, which is the lowest priority.
     const NICEST: libc::c_int = 19;
-    /// The name of a server's heavy queries' threads.
+    /// The name of a server's heavy queries' threads. Each has it from the one that started it: one
+    /// that was given its own would keep its cores beside a short query.
     const NAME: &str = "heavy";
 
     /// The processors that heavy queries have.
@@ -72,7 +73,7 @@ mod linux {
             let mut running = self.lock();
             running.short += 1;
             if running.short == 1 && running.heavy > 0 {
-                self.keep_heavy_to(&self.half);
+                told(keep_named(self.name, &self.half));
             }
             Short(self)
         }
@@ -84,16 +85,15 @@ mod linux {
             workers: usize,
             work: impl FnOnce(usize) -> T + Send,
         ) -> io::Result<T> {
+            // Counted here, as the lock is not for a thread of the lowest priority: a short query would
+            // wait for it.
+            let _heavy = self.heavy();
             // In a thread of its own, as one may lower its priority and not raise it again; those it
             // starts have its name, its priority and its cores.
             thread::scope(|scope| {
                 let named = thread::Builder::new().name(self.name.into());
                 let ran = named.spawn_scoped(scope, || {
-                    // SAFETY: it reads no memory of ours. 0 is the calling thread, not the process.
-                    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICEST) } != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let _heavy = self.heavy()?;
+                    self.leave_to_others()?;
                     Ok(work(workers))
                 })?;
                 ran.join()
@@ -101,12 +101,23 @@ mod linux {
             })
         }
 
-        /// The calling thread runs a heavy query, which has no other yet.
-        fn heavy(&self) -> io::Result<Heavy<'_>> {
-            let mut running = self.lock();
-            keep(0, self.lent(&running))?;
-            running.heavy += 1;
-            Ok(Heavy(self))
+        /// A heavy query begins.
+        fn heavy(&self) -> Heavy<'_> {
+            self.lock().heavy += 1;
+            Heavy(self)
+        }
+
+        /// Give the calling thread the cores and the priority of a heavy query: both under the lock, as
+        /// it is found by its priority when heavy ones are moved, and that last, as it then holds the
+        /// lock for no longer than it takes to let it go.
+        fn leave_to_others(&self) -> io::Result<()> {
+            let running = self.lock();
+            told(keep(0, self.lent(&running)));
+            // SAFETY: it reads no memory of ours. 0 is the calling thread, not the process.
+            match unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICEST) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
         }
 
         /// What heavy queries have beside those that are `running`.
@@ -120,14 +131,6 @@ mod linux {
         fn lock(&self) -> MutexGuard<'_, Running> {
             self.running.lock().unwrap_or_else(PoisonError::into_inner)
         }
-
-        /// Keep the heavy queries' threads to `processors`. If that fails, queries are slower, and
-        /// none is wrong: it is only told.
-        fn keep_heavy_to(&self, processors: &[usize]) {
-            if let Err(why) = keep_named(self.name, processors) {
-                eprintln!("moving heavy queries to other cores: {why}");
-            }
-        }
     }
 
     impl Drop for Short<'_> {
@@ -135,7 +138,7 @@ mod linux {
             let mut running = self.0.lock();
             running.short -= 1;
             if running.short == 0 && running.heavy > 0 {
-                self.0.keep_heavy_to(&self.0.all);
+                told(keep_named(self.0.name, &self.0.all));
             }
         }
     }
@@ -146,8 +149,18 @@ mod linux {
         }
     }
 
+    /// Say on standard error if heavy queries did not get other cores, as when the container's have
+    /// changed since the start and none of them is left. Queries are then slower, and none is wrong.
+    fn told(moved: io::Result<()>) {
+        if let Err(why) = moved {
+            eprintln!("moving heavy queries to other cores: {why}");
+        }
+    }
+
     /// Keep every thread of this process called `name` to `processors`. One that starts meanwhile
-    /// may have its starter's old ones, so it is looked again until none is new.
+    /// may have its starter's old ones, so it is looked again until none is new. Rarely one is missed:
+    /// it has copied the old ones, and is not listed yet. It keeps them until heavy queries are moved
+    /// again.
     fn keep_named(name: &str, processors: &[usize]) -> io::Result<()> {
         let mut kept = BTreeSet::new();
         loop {
@@ -289,6 +302,18 @@ mod linux {
                 assert_eq!(now(), before);
                 drop(ask);
             });
+        }
+
+        /// As when a container gets other processors while the server runs.
+        #[test]
+        fn a_heavy_query_runs_when_its_cores_are_gone() {
+            let mut cores = Cores::named("gone-test").unwrap();
+            // The last that a set has room for, which no machine of ours has.
+            cores.half = vec![1023];
+            let _short = cores.short();
+            let (priority, processors) = cores.run(1, |_| now()).unwrap();
+            assert_eq!(priority, NICEST);
+            assert_eq!(processors, allowed().unwrap());
         }
 
         #[test]

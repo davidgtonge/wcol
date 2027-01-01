@@ -84,16 +84,15 @@ fn a_column_says_its_name_its_type_and_what_goes_with_it() {
         ),
     ];
     for (ty, expected) in types {
-        let name = "a \"name\"".to_string();
-        let described: Value = serde_json::from_str(&describe(&[Column { name, ty }])).unwrap();
+        let column = Column::new("a \"name\"", ty);
+        let described: Value = serde_json::from_str(&describe(&[column])).unwrap();
         let mut expected: Value = serde_json::from_str(expected).unwrap();
         expected["name"] = "a \"name\"".into();
         assert_eq!(described, Value::Array(vec![expected]), "{ty:?}");
     }
     let unit = |unit| {
         let ty = ResultType::Time { unit, utc: true };
-        let name = String::new();
-        let described: Value = serde_json::from_str(&describe(&[Column { name, ty }])).unwrap();
+        let described: Value = serde_json::from_str(&describe(&[Column::new("", ty)])).unwrap();
         described[0]["unit"].as_str().unwrap().to_string()
     };
     let units = [TimeUnit::Seconds, TimeUnit::Millis, MICROS, TimeUnit::Nanos].map(unit);

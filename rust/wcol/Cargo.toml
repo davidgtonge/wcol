@@ -210,3 +210,5 @@ required-features = ["native"]
 
 [package.metadata.docs.rs]
 features = ["gzip"]
+# The names are the same on every system, and C is not built for the others there.
+targets = ["x86_64-unknown-linux-gnu"]

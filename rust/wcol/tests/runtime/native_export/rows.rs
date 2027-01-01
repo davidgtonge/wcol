@@ -103,12 +103,11 @@ fn an_export_has_duckdbs_rows() {
                     let written = files(path);
                     assert_eq!(written.len(), files_in, "{sql}");
                     let bytes = |file: &PathBuf| fs::metadata(file).unwrap().len();
-                    let said = Written {
-                        rows: count,
-                        bytes: written.iter().map(bytes).sum(),
-                        files: files_in,
-                    };
-                    assert_eq!(exported.written, said, "{sql}");
+                    let in_files: u64 = written.iter().map(bytes).sum();
+                    let Written {
+                        rows, bytes, files, ..
+                    } = exported.written;
+                    assert_eq!((rows, bytes, files), (count, in_files, files_in), "{sql}");
                     let rows = read_back(path, "SELECT * FROM t").join(",");
                     let rows = format!(r#"{{"rows":[{rows}]}}"#);
                     let ordered = sql.contains("ORDER BY");

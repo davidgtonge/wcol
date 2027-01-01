@@ -51,10 +51,11 @@ pub struct Table {
     pub name: String,
     /// Its files, in order, of one schema.
     pub files: Vec<PathBuf>,
-    /// What columns hold that the files do not say, or their samples say wrong
-    /// ([`source_type`](wcol_plan::plan::job::source_type)), by name.
+    /// What columns hold that the files do not say, or their samples say wrong, by name:
+    /// [`Logical::Date`], [`Logical::String`], or a [`Logical::Timestamp`] in seconds and not in UTC.
     pub types: Vec<(String, Logical)>,
-    /// Whether a CSV file of it is read as one split ([`TableFile::uncut`]).
+    /// Whether a CSV file of it is read as one split, on one thread: for one whose quoted text
+    /// looks like rows.
     pub uncut: bool,
 }
 
@@ -71,7 +72,7 @@ impl Table {
 }
 
 /// How much of the machine a query's graphs take.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Limits {
     /// The most scans a graph has ([`Tables::scans`]).
@@ -107,8 +108,11 @@ struct Named {
 /// to since it was opened ([`ErrorClass::Retryable`]).
 #[non_exhaustive]
 pub struct Query {
+    /// The tables it may name.
     pub tables: Arc<Tables>,
+    /// Its text.
     pub sql: String,
+    /// What each run keeps to.
     pub limits: Limits,
 }
 
@@ -125,17 +129,40 @@ impl Query {
 
 /// A column of an answer. Its type never depends on the rows ([`ResultType`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Column {
+    /// Its name in the query, or the one SQL gives it.
     pub name: String,
+    /// What its values mean.
     pub ty: ResultType,
+}
+
+impl Column {
+    /// The column `name`, of values of `ty`.
+    pub fn new(name: impl Into<String>, ty: ResultType) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+        }
+    }
 }
 
 /// Rows of an answer, by value: one vector of values for each of its [`Column`]s, in their
 /// order, none of them a dictionary's. A column whose rows here are all NULL may come as
 /// integers, whatever its type.
+#[non_exhaustive]
 pub struct Batch {
+    /// How many rows there are.
     pub rows: usize,
+    /// Their values, a column after the other.
     pub columns: Vec<OwnedColumn>,
+}
+
+impl Batch {
+    /// `rows` rows, each of `columns` with a value or a NULL for every one.
+    pub fn new(rows: usize, columns: Vec<OwnedColumn>) -> Self {
+        Self { rows, columns }
+    }
 }
 
 impl Tables {

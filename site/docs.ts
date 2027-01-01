@@ -23,6 +23,9 @@ const FILES = {
   deploy: "From nothing to a first query, what it creates, and how to remove it.",
   "job-api": "Send queries over HTTP, follow them, and handle errors.",
   transform: "Turn files into other files: filter, group, sort and split them.",
+  server: "Keep tables open and answer SQL over HTTP. Built from source, as no release has it yet.",
+  athena: "Answer Athena's queries on your own machine where WCOL can, and let Athena run the rest. Not yet tried in a real AWS account.",
+  adbc: "Load WCOL in a program that speaks ADBC, and query a folder of Parquet files. A prototype.",
 } as const;
 
 type Name = keyof typeof FILES;
@@ -45,7 +48,7 @@ function siteLink(href: string): string {
 const LABELS: Readonly<Record<string, string>> = { sql: "SQL", sh: "Terminal", powershell: "PowerShell", js: "Node.js", python: "Python", html: "Your web page", toml: "Settings" };
 
 function labelOf(code: string, language: string): string {
-  if (language === "sh" && /\bwrangler\b|\bWCOL_|run deploy\b/.test(code)) return "Your Cloudflare account";
+  if (language === "sh" && !code.includes("wcol-server") && /\bwrangler\b|\bWCOL_|run deploy\b/.test(code)) return "Your Cloudflare account";
   const label = LABELS[language];
   if (!label) throw new Error(`a sample is in ${language || "no language"}: say what that is in site/docs.ts`);
   return label;
@@ -134,7 +137,7 @@ const INDEX = { route: "/docs/", title: "Docs" };
 /** The page that lists the others, and says what each host runs. */
 function indexPage(docs: readonly (Doc & { readonly name: Name })[]): string {
   return `<h1>${INDEX.title}</h1>
-<p>WCOL answers SQL queries over Parquet files. Start with <a href="${routeOf("install")}">installing it</a>, or try it in the <a href="/playground/">playground</a> first.</p>
+<p>WCOL answers SQL queries over Parquet, CSV and Iceberg. Start with <a href="${routeOf("install")}">installing it</a>, or try it in the <a href="/playground/">playground</a> first.</p>
 <ul class="pages">
 ${docs.map(({ name, title }) => `<li><a href="${routeOf(name)}">${title}</a> <span>${FILES[name]}</span></li>`).join("\n")}
 </ul>

@@ -1,10 +1,18 @@
-# In front of Athena
+# Athena accelerator
 
-[`wcol-server`](server.md) can stand in front of Amazon Athena. This is optional: without `--athena` nothing here applies. It answers Athena's own API, so a client needs only another address. It runs the queries it can on its own machine, and Athena runs the rest.
+[`wcol-server`](server.md) can stand in front of Amazon Athena. It answers Athena's own API, so a client needs only another address. It runs the queries it can on its own machine, and Athena runs the rest.
 
 **It has never run in a real AWS account.** It has run beside stand-ins for Athena, Glue, S3 and a role's keys. Its signatures for Athena and Glue match those of the `aws` command.
 
+Athena charges by default for the data that a query scans. It scans nothing for a query that runs here.
+
+- **Which queries run here:** those over the Iceberg tables of one Glue database, if WCOL can run them. [What happens to a query](#what-happens-to-a-query) says which go to Athena.
+- **What it needs:** a machine or a container in your network, and [a role](#its-role) that reads your tables.
+- **What it does not do:** check who asks. [Who may ask](#who-may-ask) says how to keep it private.
+
 ## Starting it
+
+[Build the server](server.md) first, as no release has it yet. Then name the database:
 
 ```sh
 AWS_REGION=eu-west-1 wcol-server --athena sales --listen 0.0.0.0:8080

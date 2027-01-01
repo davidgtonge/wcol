@@ -181,18 +181,36 @@ pub fn check_budget(
     executor: impl Into<Executor>,
     budget: u64,
 ) -> Result<u64, NativeError> {
+    let pool = reserved(exec, executor.into(), budget, reserve)?;
+    Ok(pool.memory().floors + pool.memory().host)
+}
+
+/// Whether `exec` runs within `budget` on `executor`, though its floors be over it
+/// ([`check_budget`]).
+pub fn runs_within(exec: &ExecutionPlan, executor: impl Into<Executor>, budget: u64) -> bool {
+    reserved(exec, executor.into(), budget, reserve_to_run).is_ok()
+}
+
+/// What `reserve` leaves of `budget` for `exec`'s tasks.
+fn reserved(
+    exec: &ExecutionPlan,
+    executor: Executor,
+    budget: u64,
+    reserve: impl Fn(
+        &[ExecutionTask],
+        &[TaskPorts],
+        usize,
+        Executor,
+        u64,
+    ) -> Result<(Vec<Vec<u8>>, Pool), NativeError>,
+) -> Result<Pool, NativeError> {
     let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let (_, pool) = reserve(
-        tasks,
-        &wiring.tasks,
-        wiring.wires.len(),
-        executor.into(),
-        budget,
-    )?;
-    Ok(pool.memory().floors + pool.memory().host)
+    let wires = wiring.wires.len();
+    let (_, pool) = reserve(tasks, &wiring.tasks, wires, executor, budget)?;
+    Ok(pool)
 }
 
 /// The tasks to run, none open yet, with their scans' claim queues and the pool left once

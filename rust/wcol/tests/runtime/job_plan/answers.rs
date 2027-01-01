@@ -6,6 +6,7 @@ use super::*;
 fn rows_graph(sql: &str) -> ExecutionPlan {
     use wcol::native_job::{json_job as native_job, NativeTable};
     use wcol_plan::plan::job::PlannerHints;
+    use wcol_plan::plan::job_plan::Savings;
 
     let request = PlanRequest {
         max_nodes: 2,
@@ -19,7 +20,7 @@ fn rows_graph(sql: &str) -> ExecutionPlan {
         hash_reducers: None,
     };
     let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
-        plan_rows(&request, &[], None).unwrap()
+        plan_rows(&request, &[], Savings::default()).unwrap()
     else {
         panic!("one graph gives the rows");
     };

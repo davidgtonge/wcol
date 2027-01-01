@@ -873,3 +873,56 @@ fn more_memory_does_not_refuse_a_join_of_long_texts() {
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// A query whose joins imply sets runs without them where there is no room for them, and answers
+/// as it does with them. Without the set that is in `decimals`' own, all its keys are known to be
+/// too many for one, so planning passes that set over, though its step has run: what the step
+/// found was once taken for the next one's answer, the most searched engine.
+#[test]
+fn a_query_that_gives_up_its_implied_sets_has_the_same_answer() {
+    let folder = std::env::temp_dir().join(format!("wcol-no-sets-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let tables = Tables::open(vec![
+        Table::new("hits", vec![hits_subset_path()]),
+        Table::new("decimals", vec![fixture_path("features/decimals.parquet")]),
+        Table::new("tiny", vec![fixture_path("features/tiny.parquet")]),
+    ]);
+    let tables = Arc::new(tables.unwrap());
+    let sql = "SELECT COUNT(*), SUM(id) FROM decimals WHERE id IN ( \
+               SELECT SearchEngineID FROM hits JOIN decimals ON SearchEngineID = decimals.id \
+               JOIN tiny ON decimals.g = tiny.id WHERE tiny.n = 30 \
+               GROUP BY SearchEngineID ORDER BY COUNT(*) DESC LIMIT 1)";
+    let threads = Threads::new(8);
+    let query = |budget| Query::new(Arc::clone(&tables), sql, Limits::new(8, budget));
+    let steps = |ran: &JobRun| ran.graphs.len();
+
+    let whole = query(4 << 30).json(ROW_CAP, threads.into()).unwrap();
+    let whole_steps = steps(&whole);
+    let (mut refused, mut without) = (0, 0);
+    for mib in 20..=40 {
+        match query(mib << 20).json(ROW_CAP, threads.into()) {
+            Ok(ran) => {
+                assert_eq!(ran.json, whole.json, "{mib} MiB");
+                without += usize::from(steps(&ran) < whole_steps);
+            }
+            Err(why) => {
+                assert_eq!(why.class(), ErrorClass::Refused, "{mib} MiB: {why}");
+                refused += 1;
+            }
+        }
+        // One that runs again writes its file once, and one refused none.
+        let to = folder.join(format!("{mib}.parquet"));
+        let exported = query(mib << 20).export(
+            Target::File(to.clone()),
+            None,
+            threads,
+            &AtomicBool::new(false),
+        );
+        if let Ok(ran) = exported {
+            assert_eq!(ran.written.rows, 1, "{mib} MiB");
+            std::fs::remove_file(to).unwrap();
+        }
+    }
+    assert!(refused > 0 && without > 0, "{refused}, {without}");
+    std::fs::remove_dir(folder).unwrap();
+}

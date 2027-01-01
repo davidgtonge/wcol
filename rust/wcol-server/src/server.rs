@@ -38,7 +38,7 @@ use wcol_remote::turns::{Turn, Turns};
 use wcol_request::room::{held, NoRoom, Room, Share};
 use wcol_request::stop::{Stop, Watch, Why};
 
-use crate::background;
+use crate::background::Cores;
 use crate::callers::Callers;
 use crate::engine::{Answer, Engine, Limits};
 use crate::heavy_texts::HeavyTexts;
@@ -109,6 +109,7 @@ pub struct Server {
     /// The queries that wait for a heavy turn before they are planned.
     heavy_texts: HeavyTexts,
     rest: Rest,
+    cores: Cores,
     room: Arc<Room>,
     settings: Settings,
     athena: Option<Arc<Beside>>,
@@ -191,6 +192,10 @@ impl Server {
                 (versions, Some(Arc::new(beside)))
             }
         };
+        let cores = Cores::new().map_err(|why| {
+            let why = format!("the processors that it may run on: {why}");
+            WcolError::new(ErrorClass::Retryable, why)
+        })?;
         let connected = connect(&engine, &versions);
         Ok(Self {
             athena,
@@ -201,6 +206,7 @@ impl Server {
             heavy: Turns::new(settings.at_once.div_ceil(2)),
             heavy_texts: HeavyTexts::default(),
             rest: Rest::new(settings.limits.memory),
+            cores,
             room,
             settings,
         })
@@ -314,6 +320,8 @@ impl Server {
             false => None,
         };
         let turn = self.turn(&self.turns, &mut waited, watch)?;
+        // One that is not known for a heavy one is a short one until it is planned.
+        let short = expected.is_none().then(|| self.cores.short());
         let home = (self.athena.as_ref()).map_or(&[][..], |beside| &beside.home);
         let limits = self.settings.limits;
         let planned = watch.over(|until| {
@@ -330,10 +338,12 @@ impl Server {
         if planned.scanned() <= self.settings.heavy {
             self.heavy_texts.remove(sql);
             drop(expected);
+            let _short = short.unwrap_or_else(|| self.cores.short());
             let _running = self.rest.begin();
             let answer = watch.over(|_| planned.run(limits.workers))??;
             return self.with_room(answer, waited);
         }
+        drop(short);
         self.heavy_texts.add(sql);
         let _turns = match expected {
             Some(heavy) => (heavy, turn),
@@ -347,7 +357,7 @@ impl Server {
         let _running = self.rest.begin();
         let _heavy = self.rest.begin_heavy();
         let answer = watch.over(|_| {
-            let ran = background::run(|| planned.run(background::workers(limits.workers)));
+            let ran = (self.cores).run(limits.workers, |workers| planned.run(workers));
             ran.map_err(|why| {
                 let why = format!("run a heavy query at a low priority: {why}");
                 WcolError::new(ErrorClass::Retryable, why)

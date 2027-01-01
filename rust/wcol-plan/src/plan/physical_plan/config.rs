@@ -49,9 +49,6 @@ pub struct PhysicalPlannerConfig {
     /// What one more graph is worth, in rows sent to a join
     /// ([`PlannerHints::graph_rows`](crate::plan::job::PlannerHints)).
     pub graph_rows: Option<u64>,
-    /// Whether scans test for the sets that joins imply once steps have found them, whose values
-    /// each holds: not on a host without the memory for them ([`Self::at_most`]).
-    pub implied_sets: bool,
 }
 
 /// The memory a host runs a graph within.
@@ -194,7 +191,6 @@ impl Default for PhysicalPlannerConfig {
             max_range_workers: range_sort::MOST,
             fingerprint_rows: FINGERPRINT_ROWS,
             graph_rows: None,
-            implied_sets: true,
         }
     }
 }
@@ -309,11 +305,8 @@ impl PhysicalPlannerConfig {
     }
 
     /// Run no stage of the graph but its scans in more than `tasks` tasks, unless the job fixes how
-    /// many it has. Of none, one, and its scans test for no set that a join implies: the least
-    /// memory the graph is planned for.
+    /// many it has.
     pub(crate) fn at_most(&mut self, tasks: u32) {
-        self.implied_sets &= tasks > 0;
-        let tasks = tasks.max(1);
         let hash = &mut self.hash_aggregate;
         hash.max_reducers = hash.max_reducers.min(tasks);
         hash.max_shards = hash.max_shards.min(tasks);

@@ -21,7 +21,8 @@ use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{
-    plan_next, plan_next_within, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage,
+    implies_sets, plan_next, plan_next_within, JobPlan, JsonGraph, ParquetGraph, PlanRequest,
+    Savings, Sets, Stage,
 };
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
@@ -29,8 +30,8 @@ pub use crate::footer::{footer, table_file};
 pub use step_tables::StepTables;
 use step_tables::{table_graph, StepFile};
 use wcol_host::run_native::{
-    check_budget, room_to_grow, run_until_stopped, Executor, NativeError, NativeRun, SinkOutput,
-    Source,
+    check_budget, room_to_grow, run_until_stopped, runs_within, Executor, NativeError, NativeRun,
+    SinkOutput, Source,
 };
 
 mod step_tables;
@@ -80,6 +81,7 @@ impl<'a> Runner<'a> {
             tasks: widest_stage(job.exec()),
             floors,
             memory,
+            runs: floors <= memory || runs_within(job.exec(), self.executor, memory),
         })
     }
 
@@ -317,9 +319,11 @@ pub fn run_job_on(
         mut graphs,
         last,
         most_tasks,
+        ..
     } = run_steps(
+        request,
         job,
-        |steps, most_tasks| plan_next_within(request, steps, most_tasks),
+        plan_next_within,
         |job, held| on.check(job, held),
         &mut run_graph,
     )?;
@@ -365,13 +369,50 @@ pub(crate) struct Steps {
     pub last: Option<JobPlan>,
     /// The last graph's [`GraphRun::most_tasks`].
     pub most_tasks: Option<u32>,
+    /// Whether the last graph has the memory to run.
+    runs: bool,
 }
 
-/// Run `job`'s steps, each through `run_graph`, and `plan` after each the job's next graph from
-/// the rows they printed and the tables they wrote, until the job's last is planned. Each graph,
-/// the last too, is one that `check` finds room for beside the bytes the steps' tables hold, if one
-/// of fewer tasks has it ([`fewer`]).
+/// Run `job`'s steps, which `request` planned, each through `run_graph`, and `plan` after each the
+/// job's next graph from the rows they printed and the tables they wrote, until the job's last is
+/// planned. Each graph, the last too, is one that `check` finds room for beside the bytes the steps'
+/// tables hold, if one of fewer tasks has it ([`fewer`]).
+///
+/// The sets that joins imply take memory, and spare only time: a job refused with them runs again
+/// from its start without.
 pub(crate) fn run_steps(
+    request: &PlanRequest,
+    job: &JobPlan,
+    plan: impl Fn(&PlanRequest, &[&[u8]], Savings) -> WcolResult<JobPlan>,
+    check: impl Fn(&JobPlan, u64) -> Option<Checked>,
+    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
+) -> WcolResult<Steps> {
+    let mut run = |job, sets| {
+        let plan = |steps: &[&[u8]], most_tasks| plan(request, steps, Savings { most_tasks, sets });
+        run_each(job, plan, &check, &mut run_graph)
+    };
+    let ran = run(job, Sets::Implied);
+    let refused = match &ran {
+        Ok(steps) => !steps.runs,
+        Err(why) => why.class() == ErrorClass::Refused,
+    };
+    if !refused || !implies_sets(request)? {
+        return ran;
+    }
+    drop(ran);
+    let sets = Sets::LeftOut;
+    let savings = Savings {
+        sets,
+        ..Savings::default()
+    };
+    let job = plan(request, &[], savings)?;
+    let mut steps = run(&job, sets)?;
+    steps.last.get_or_insert(job);
+    Ok(steps)
+}
+
+/// [`run_steps`], once.
+fn run_each(
     job: &JobPlan,
     plan: impl Fn(&[&[u8]], Option<u32>) -> WcolResult<JobPlan>,
     check: impl Fn(&JobPlan, u64) -> Option<Checked>,
@@ -385,13 +426,11 @@ pub(crate) fn run_steps(
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
         let planned = next.as_ref().unwrap_or(job);
         let check = |job: &JobPlan| check(job, tables.held());
-        let most_tasks = match fewer(planned, &ran, |most| plan(&ran, Some(most)), check)? {
-            Some((smaller, most)) => {
-                next = Some(smaller);
-                Some(most.max(1))
-            }
-            None => None,
-        };
+        let Fitted { smaller, runs } = fewer(planned, &ran, |most| plan(&ran, Some(most)), check)?;
+        let most_tasks = smaller.map(|(smaller, most)| {
+            next = Some(smaller);
+            most
+        });
         let (JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
         | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. })) = next.as_ref().unwrap_or(job)
         else {
@@ -400,6 +439,7 @@ pub(crate) fn run_steps(
                 graphs,
                 last: next,
                 most_tasks,
+                runs,
             });
         };
         let before = tables.count();
@@ -417,47 +457,57 @@ pub(crate) fn run_steps(
     }
 }
 
+/// A graph beside the memory it runs within ([`fewer`]).
+struct Fitted {
+    /// It made with fewer tasks, and the most it was given: `None` where it has room as it is, or is
+    /// all there is.
+    smaller: Option<(JobPlan, u32)>,
+    /// Whether it has the memory to run, for all that was checked.
+    runs: bool,
+}
+
 /// Where `check` finds that `planned`, the graph after `steps`, has too little room, the same graph
-/// as `plan` makes it with fewer tasks, and at last, where its floors do not fit, without the sets
-/// its joins imply, which steps gave: the first with room, or the last tried where none has it, and
-/// the most tasks it was given. That last still runs if only the room of a sort under a limit is
-/// over, and is refused as it was here if not. `None` where `planned` has room, or is all there is.
+/// as `plan` makes it with fewer tasks: the first with room, or the last tried where none has it.
+/// That last still runs if only the room of a sort under a limit is over, and is refused as it was
+/// here if not.
 fn fewer(
     planned: &JobPlan,
     steps: &[&[u8]],
     plan: impl Fn(u32) -> WcolResult<JobPlan>,
     check: impl Fn(&JobPlan) -> Option<Checked>,
-) -> WcolResult<Option<(JobPlan, u32)>> {
+) -> WcolResult<Fitted> {
     // A job's first graph of one task a stage beside its scans cannot shrink, so whether it fits
     // changes nothing here. The check is worth leaving out: it is work of note beside a small
     // query's own.
-    let may_test_sets = !steps.is_empty();
-    let can_shrink = may_test_sets || widest_stage(planned.exec()) > 1;
-    let mut last: Option<(JobPlan, u32)> = None;
+    let is_checked = !steps.is_empty() || widest_stage(planned.exec()) > 1;
+    let mut smaller: Option<(JobPlan, u32)> = None;
     let mut before = None;
-    let mut checked = can_shrink.then(|| check(planned)).flatten();
+    let mut checked = is_checked.then(|| check(planned)).flatten();
     while let Some(now) = checked.filter(|graph| !graph.has_room()) {
-        let most = match fewer_tasks(now, before) {
-            Some(most) => most,
-            None if now.fits() => return Ok(last),
-            None if may_test_sets && last.as_ref().is_none_or(|&(_, most)| most != 0) => 0,
-            None => return Ok(last),
+        let runs = now.runs;
+        let Some(most) = fewer_tasks(now, before) else {
+            return Ok(Fitted { smaller, runs });
         };
-        let smaller = match plan(most) {
-            Ok(smaller) => smaller,
+        let next = match plan(most) {
+            Ok(next) => next,
             // Some queries need more tasks than that.
-            Err(why) if why.class() == ErrorClass::Refused => return Ok(last),
+            Err(why) if why.class() == ErrorClass::Refused => {
+                return Ok(Fitted { smaller, runs });
+            }
             Err(why) => return Err(why),
         };
-        checked = check(&smaller);
+        checked = check(&next);
         // One that fits runs, unless fewer tasks need less.
         if now.fits() && checked.is_some_and(|graph| graph.floors >= now.floors) {
-            return Ok(last);
+            return Ok(Fitted { smaller, runs });
         }
-        last = Some((smaller, most));
+        smaller = Some((next, most));
         before = Some(now);
     }
-    Ok(last)
+    Ok(Fitted {
+        smaller,
+        runs: true,
+    })
 }
 
 /// A graph's floors beside the memory it runs within, and the tasks of its widest stage.
@@ -466,10 +516,12 @@ pub(crate) struct Checked {
     tasks: u32,
     floors: u64,
     memory: u64,
+    /// Whether it runs, though its floors be over its memory ([`runs_within`]).
+    runs: bool,
 }
 
 impl Checked {
-    /// Whether it may run: its floors are what it finds memory for first.
+    /// Whether its floors, which it finds memory for first, are within it.
     pub(crate) fn fits(self) -> bool {
         self.floors <= self.memory
     }
@@ -539,6 +591,7 @@ mod tests {
             tasks,
             floors,
             memory: 0,
+            runs: false,
         };
         assert_eq!(fewer_tasks(refused(32, 900), None), Some(16));
         assert_eq!(
@@ -563,6 +616,7 @@ mod tests {
                 tasks,
                 floors: 40 + 60 * u64::from(tasks),
                 memory,
+                runs: false,
             };
             let mut before = None;
             let mut now = graph(8);
@@ -598,7 +652,7 @@ mod tests {
                 None
             };
             let again = fewer(&first, &[], |_| panic!("{sql} is planned again"), check).unwrap();
-            assert!(again.is_none());
+            assert!(again.smaller.is_none());
             checks.get()
         };
         assert_eq!(
@@ -686,10 +740,10 @@ mod tests {
         }
     }
 
-    /// After a step, whose values its scans may hold, a graph refused with one task a stage is
-    /// planned once more, for no set that a join implies.
+    /// A job whose step, or the graph that tests for what it found, has too little memory runs again
+    /// with no set that a join implies.
     #[test]
-    fn a_refused_graph_gives_up_its_implied_sets_last() {
+    fn a_refused_job_runs_again_without_its_implied_sets() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let [hits, tiny] = [
             "data/hits_subset_500k.parquet",
@@ -724,26 +778,50 @@ mod tests {
         let given = ran.unwrap().ok().unwrap().take_root().unwrap();
         let steps = [given.as_slice()];
         let tested = plan_next(&request, &steps).unwrap();
-        let least = plan_next_within(&request, &steps, Some(0)).unwrap();
-        assert_ne!(least.exec(), tested.exec());
 
-        // Room for the graph without the set alone.
-        let within = |job: &JobPlan, memory| {
+        let no_sets = Savings {
+            sets: Sets::LeftOut,
+            ..Savings::default()
+        };
+        let least = plan_next_within(&request, &[], no_sets).unwrap();
+        let first = plan(&request).unwrap();
+        // Each with the steps it ran, and its last graph.
+        let ran = |check: &dyn Fn(&JobPlan) -> Option<Checked>, is_step_refused| {
+            let run = |exec: &_, tables: &mut _| match is_step_refused {
+                true => Err(WcolError::new(ErrorClass::Refused, "no room")),
+                false => on.run_graph(exec, tables),
+            };
+            let check = |job: &JobPlan, _| check(job);
+            let steps = run_steps(&request, &first, plan_next_within, check, run).unwrap();
+            (steps.graphs.len(), steps.last.unwrap())
+        };
+        let within = |floors, memory| {
             Some(Checked {
-                tasks: widest_stage(job.exec()),
-                floors: 1 + u64::from(job.exec() != least.exec()),
+                tasks: 1,
+                floors,
                 memory,
+                runs: floors <= memory,
             })
         };
-        let check = |job: &JobPlan| within(job, 1);
-        let plan = |most| plan_next_within(&request, &steps, Some(most));
-        let (found, most) = fewer(&tested, &steps, plan, check).unwrap().unwrap();
-        assert_eq!((found.exec(), most), (least.exec(), 0));
-
+        let (count, last) = ran(&|_| within(1, 1), false);
+        assert_eq!((count, last.exec()), (1, tested.exec()));
+        let (count, last) = ran(&|_| within(1, 1), true);
+        assert_eq!((count, last.exec()), (0, least.exec()));
+        // One that runs, though its floors are over, as a sort under a limit can, keeps its sets.
+        let runs_over = |_: &JobPlan| {
+            within(2, 1).map(|graph| Checked {
+                runs: true,
+                ..graph
+            })
+        };
+        let (count, last) = ran(&runs_over, false);
+        assert_eq!((count, last.exec()), (1, tested.exec()));
+        let has_least = |job: &JobPlan| within(1 + u64::from(job.exec() != least.exec()), 1);
+        let (count, last) = ran(&has_least, false);
+        assert_eq!((count, last.exec()), (0, least.exec()));
         // Where none fits, the least still goes to run.
-        let nothing = |job: &JobPlan| within(job, 0);
-        let (found, most) = fewer(&tested, &steps, plan, nothing).unwrap().unwrap();
-        assert_eq!((found.exec(), most), (least.exec(), 0));
+        let (count, last) = ran(&|_| within(1, 0), false);
+        assert_eq!((count, last.exec()), (0, least.exec()));
 
         // One whose floors fit, but leave no room, stays where fewer tasks need as much.
         let full = |_: &JobPlan| {
@@ -751,9 +829,16 @@ mod tests {
                 tasks: 8,
                 floors: 100,
                 memory: 100,
+                runs: true,
             })
         };
-        assert!(fewer(&tested, &steps, plan, full).unwrap().is_none());
+        let savings = |most| Savings {
+            most_tasks: Some(most),
+            ..Savings::default()
+        };
+        let plan = |most| plan_next_within(&request, &steps, savings(most));
+        let fitted = fewer(&tested, &steps, plan, full).unwrap();
+        assert!(fitted.smaller.is_none() && fitted.runs);
     }
 
     #[test]

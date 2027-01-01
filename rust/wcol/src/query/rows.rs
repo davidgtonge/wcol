@@ -8,7 +8,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
-use wcol_plan::plan::job_plan::{answer_columns, answer_types, plan_rows, JobPlan};
+use wcol_plan::plan::job_plan::{answer_columns, answer_types, plan_rows, JobPlan, Savings};
 use wcol_plan::plan::{ExecutionPlan, ResultType};
 
 use super::{Batch, Column, Query, BATCH_ROWS};
@@ -41,7 +41,7 @@ impl Query {
     /// Plan it to run on `threads`, but run none of it.
     pub fn planned(self, threads: Threads) -> WcolResult<Planned> {
         let request = self.request(self.rows_job(0, threads.into()), BATCH_ROWS);
-        let first = plan_rows(&request, &[], None)?;
+        let first = plan_rows(&request, &[], Savings::default())?;
         let other;
         let columns = match last_graph(&first) {
             Ok(last) => Some(last.columns.as_slice()),
@@ -87,13 +87,12 @@ impl Query {
         begin: impl FnOnce(Vec<Column>, usize) -> WcolResult<To>,
     ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0, threads.into()), BATCH_ROWS);
-        let next = |steps: &[&[u8]], most_tasks| plan_rows(&request, steps, most_tasks);
         self.run(threads.into(), stop, |on| {
             let planned;
             let job = match first {
                 Some(first) => first,
                 None => {
-                    planned = next(&[], None)?;
+                    planned = plan_rows(&request, &[], Savings::default())?;
                     &planned
                 }
             };
@@ -101,7 +100,9 @@ impl Query {
                 Ok(last) => Room::of(on.memory, &last.exec).runner(on).check(job, held),
                 Err(_) => on.check(job, held),
             };
-            let steps = run_steps(job, next, check, |exec, tables| on.run_graph(exec, tables))?;
+            let steps = run_steps(&request, job, plan_rows, check, |exec, tables| {
+                on.run_graph(exec, tables)
+            })?;
             let last = last_graph(steps.last.as_ref().unwrap_or(job))?;
             let types = answer_types(&request, &last.columns)?;
             let room = Room::of(on.memory, &last.exec);
@@ -365,7 +366,11 @@ mod tests {
             let query = query(*memory);
             let request = query.request(query.rows_job(0, threads.into()), BATCH_ROWS);
             let fits = |most_tasks| {
-                let job = plan_rows(&request, &[], most_tasks).unwrap();
+                let savings = Savings {
+                    most_tasks,
+                    ..Savings::default()
+                };
+                let job = plan_rows(&request, &[], savings).unwrap();
                 let room = Room::of(*memory, job.exec());
                 (
                     on.check(&job, 0).unwrap().fits(),

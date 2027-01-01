@@ -98,13 +98,15 @@ Each can be a flag, or be set in the environment. A flag goes first.
 
 Without `--at-once`, up to 4 queries run at once: as many as have 28 MiB for each of their threads, and at least one. With 4 threads that is 2 queries in 512 MiB, 3 in 1 GiB and 4 in 2 GiB. With `--at-once` the server runs as many as you say, and a query that needs more than its part is refused. It does not start if that part is under 16 MiB, and says how many would fit.
 
-Heavy queries run in the background on half the cores, half as many at once, so that short ones stay fast beside them. The server learns that a query is heavy by planning it, and remembers the last 1,024 that were, by their text. One of those waits for its turn as a heavy one before it is planned again, so a crowd that repeats heavy queries, or asks them again after status 503, does not hold up the short ones.
+Heavy queries run in the background, half as many at once, so that short ones stay fast beside them. On Linux they have all the cores while no short query runs, and leave half of them as soon as one begins. Elsewhere, as on a Mac, a heavy query has a quarter of the threads that a short one has.
+
+The server learns that a query is heavy by planning it, and remembers the last 1,024 that were, by their text. One of those waits for its turn as a heavy one before it is planned again, so a crowd that repeats heavy queries, or asks them again after status 503, does not hold up the short ones.
 
 This does not help a query's first time. If many people ask heavy queries that nobody asked before, short ones may wait up to 5 s for them to be planned, and may get status 503. The plans that wait take memory beside the queries' own: about 9 MB each for 100 columns of 1,000 row groups. A smaller `--at-once` gives each query more memory, and a larger `--heavy` lets more queries count as short.
 
 What a query fetches ahead of its scans takes up to 64 MiB beside its part of the memory, which no limit counts.
 
-If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
+If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and threads.
 
 A second or two after the last heavy query, the server gives the memory that queries freed back to the system. Until then it is kept for the next one. On Linux it goes back sooner, before a query begins, if that query might not have room beside it.
 

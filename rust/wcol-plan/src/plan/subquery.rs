@@ -202,9 +202,10 @@ fn no_longer_merged(written: &Written<'_>, answers: &[Answer]) -> WcolResult<Opt
     Ok(None)
 }
 
-/// The values of `set`, which a join implies: `None` where they are more than `most`, or no list
-/// has them, or no step of its own can give them, or the host has no room for them, as the join
-/// runs without it. Its step has run by then all the same, and is one of those `given`.
+/// The values of `set`, which a join implies: `None` where the join runs without it, as no step of
+/// its own can give them, or they are more than `most`, or no list has them. No step runs where the
+/// footers tell that they are too many. Where only the step's rows tell, the step is one of those
+/// `given`.
 fn answer_implied(
     mut set: Inlined<'_>,
     most: u64,
@@ -229,9 +230,6 @@ fn answer_implied(
         return Ok(None);
     }
     let (rows, columns) = given.take(step)?;
-    if !config.implied_sets {
-        return Ok(None);
-    }
     let listed = values(&rows, &columns)?.ok();
     Ok(listed.filter(|values| values.len() as u64 <= most))
 }

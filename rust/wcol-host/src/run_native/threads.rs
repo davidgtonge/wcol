@@ -50,6 +50,7 @@ use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
+use super::recording;
 use super::run::{BadTransition, Idle, Passed, Ran, Taken};
 use super::spill::Grown;
 use super::table::Started;
@@ -151,6 +152,9 @@ pub(super) fn run<W: Write + Send>(
         signals: Signals::new(own),
         ..Shared::new(table, held, sources, threads, stop)
     };
+    for (at, slot) in shared.lock().table.slots().iter().enumerate() {
+        recording::note("task", at, slot.tier());
+    }
     std::thread::scope(|scope| {
         // A run with no task is over before it starts, so nothing would stop a thread that
         // reads events.
@@ -161,6 +165,7 @@ pub(super) fn run<W: Write + Send>(
         }
         work(scope, &shared);
     });
+    recording::save();
     let state = shared
         .state
         .into_inner()
@@ -302,6 +307,7 @@ impl<'a, W> Shared<'a, W> {
 /// A worker: take the ready task of the earliest tier, run it until it is blocked, put it
 /// back; wait when none is ready, and fail the run when nothing can ever be.
 fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'scope Shared<W>) {
+    recording::thread('w');
     let mut state = shared.lock();
     loop {
         if state.over() {
@@ -321,7 +327,10 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
                     shared.fail(&mut state, NativeError::Stalled { waiting });
                     return;
                 }
-                Idle::Wait => state = shared.signals.wait_for_task(state),
+                Idle::Wait => {
+                    recording::note("idle", 0, "");
+                    state = shared.signals.wait_for_task(state);
+                }
             }
             continue;
         };
@@ -330,6 +339,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
         let Some(Started { at, task, room }) = started.flatten() else {
             continue;
         };
+        recording::note("start", at, state.table.ready().len());
         drop(state);
         // Opened here if it never ran, outside the lock.
         let task = match task {
@@ -377,7 +387,15 @@ fn run_task<'scope, W: Write + Send>(
                 return state;
             }
         };
-        match shared.transition(&mut state, |state| state.table.passed(at, task, ran)) {
+        let wait = format!("{:?}", task.wait());
+        let passed = shared.transition(&mut state, |state| state.table.passed(at, task, ran));
+        let what = match &passed {
+            Some((Passed::Again(_), _)) => "again",
+            Some((Passed::Parked, _)) | None => "stop",
+            Some((Passed::End(_), _)) => "end",
+        };
+        recording::note(what, at, wait);
+        match passed {
             // Woken while it ran: run it again, with the lock released.
             Some((Passed::Again(again), _)) => task = again,
             Some((Passed::Parked, _)) | None => return state,
@@ -390,6 +408,7 @@ fn run_task<'scope, W: Write + Send>(
                 match end {
                     Ok((freed, end)) => {
                         shared.transition(&mut state, |state| state.table.ended(at, freed, end));
+                        recording::note("freed", at, "");
                     }
                     Err(error) => shared.fail(&mut state, error),
                 }
@@ -417,8 +436,10 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
 /// An I/O thread: run each submitted read or spill op, outside the lock, then queue its
 /// completion, wake its task, and free its place, waking every task that waited for room.
 fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
+    recording::thread('r');
     let mut state = shared.lock();
     while let Some((at, job)) = shared.signals.next_io(state) {
+        recording::note("read", at, "");
         if let Some((rng, most)) = &mut jitter {
             let most = most.as_nanos().min(u64::MAX as u128) as u64;
             std::thread::sleep(Duration::from_nanos(rng.below(most + 1)));
@@ -429,6 +450,7 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
                 Completion::Failed(format!("I/O {}", panicked(&*panic)).into())
             });
         state = shared.lock();
+        recording::note("landed", at, "");
         let late = shared
             .transition(&mut state, |state| state.landed(at, completion))
             .flatten();
@@ -515,6 +537,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
                 return Submitted::Done(Completion::Failed(error));
             }
         };
+        recording::note("ask", at, "");
         let most = shared.threads.io;
         let start = shared.change(&mut shared.lock(), |state| state.submit(at, io, most));
         if let Some(thread) = start {

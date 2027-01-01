@@ -42,6 +42,7 @@ mod io;
 mod measure;
 mod memory;
 mod pick;
+mod recording;
 mod run;
 mod single;
 mod spill;

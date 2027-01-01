@@ -96,6 +96,7 @@ impl<U, T, E> Table<U, T, E> {
     }
 
     fn queue(&mut self, at: usize) {
+        super::recording::note("ready", at, "");
         self.ready.push(at);
         self.queued += 1;
     }

@@ -207,6 +207,53 @@ export function readLowMemory(file: string): LowMemory[] {
   });
 }
 
+/** How many of ClickBench's 43 queries an engine finished in 96 MB, at any of the settings tried. */
+export type InLittleMemory = { readonly name: string; readonly version: string; readonly finished: number };
+
+/** Each engine as the page names it. Polars and DataFusion also ran from Python, where they finished fewer, so those rows are left out. */
+const ENGINE_NAMES: Readonly<Record<string, string | null>> = {
+  wcol: "WCOL",
+  iceblood: "iceblood, a process for each query",
+  "iceblood (server)": "iceblood, as a server",
+  zpq: "zpq",
+  datafusion: "DataFusion",
+  "datafusion (Python)": null,
+  rudb: "rudb",
+  clickhouse: "ClickHouse",
+  polars: "Polars",
+  "polars (Python)": null,
+  roastedduck: "RoastedDuck",
+  sail: "Sail",
+  duckdb: "DuckDB",
+  pintaildb: "PintailDB",
+  krishiv: "Krishiv",
+  hyper: "Hyper",
+  chdb: "chDB",
+  tritium: "tritium",
+  keyten: "Keyten",
+  ctrlb: "CtrlB",
+  spiceai: "Spice.ai",
+  opteryx: "Opteryx",
+  pivot: "Pivot",
+  cedardb: "CedarDB",
+};
+
+/** The engines with the most queries finished first. A run that was paused for other work does not count, as a pause can help an engine. */
+export function readInLittleMemory(file: string): InLittleMemory[] {
+  const rows = parseCsv<"engine" | "version" | "settings" | "query" | "result">(fs.readFileSync(file, "utf8"));
+  const engines = [...new Set(rows.map((row) => row.engine))].flatMap((engine): InLittleMemory[] => {
+    const name = ENGINE_NAMES[engine];
+    if (name === undefined) throw new Error(`no name for ${engine} in ${file}`);
+    if (name === null) return [];
+    const runs = rows.filter((row) => row.engine === engine);
+    const finished = new Set(runs.filter((row) => row.result === "finished" && !row.settings.includes("paused")).map((row) => row.query));
+    return [{ name, version: runs[0]!.version, finished: finished.size }];
+  });
+  const all = engines.filter(({ finished }) => finished === 43).map(({ name }) => name);
+  if (all.join() !== "WCOL") throw new Error(`the Benchmarks page says that only WCOL finished every query in 96 MB, but ${file} has ${listed(all)}`);
+  return engines.sort((a, b) => b.finished - a.finished || a.name.localeCompare(b.name));
+}
+
 export const memoryName = (mib: number) => (mib < 1024 ? `${mib} MiB` : `${mib / 1024} GiB`);
 /** The machine's cores. */
 export const CORES = 6;

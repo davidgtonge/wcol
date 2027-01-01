@@ -12,7 +12,7 @@ import { benchmarks } from "./benchmarks.ts";
 import { docsPages } from "./docs.ts";
 import { home } from "./home.ts";
 import { howItWorks, page, playground } from "./pages.ts";
-import { latestRun, readGrid, readLowMemory, readPublished } from "./results.ts";
+import { latestRun, readGrid, readInLittleMemory, readLowMemory, readPublished } from "./results.ts";
 import { security } from "./security.ts";
 import { walkthroughs } from "./walkthroughs/index.ts";
 import { record } from "./walkthroughs/record.ts";
@@ -56,7 +56,7 @@ const engineBytes = fs
 write("index.html", page("/", "WCOL: SQL on Parquet, CSV and Iceberg", home(run, grid, published, engineBytes)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
 for (const { route, title, body } of walkthroughs(await record(fs.readFileSync(path.join(ROOT, SAMPLE))))) write(`${route.slice(1)}index.html`, page("/how-it-works/", title, body));
-write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid, published, readLowMemory(path.join(ROOT, "docs/results/low-memory-5a0c1e4.csv")))));
+write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid, published, readLowMemory(path.join(ROOT, "docs/results/low-memory-5a0c1e4.csv")), readInLittleMemory(path.join(ROOT, "docs/results/engines-in-96mb.csv")))));
 for (const { route, title, body } of docsPages()) write(`${route.slice(1)}index.html`, page("/docs/", title, body));
 write("security/index.html", page("/security/", "Security", security()));
 

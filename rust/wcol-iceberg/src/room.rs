@@ -32,7 +32,7 @@ impl Room {
 }
 
 /// The most that `text`, JSON, takes parsed, but for `text` itself.
-pub(crate) fn json_bytes(text: &[u8]) -> u64 {
+pub fn json_bytes(text: &[u8]) -> u64 {
     /// An object's fields are in a B-tree's nodes of 11, each at least 5 full but for a root.
     const NODE: u64 = (11 * size_of::<(String, Json)>() + 16) as u64;
     /// An array has room for 4 values at first.

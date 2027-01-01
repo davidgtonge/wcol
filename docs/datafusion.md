@@ -5,12 +5,12 @@ have WCOL do parts of its queries. DataFusion's own tables of Parquet files can 
 faster](#datafusions-own-tables-made-faster), a WCOL query can be a table there, and what DataFusion
 gives can be a table of WCOL's. Batches go between them as Arrow, without a copy.
 
-It is for DataFusion 56, which needs Rust 1.95. Like `wcol`, it is not on crates.io, and is new: its
-names may still change.
+It is [on crates.io](https://crates.io/crates/wcol-datafusion), for DataFusion 56, which needs Rust
+1.95. Like `wcol`, it is new: its names may still change.
 
 ```toml
 [dependencies]
-wcol-datafusion = { git = "https://github.com/davidgtonge/wcol", rev = "..." }
+wcol-datafusion = "0.3"
 ```
 
 To a program that has DataFusion already it adds WCOL's own crates and three small ones. WCOL itself

@@ -7,7 +7,7 @@ body:
     attributes:
       label: Version
       description: What `wcol --version` prints, or the version of `@wcol/node`, or the commit you built.
-      placeholder: v0.2.4
+      placeholder: v0.3.0
     validations:
       required: true
   - type: dropdown

@@ -22,6 +22,7 @@ members = [
   "wcol-aggregate",
   "wcol-parquet",
   "wcol-iceberg",
+  "wcol-delta",
   "wcol-predicate",
 ]
 resolver = "2"
@@ -65,6 +66,11 @@ opt-level = 1
 [profile.dev.package.crc32fast]
 opt-level = 1
 [profile.dev.package.zstd-sys]
+opt-level = 1
+# The logs of wcol-delta's tests, of up to 64 MiB, are read in 14 s rather than 34.
+[profile.dev.package.wcol-delta]
+opt-level = 1
+[profile.dev.package.wcol-iceberg]
 opt-level = 1
 # wcol's job_plan and plan_execution_equivalence tests run ClickBench jobs over the hits subset
 # at opt-level 1 they take 18 s rather than 65 s each.

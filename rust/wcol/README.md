@@ -7,6 +7,11 @@ given, and writes to temporary files past that.
 The library is called `wcol`, whatever this package is called: on crates.io, `wcol` is another
 project's.
 
+```toml
+[dependencies]
+wcol-engine = { version = "0.3", default-features = false, features = ["zstd"] }
+```
+
 ```rust,no_run
 use std::error::Error;
 use std::sync::{atomic::AtomicBool, Arc};
@@ -26,14 +31,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-- **To embed it,** turn its default features off: they are for the `wcol` command. Then turn on what
-  you read: `zstd` and `gzip` for Parquet's pages, `csv` for CSV files. `remote` reads files in S3 and
-  at URLs. Leave `alloc-track-native`, `iceberg`, `kmeans` and `test-support` off: they are for WCOL's
-  own programs and tests.
+- **To embed it,** leave its default features off, as above: they are for the `wcol` command. Then
+  turn on what you read: `zstd` and `gzip` for Parquet's pages, `csv` for CSV files. `remote` reads
+  files in S3 and at URLs. Leave `alloc-track-native`, `iceberg`, `kmeans` and `test-support` off: they
+  are for WCOL's own programs and tests.
 - **For `RecordBatch`es** of the `arrow` crates, add
-  [`wcol-arrow`](https://github.com/davidgtonge/wcol/tree/main/rust/wcol-arrow).
+  [`wcol-arrow`](https://crates.io/crates/wcol-arrow).
 - **In a program that uses DataFusion,** take
-  [`wcol-datafusion`](https://github.com/davidgtonge/wcol/tree/main/rust/wcol-datafusion) instead.
+  [`wcol-datafusion`](https://crates.io/crates/wcol-datafusion) instead.
+
+**For the `wcol` command, take [a download](https://wcol.dev/docs/install/).** `cargo install wcol-engine`
+builds it too, but without the LTO that the downloads have, nor their AVX2 on x86-64.
 
 [The guide](https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md) says how answers stream, how
 to cancel a query, and which build settings matter. WCOL is new, and its names may still change in a

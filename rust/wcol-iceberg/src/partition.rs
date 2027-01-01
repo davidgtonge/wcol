@@ -21,7 +21,7 @@ pub enum Bounds {
 pub type Ranges = Vec<(i32, Bounds)>;
 
 /// What `ranges` take.
-pub(crate) fn range_bytes(ranges: &Ranges) -> u64 {
+pub fn range_bytes(ranges: &Ranges) -> u64 {
     let texts = ranges.iter().map(|(_, bounds)| match bounds {
         Bounds::Int(..) => 0,
         Bounds::Text(least, greatest) => least.capacity() + greatest.capacity(),

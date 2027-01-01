@@ -57,6 +57,8 @@ The 22 queries whole, medians of 5 runs in milliseconds. WCOL's graphs ran withi
 
 By geometric mean WCOL takes 3.4 times as long. It wins Q6 and Q15, and none of the 18 that are left for a join.
 
+The times are of 2026-12-28. Since then WCOL's joins changed much: see [the hash join](../decisions/hash-join.md). They say nothing of today's.
+
 ## Decision
 
 The accelerator takes neither. Decimals would win Q6 alone, by 3 ms, for an estimated 200 lines. Joins would make every query slower that they let in. Faster grouping by a few short texts, or faster joins, in WCOL's engine would be the reason to measure this again.

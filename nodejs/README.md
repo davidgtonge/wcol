@@ -54,6 +54,9 @@ for await (const { rows, columns } of query(tables, sql).columns()) {
 
 Leave the loop early, with `break` or an error, and the query stops.
 
+Between two batches Node.js has a turn for your timers and requests, whichever way you read. A batch
+has up to some 60,000 rows, which may take 50 ms to bring into JavaScript.
+
 ## Parameters
 
 Give the values of a query beside its SQL. Never write into the SQL what came from a user.
@@ -92,7 +95,7 @@ same works with `db.query`. You can write parameters in three ways, one for each
 
 ## A connection
 
-`connect` keeps the files open for many queries, which run one at a time:
+`connect` keeps the files open for many queries, which run one at a time unless you ask for more:
 
 ```js
 import { connect } from '@wcol/node';
@@ -108,19 +111,38 @@ await db.close();
 - **Order.** A query takes its place in the queue when you start to read its answer. The next one
   starts once it has ended, failed or been stopped. A `signal` takes a waiting query out of the
   queue: `db.query(sql, { signal })`.
+- **More at once.** With `connect(tables, { concurrency: 4 })`, up to four queries run at the same
+  time, on the same open files. See [below](#several-queries-at-once).
 - **Do not wait for a query inside a loop over another's rows.** The second waits for the first to
   end, and the first waits for your loop. With a small first answer it works, and once that answer
-  grows it hangs. Read the first with `all()`, or use `query()` for one of them.
-- **Memory.** `connect(tables, { threads, memory })` sets them for every query. As only one runs,
-  `memory` is the limit for all of them together. The default is half of what the process may use.
+  grows it hangs. Read the first with `all()`, or use `query()` for one of them. `concurrency: 2`
+  leaves room for one such loop, but two of them at once hang again.
 - **Files that change.** Each query reads the files as they are when it starts. If one of them is
   written to while a query reads it, that query fails with `WCOL_RETRYABLE`.
 - **Closing.** `close()` waits for the answers being read, then closes the files. A query read after
   it fails with `WCOL_CLOSED`. A program can exit without it.
 
-`query()` is for one query, and many of them may run at once. With one file, a connection saves
-little: it is for the queue, and for tables of many files, which it opens only once. In the queue,
-queries asked at once do not share out the CPU and memory between them.
+### Several queries at once
+
+`concurrency` is for short queries that wait behind long ones. It is not for more speed: a large
+query uses every core by itself, so a queue of those takes about as long as before.
+
+What you give the connection is for all its queries together, and each gets an even part of it, also
+while it runs alone:
+
+| Option | For all together | Each, with `concurrency: 4` |
+|---|---|---|
+| `memory` | What you give. Default: half of what the process may use | A quarter of it |
+| `threads`, given | What you give | A quarter of them, and at least one |
+| `threads`, not given | The cores, which they share | One for each core |
+
+- **With a small `memory`, a query may be refused** that runs without `concurrency`, as its part is
+  too small for it. With more, it may write to temporary files sooner, and take longer.
+- **With fewer `threads` than queries at once,** each still has one, so more than you gave run.
+
+`query()` is for one query. Nothing limits how many of them run at once, each with memory of its own.
+With one file, a connection saves little: it is for the queue, and for tables of many files, which
+it opens only once.
 
 [`examples/server.js`](https://github.com/davidgtonge/wcol/blob/main/nodejs/examples/server.js) puts
 a connection behind HTTP, and
@@ -191,7 +213,8 @@ query(tables, sql, {
 });
 ```
 
-- `memory` is for one query. Five queries at once may use five times as much.
+- `memory` is for one query. Five queries at once may use five times as much. A connection's is for
+  [all its queries together](#several-queries-at-once), and so are its `threads`.
 - What queries have freed goes back to the system a second after the last one ends.
 - Past its memory, a query writes to temporary files. If it cannot, it is refused.
 - Integer columns that hold dates can be named:

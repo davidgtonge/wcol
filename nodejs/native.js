@@ -9,17 +9,19 @@ import { PLATFORMS, packageOf } from './platforms.js';
  *
  * What a query says of its answer (`rust/wcol-nodejs/src/run.rs`): its columns as JSON, once and
  * before any batch, and each batch's count of rows with its columns' parts.
- * @typedef {['columns', described: string] | ['batch', rows: number, ...parts: Part[]]} Answered
+ * @typedef {['columns', described: string] | ['batch', ...Taken]} Answered
+ * @typedef {[rows: number, ...parts: Part[]]} Taken
  *
- * Each call of the function a query is started with: the last says that it ended, or why not.
- * @typedef {Answered | ['ended'] | ['failed', code: WcolError['code'], message: string]} Event
+ * Each call of the function a query is started with: its columns, that there is a batch to take,
+ * and last that it ended, or why not.
+ * @typedef {['columns', described: string] | ['batch'] | ['ended'] | ['failed', code: WcolError['code'], message: string]} Event
  *
  * The add-on (`rust/wcol-nodejs`): its queries are for `events.js`, its command for `cli.js`.
  * @typedef {object} Addon
  * @property {(tables: string, remote: string) => object} connect
  * @property {(connection: object) => void} close
  * @property {(connection: object, request: string, on: (...event: Event) => void) => object} start
- * @property {(query: object) => void} grant
+ * @property {(query: object) => Taken} take
  * @property {(query: object) => void} stop
  * @property {(on: () => void) => void} giveBack
  * @property {(args: string) => number} command

@@ -1,10 +1,17 @@
 //! As much of Protocol Buffers as Vortex's metadata takes: a message's varints and its nested
 //! messages and bytes, by field number. A field of a number not asked for is passed over, as the
 //! format's rules for extending metadata require.
+//!
+//! A message is walked again for each field asked of it, by each array that shares it, in each
+//! batch and each step of a search. Bytes are stepped over whole, so a bound on the fields
+//! bounds what that costs, however long the message.
 
 use wcol_data::error::WcolResult;
 
-use crate::damaged;
+use crate::{damaged, refused};
+
+/// Vortex's messages have 7 fields at most.
+const MAX_FIELDS: usize = 32;
 
 #[derive(Clone, Copy)]
 pub enum Field<'a> {
@@ -44,7 +51,12 @@ impl<'a> Message<'a> {
     pub fn field(self, number: u64) -> WcolResult<Option<Field<'a>>> {
         let mut rest = self.0;
         let mut found = None;
+        let mut fields = 0;
         while !rest.is_empty() {
+            fields += 1;
+            if fields > MAX_FIELDS {
+                return Err(refused("metadata of more than 32 fields"));
+            }
             let key = varint(&mut rest)?;
             let value = match key & 7 {
                 0 => Field::Varint(varint(&mut rest)?),

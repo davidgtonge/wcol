@@ -38,7 +38,7 @@ const FUNCTIONS: &[(&str, napi::Function)] = &[
     ("connect", connect),
     ("close", close),
     ("start", start),
-    ("grant", grant),
+    ("take", take),
     ("stop", stop),
     ("giveBack", give_back),
     ("command", run_command),
@@ -63,7 +63,7 @@ fn close(call: &Call) -> WcolResult<Js> {
 }
 
 /// `start(connection, request, on)`: run the query of `request`, JSON, and call `on` with each of
-/// its events ([`run`]). What it returns is for `grant` and `stop`, and stops the query once it is
+/// its events ([`run`]). What it returns is for `take` and `stop`, and stops the query once it is
 /// garbage.
 fn start(call: &Call) -> WcolResult<Js> {
     let connection = Arc::clone(call.held::<Arc<Connection>>(0)?);
@@ -76,10 +76,11 @@ fn start(call: &Call) -> WcolResult<Js> {
     Ok(Js::Held(Box::new(Reader(gate))))
 }
 
-/// `grant(query)`: a batch was taken, so there is room for another.
-fn grant(call: &Call) -> WcolResult<Js> {
-    call.held::<Reader>(0)?.0.grant();
-    Ok(Js::Undefined)
+/// `take(query)`: an array of a batch's [`Values`](gate::Values), once for each `"batch"`. It makes
+/// room for another first, as long text takes JavaScript's thread 10 ms a batch to copy.
+fn take(call: &Call) -> WcolResult<Js> {
+    let batch = call.held::<Reader>(0)?.0.take();
+    batch.map(Js::List).ok_or_else(|| "no batch to take".into())
 }
 
 /// `stop(query)`: nobody reads on.

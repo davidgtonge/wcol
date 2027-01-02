@@ -1,4 +1,4 @@
-// When queries ran, as the add-on saw it: what shows that no two did at once.
+// When queries ran, as the add-on saw it: what shows how many did at once.
 
 import { addon } from '../native.js';
 
@@ -22,5 +22,9 @@ export function noted(t) {
   return runs;
 }
 
+/** The most of `runs` that had started and not ended at one time. */
+export const together = (runs) =>
+  Math.max(...runs.map(({ from }) => runs.filter((run) => run.from <= from && !(run.to <= from)).length));
+
 /** Whether each of `runs` had ended before the next one started. */
-export const apart = (runs) => runs.every(({ from }, at) => at === 0 || runs[at - 1].to <= from);
+export const apart = (runs) => together(runs) === 1;

@@ -11,8 +11,8 @@
 export function query<R = Row>(tables: Tables, sql: string, options?: Options): Query<R>;
 
 /**
- * Keep `tables` open for many queries, which run one at a time, in the order they are first read.
- * The first one opens the files.
+ * Keep `tables` open for many queries, which start in the order they are first read, and run one at
+ * a time unless `concurrency` says more. The first one opens the files.
  *
  * ```js
  * const db = connect({ hits: 'hits.parquet' });
@@ -31,7 +31,8 @@ export interface Connection {
    * queue, and the next query starts once this one has ended, failed or been stopped.
    *
    * So do not wait for a second query inside a loop over the rows of a first: once the first's
-   * answer is large, each waits for the other. Read the first with `all()`.
+   * answer is large, each waits for the other. Read the first with `all()`. With `concurrency`, as
+   * many such loops at once as that wait for each other too.
    *
    * `signal` ends it, or takes it out of the queue.
    */
@@ -62,12 +63,15 @@ export interface Table {
 }
 
 export interface Limits {
-  /** Threads that run a query. Default: one for each core. */
+  /**
+   * Threads that run a query, and for `connect()`, all that run at once together. Default: one for
+   * each core, for each query.
+   */
   threads?: number;
   /**
-   * Bytes a query may use. Past it, a query writes to temporary files, or is refused if it
-   * cannot. Default: half of what the process may use for `connect()`, whose queries run one at a
-   * time, and a quarter for `query()`, each of which has its own.
+   * Bytes a query may use, and for `connect()`, all that run at once together. Past it, a query
+   * writes to temporary files, or is refused if it cannot. Default: half of what the process may use
+   * for `connect()`, and a quarter for `query()`, each of which has its own.
    */
   memory?: number;
 }
@@ -107,9 +111,17 @@ export type Params = readonly Param[] | { readonly [name: string]: Param };
  */
 export type Param = null | boolean | number | bigint | string | Date;
 
-export interface ConnectOptions extends Limits, Files {}
+export interface ConnectOptions extends Limits, Files {
+  /**
+   * Queries that run at once, at most: for short ones that would wait behind long ones. They read
+   * the same open files. Each may use an even part of `memory`, and of `threads` if you give them,
+   * also while it runs alone. Each has a thread at least, so with fewer `threads` than queries at
+   * once, more than `threads` run. Default: 1.
+   */
+  concurrency?: number;
+}
 
-export interface Options extends ConnectOptions, Asked {}
+export interface Options extends Limits, Files, Asked {}
 
 /** A query's answer. A loop that ends early stops the query. */
 export interface Query<R = Row> extends AsyncIterable<R> {

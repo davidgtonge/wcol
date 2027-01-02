@@ -4,6 +4,9 @@
 //! and type is gone by its ID, and one that is not read is refused by that ID. The design is in
 //! `docs/diary/decisions/vortex-scanner.md`.
 //!
+//! Text is lent as it is stored, as `wcol-parquet` lends it: neither checks that it is UTF-8,
+//! and what needs it to be does.
+//!
 //! No I/O is done here: [`open`] says where the footer lies, and a [`Scanner`] asks for reads.
 
 #![forbid(unsafe_code)]

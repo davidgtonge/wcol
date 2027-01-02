@@ -111,6 +111,19 @@ fn inline(value: &Fb) -> Option<Vec<u8>> {
     })
 }
 
+/// A Protocol Buffers message of one field of bytes.
+pub fn string(number: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![number << 3 | 2];
+    let mut len = bytes.len();
+    while len >= 0x80 {
+        out.push(len as u8 | 0x80);
+        len >>= 7;
+    }
+    out.push(len as u8);
+    out.extend(bytes);
+    out
+}
+
 /// A Protocol Buffers message of varints.
 pub fn message(fields: &[(u8, u64)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -130,11 +143,17 @@ pub const PRIMITIVE: u16 = 0;
 pub const VARBIN: u16 = 1;
 pub const DICT: u16 = 2;
 pub const RUNEND: u16 = 3;
-const ARRAYS: [&str; 4] = [
+pub const SPARSE: u16 = 4;
+pub const FSST: u16 = 5;
+pub const ONPAIR: u16 = 6;
+const ARRAYS: [&str; 7] = [
     "vortex.primitive",
     "vortex.varbin",
     "vortex.dict",
     "vortex.runend",
+    "vortex.sparse",
+    "vortex.fsst",
+    "vortex.onpair",
 ];
 /// And the layouts'.
 pub const STRUCT: u16 = 0;
@@ -192,13 +211,19 @@ pub fn layout(id: u16, rows: u64, metadata: Vec<u8>, children: Fb) -> Fb {
     ])
 }
 
-fn name(text: &[u8]) -> Fb {
+pub fn name(text: &[u8]) -> Fb {
     Fb::Table(vec![(0, Fb::Bytes(text.to_vec()))])
 }
 
 /// The types of a column.
 pub fn utf8() -> Fb {
     Fb::Table(vec![(0, Fb::U8(5)), (1, Fb::Table(Vec::new()))])
+}
+
+/// Text or NULL.
+pub fn nullable_utf8() -> Fb {
+    let of = Fb::Table(vec![(0, Fb::U8(1))]);
+    Fb::Table(vec![(0, Fb::U8(5)), (1, of)])
 }
 
 pub fn u8_type() -> Fb {
@@ -211,6 +236,7 @@ pub struct File {
     pub rows: u64,
     pub segments: Vec<Vec<u8>>,
     pub array_specs: Fb,
+    pub layout_specs: Fb,
     pub names: Fb,
     pub types: Fb,
     pub columns: Fb,
@@ -223,6 +249,7 @@ impl File {
             rows,
             segments,
             array_specs: Fb::Vector(ARRAYS.iter().map(|id| name(id.as_bytes())).collect()),
+            layout_specs: Fb::Vector(LAYOUTS.iter().map(|id| name(id.as_bytes())).collect()),
             names: Fb::Vector(vec![Fb::Bytes(b"c".to_vec())]),
             types: Fb::Vector(vec![ty]),
             columns: Fb::Vector(vec![column]),
@@ -245,10 +272,7 @@ impl File {
         let root = layout(STRUCT, self.rows, Vec::new(), self.columns);
         let footer = Fb::Table(vec![
             (0, self.array_specs),
-            (
-                1,
-                Fb::Vector(LAYOUTS.iter().map(|id| name(id.as_bytes())).collect()),
-            ),
+            (1, self.layout_specs),
             (2, Fb::Records(self.segments.len(), specs)),
         ]);
         let mut spans = Vec::new();

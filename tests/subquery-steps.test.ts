@@ -271,7 +271,7 @@ describe("the nodes of a job's later graphs", () => {
   it("cost one write of the job's record, and only where a graph uses more of them than the first", { timeout: 60_000 }, async () => {
     const writes = async (jobId: string, sql: string) => {
       const { life, Mortal } = mortalCoordinator(jobId);
-      const answer = await inProcessCluster(jobBucket(source), { Coordinator: Mortal }).submit({ ...job(jobId, sql, { format: "json" }), hashReducers: 2 });
+      const answer = await inProcessCluster(jobBucket(source), { Coordinator: Mortal }).submit({ ...job(jobId, sql, { format: "json" }), hashReducers: 2, reducers: "node" });
       assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
       return life.transactions;
     };

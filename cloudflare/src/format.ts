@@ -1,23 +1,20 @@
 /**
- * Numbers as people read them, for the console, its findings and the coordinator's
- * reducer reasons. Pure: no DOM, no runtime imports.
+ * Numbers as people read them, for the console and its findings. Pure: no DOM, no runtime
+ * imports.
  */
 
-function scaled(value: number, base: number, units: readonly string[], digitsBelow: number): string {
-  let n = value;
-  let unit = 0;
-  while (n >= base && unit < units.length - 1) {
-    n /= base;
-    unit++;
-  }
-  return `${n >= digitsBelow || unit === 0 ? Math.round(n) : n.toFixed(1)} ${units[unit]}`;
-}
+const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"] as const;
 
 /** Decimal units (KB = 1000 B), as the console shows data sizes. */
-export const bytes = (value: number): string => scaled(value, 1000, ["B", "KB", "MB", "GB", "TB"], 100);
-
-/** Binary units (KiB = 1024 B), as memory budgets are set. */
-export const binaryBytes = (value: number): string => scaled(value, 1024, ["B", "KiB", "MiB", "GiB", "TiB"], 10);
+export function bytes(value: number): string {
+  let n = value;
+  let unit = 0;
+  while (n >= 1000 && unit < BYTE_UNITS.length - 1) {
+    n /= 1000;
+    unit++;
+  }
+  return `${n >= 100 || unit === 0 ? Math.round(n) : n.toFixed(1)} ${BYTE_UNITS[unit]}`;
+}
 
 export const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)} s`;
 

@@ -4,7 +4,7 @@
  * heartbeats, which every task sends as it makes progress (`node/heartbeat.ts`, and
  * `beatingYield` for work on this coordinator); no telemetry.
  */
-import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { attemptKey } from "../../../src/runtime/execution-graph.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { eventLoopYield } from "../node/program.ts";
 import { updateAttempt } from "./ledger.ts";

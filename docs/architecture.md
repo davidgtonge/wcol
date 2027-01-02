@@ -9,7 +9,7 @@ WCOL runs a SQL query over Parquet in R2 as a graph of tasks spread over Durable
 | Front Worker | `cloudflare/src/worker.ts` | Serves the console, checks the API token, and routes `/jobs` to the shared coordinator, or to a job's own (`job-objects.ts`) |
 | Coordinator | `WcolCoordinator` DO, one job at a time, coordinator Wasm | Reads the source footers, plans the job, runs the graph, finalizes the result and publishes it |
 | Nodes | `WcolNode` DOs, node Wasm | Run scan and reducer tasks. Each job attempt has objects of its own, named `graph:{job}:a{attempt}:s{slot}` |
-| Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill, for large group state |
+| Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill. The coordinator uses them whenever the plan has hash reducers, unless the request says otherwise |
 | R2 | one bucket, bound as `OUTPUT` | Source Parquet, spill runs, async results, Parquet output and manifests |
 
 The node Wasm has no planner, so it stays small. The coordinator Wasm runs every kind of task too: a job of one scan runs there, and the browser downloads no other module. Its planner is compiled for size, as it runs once a query, and in both modules so is the parser of regular expressions, as a scan runs it once. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,960,000 bytes or 750,000 gzipped, or exports a planner symbol.
@@ -51,7 +51,7 @@ Nothing runs between jobs. The coordinator clears its alarm when a job ends, nod
 
 A container of the shared objects is kept for the next job (`node/kept-container.ts`). Once its output has been read, its process replaces itself (`POST /restart`), so no memory, spill or late request of one reducer reaches the next. An alarm stops it after `WCOL_CONTAINER_IDLE_SECONDS`. What the object must know of its container is in its storage, so it may hibernate meanwhile. The container of a job with its own objects is destroyed with its reducer.
 
-A container's object is named `shared:{deploy}:a{attempt}:s{slot}` for jobs on the shared objects. It serves one job at a time, so a later job that comes to it ends what is left there of the one before. Nodes are never shared: each run of Wasm leaves its memory to the isolate until that collects it, and the isolates of reused nodes ran out.
+A container's object is named `shared:{deploy}:a{attempt}:s{slot}` for jobs on the shared objects. It serves one job at a time, so a later job that comes to it ends what is left there of the one before. Nodes are not shared: each attempt has its own. Queries on reused nodes lost attempts on 2027-01-02, before edges waited for a plain call (`reach`), and reuse has not been measured since.
 
 ## Code layout
 

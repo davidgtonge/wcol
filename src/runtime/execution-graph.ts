@@ -31,6 +31,11 @@ type EdgeTransport = (typeof EDGE_TRANSPORTS)[number];
 /** Task wire: a task without run-time work carries this group. */
 const NO_WORK_GROUP = 0xffff_ffff;
 
+/** One name for an attempt of a job, as its work and its objects are kept under. */
+export function attemptKey(jobId: string, attempt: number): string {
+  return `${jobId}#a${attempt}`;
+}
+
 /** A scan's planned queue of units (`coordinator/unit-claims.ts`). */
 export type TaskWork = { readonly group: number; readonly ownUnits: readonly number[] };
 

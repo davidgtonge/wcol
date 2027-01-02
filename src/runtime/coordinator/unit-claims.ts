@@ -16,10 +16,6 @@ import { WcolError } from "../error-class.ts";
 /** Remaining units per task, per work group, per `jobId#aN` attempt. */
 export type WorkQueues = Map<string, Map<number, Map<number, number[]>>>;
 
-export function attemptKey(jobId: string, attempt: number): string {
-  return `${jobId}#a${attempt}`;
-}
-
 /** Queue each task's own units for `attempt`. Tasks without work are not scans that balance. */
 export function registerWork(
   queues: WorkQueues,

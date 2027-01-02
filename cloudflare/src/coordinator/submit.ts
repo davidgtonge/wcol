@@ -20,6 +20,7 @@ import {
   graphOf,
   loadDescriptor,
   loadPrepared,
+  nodeTasks,
   pinSources,
   pinsMatch,
   planPinned,
@@ -262,8 +263,8 @@ async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: numb
 
 /**
  * Plan the job and decide where its reducers run, reading each footer once. `auto` plans
- * with node budgets first; when the estimated group state needs containers it plans again
- * with the container's budget.
+ * with node budgets first; when that plan has hash reducers it plans again with the
+ * container's budget.
  */
 async function planReducers(
   ctx: GraphJobContext,
@@ -274,13 +275,12 @@ async function planReducers(
   const planFor = (choice: ReducerChoice) =>
     planPinned(wasm, ctx.settings, choice.runtime === "container" ? withContainerReducers(request, choice.instance) : request, pinned);
   if (request.reducers.runtime !== "auto") {
-    const reducers = chooseReducers(request.reducers, 0);
+    const reducers = chooseReducers(request.reducers, false);
     return { prepared: await planFor(reducers), reducers };
   }
   const nodePlan = await planPinned(wasm, ctx.settings, request, pinned);
-  const plan = nodePlan.plan;
-  const groupBytes = plan.kind === "json" || plan.kind === "parquet" ? (plan.groupBytes?.bytes ?? 0) : 0;
-  const reducers = chooseReducers(request.reducers, groupBytes);
+  const hashed = nodeTasks(nodePlan.plan).some((task) => task.kind === "reducer");
+  const reducers = chooseReducers(request.reducers, hashed);
   return { prepared: reducers.runtime === "container" ? await planFor(reducers) : nodePlan, reducers };
 }
 

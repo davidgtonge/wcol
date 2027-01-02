@@ -110,7 +110,7 @@ Next: [the Cloudflare API](job-api.md), and [writing Parquet](transform.md).
 |---|---|
 | The Worker `wcol-coordinator` | Answers requests, plans each query and puts its answer together. One Durable Object does this for queries that come one after another |
 | The Worker `wcol-node` | Reads files and groups rows, in Durable Objects that each job starts |
-| The container app `wcol-reducer`, and its image | Groups rows for queries whose groups do not fit in Durable Objects |
+| The container app `wcol-reducer`, and its image | Groups rows for queries with more than a few groups |
 | `_jobs/` and `_models/` in your bucket | The records and results of jobs, and trained models |
 
 ## What it costs
@@ -120,7 +120,7 @@ WCOL is free, and Cloudflare bills you for what it uses. These are the kinds of 
 - [Workers](https://developers.cloudflare.com/workers/platform/pricing/): the monthly plan, requests and CPU time, and the logs and traces, which are on for every request.
 - [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/): requests, the time they run, and a little storage for each job.
 - [R2](https://developers.cloudflare.com/r2/pricing/): the files you keep, and each read and write. A query reads a file in many parts, and each part is a read.
-- [Containers](https://developers.cloudflare.com/containers/pricing/): memory, CPU and disk while a large query uses them.
+- [Containers](https://developers.cloudflare.com/containers/pricing/): memory, CPU and disk while a query uses them, and memory and disk while they wait for the next one.
 
 <a id="after-a-query"></a>
 

@@ -16,7 +16,7 @@ import { DurableObject } from "cloudflare:workers";
 import { errorClassOfCode, errorReceipt, WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import { DEFAULT_CONTAINER_INSTANCE, type ContainerInstance } from "./containers.ts";
 import { coloOnce } from "../colo.ts";
-import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { attemptKey } from "../../../src/runtime/execution-graph.ts";
 import { isSharedJob } from "../job-id.ts";
 import { wholeSetting } from "../setting.ts";
 import { KeptContainer } from "./kept-container.ts";

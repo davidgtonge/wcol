@@ -361,12 +361,12 @@ Expressions a query groups or aggregates by, such as Q35's `ClientIP - 1`, Q42's
 
 Known gaps:
 
-- On Cloudflare, the deployed build is still `f28ebf9` (2026-12-16), from when `main` ran 39 of the queries. 37 of them ran there ([below](#on-cloudflare)). Q9 and Q17 failed: for a JSON answer, the coordinator's finaliser took at most 8 MiB of groups from all the reducers together, and theirs sent more. `main` has since raised that budget to 1 MiB per reducer, and 8 MiB at least (`src/runtime/coordinator/task-errors.ts`), and runs Q21, Q22, Q28 and Q39 as well. None of that has been deployed or run on Cloudflare yet.
+- On Cloudflare, the runs below are of `f28ebf9` (2026-12-16), from when `main` ran 39 of the queries. 37 of them ran there ([below](#on-cloudflare)). Q9 and Q17 failed: for a JSON answer, the coordinator's finaliser took at most 8 MiB of groups from all the reducers together, and theirs sent more. `main` has since raised that budget to 1 MiB per reducer, and 8 MiB at least (`src/runtime/coordinator/task-errors.ts`), and runs Q21, Q22, Q28 and Q39 as well. None of that has been deployed or run on Cloudflare yet.
 - At 2 GiB on 16 cores, `a2a62a3` refused Q24 to Q26 before starting, because their scans' floors exceeded the budget. `fb9ece7` has since cut those floors, but they have not been rerun at 2 GiB on full hits. They run at 8 GiB, and at 12 GiB on CI.
 
 ## On Cloudflare
 
-The runs in this section are older than CI's, from 2026-12-14 and 2026-12-16. The build deployed is still `f28ebf9`, from 2026-12-16. `main` has not been deployed since, and none of these runs has been repeated on it.
+The runs in this section are older than CI's, from 2026-12-14 and 2026-12-16, and are of the builds named beside them. Later builds have been deployed since.
 
 ### Against Athena
 
@@ -438,7 +438,7 @@ Seconds. "Server-side" is the warm build's hot time from the job's record, which
 
 ### Reducers on Durable Objects alone
 
-Above, the planner sends large group states to containers. These runs, on 2026-12-14, show the same queries' reducers on Durable Objects alone, each within its 128 MB isolate, spilling to R2. Each job ran 32 scan Durable Objects, and every answer matched DuckDB's. Times are what the client saw, and every job started fresh objects. The runs are in [docs/results/cloudflare-hosted.csv](results/cloudflare-hosted.csv).
+Above, the planner sent large group states to containers. These runs, on 2026-12-14, show the same queries' reducers on Durable Objects alone, each within its 128 MB isolate, spilling to R2. Each job ran 32 scan Durable Objects, and every answer matched DuckDB's. Times are what the client saw, and every job started fresh objects. The runs are in [docs/results/cloudflare-hosted.csv](results/cloudflare-hosted.csv).
 
 | Query | 128 reducer Durable Objects, two runs | 64 reducer containers (`basic`) |
 |---|--:|--:|

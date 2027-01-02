@@ -17,7 +17,6 @@ import {
   RENEW_MS,
 } from "../cloudflare/src/coordinator/record.ts";
 import { noteBeat, startRenewal, type StallWatch, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
-import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
 import { writeAttemptTiming } from "../cloudflare/src/coordinator/attempt-timing.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
@@ -26,7 +25,7 @@ import { nodesReached, rememberSlots } from "../cloudflare/src/coordinator/slots
 import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { timedRecord } from "../scripts/harness.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
+import { attemptKey, COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
 import { createStageTimeline } from "../src/runtime/coordinator/stage-timeline.ts";
 import { sinkTaskIds } from "../src/runtime/coordinator/job-replay.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";

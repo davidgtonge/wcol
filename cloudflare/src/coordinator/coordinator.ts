@@ -13,7 +13,8 @@ import { jobSettings } from "./settings.ts";
 import { noteBeat } from "./renewal.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { createCoordinatorWasm, objectWasm } from "../wasm.ts";
-import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { attemptKey } from "../../../src/runtime/execution-graph.ts";
+import { nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 
 /** What the object is bound to, as deployed: its configuration may leave the bucket out. */
 export type ShardCoordinatorEnv = Omit<GraphJobEnv, keyof R2Env> & Partial<R2Env>;

@@ -1,4 +1,4 @@
-use wcol_vortex::{Chunk, Dictionary, Span};
+use wcol_vortex::{Chunk, Dictionary, PType, Span, Type};
 
 use super::*;
 
@@ -9,6 +9,7 @@ fn column(id: u32, chunks: &[(u64, u32)]) -> Column {
         id,
         name: format!("c{id}"),
         ty: Type::Number(PType::I32),
+        logical: Logical::None,
         nullable: false,
         chunks: (chunks.iter())
             .map(|&(rows, len)| Chunk {

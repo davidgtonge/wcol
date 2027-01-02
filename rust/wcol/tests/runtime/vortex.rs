@@ -207,6 +207,112 @@ fn floats_answer_as_over_parquet() {
     }
 }
 
+/// Dates, times, timestamps of each unit and decimals, as their values print too.
+#[test]
+fn dates_times_and_decimals_answer_as_over_parquet() {
+    let names = table_answer(
+        &fixture("dates.vortex"),
+        "SELECT * FROM t LIMIT 1",
+        &untyped(1),
+    );
+    let answer: serde_json::Value = serde_json::from_str(&names.unwrap()).unwrap();
+    let columns = answer["columns"].as_array().unwrap();
+    assert!(columns.len() > 60, "{}", columns.len());
+    for column in columns {
+        let of = column.as_str().or(column["name"].as_str()).unwrap();
+        for sql in [
+            format!("SELECT {of}, COUNT(*) FROM t GROUP BY {of} ORDER BY 2 DESC, 1 LIMIT 300"),
+            format!("SELECT COUNT({of}), COUNT(DISTINCT {of}), MIN({of}), MAX({of}) FROM t"),
+        ] {
+            assert_same("dates", &sql, &untyped(2));
+        }
+    }
+    for sql in [
+        "SELECT EXTRACT(year FROM at_us), COUNT(*) FROM t GROUP BY 1 ORDER BY 1",
+        "SELECT date_trunc('month', at_ns_whole), COUNT(*) FROM t GROUP BY 1 ORDER BY 1 LIMIT 50",
+        "SELECT SUM(decimal_9_2), AVG(decimal_18_4), SUM(decimal_4_2 * decimal_9_2) FROM t",
+        "SELECT SUM(decimal_12_0_nulls) FROM t WHERE decimal_4_2_nulls > 12.5",
+        "SELECT COUNT(*) FROM t WHERE date < DATE '1970-01-01' \
+         AND at_ms_whole >= TIMESTAMP '1999-12-31 23:00:00'",
+        "SELECT COUNT(*) FROM t WHERE at_s > TIMESTAMP '1970-01-01' OR at_us_nulls IS NULL",
+        "SELECT date, decimal_4_2, zoned FROM t WHERE time_us > '12:00:00' \
+         ORDER BY zoned LIMIT 20",
+    ] {
+        assert_same("dates", sql, &untyped(4));
+    }
+}
+
+/// Filters of `spans`, whose zones hold values apart from each other's, by literals about their
+/// ends.
+#[test]
+fn filters_over_zones_of_dates_and_decimals_answer_as_over_parquet() {
+    for (column, literals) in [
+        (
+            "day",
+            [
+                "DATE '1965-11-23'",
+                "DATE '1971-05-16'",
+                "DATE '1971-05-20'",
+                "DATE '2000-01-01'",
+            ],
+        ),
+        (
+            "time",
+            [
+                "'00:00:00'",
+                "'02:46:40.000003'",
+                "'05:33:20'",
+                "'23:00:00'",
+            ],
+        ),
+        (
+            "at",
+            [
+                "TIMESTAMP '1966-10-31 14:13:20'",
+                "TIMESTAMP '1970-01-01 00:00:03.000004'",
+                "TIMESTAMP '1973-03-03 09:46:40'",
+                "TIMESTAMP '1973-03-03 09:46:47.000007'",
+            ],
+        ),
+        (
+            "whole",
+            [
+                "TIMESTAMP '1966-10-31 14:13:22'",
+                "TIMESTAMP '1970-01-01'",
+                "TIMESTAMP '1973-03-03 09:46:45'",
+                "TIMESTAMP '1976-05-03 19:33:21'",
+            ],
+        ),
+        ("price", ["-15", "-5.0", "5.03", "15.07"]),
+        (
+            "amount",
+            [
+                "-1000000000000",
+                "0.04",
+                "1000000000000.02",
+                "2000000000000.07",
+            ],
+        ),
+    ] {
+        for literal in literals {
+            for op in ["=", "<>", "<", "<=", ">", ">="] {
+                let sql = format!(
+                    "SELECT COUNT(*), SUM(id), MAX({column}) FROM t WHERE {column} {op} {literal}"
+                );
+                assert_same("spans", &sql, &untyped(1));
+            }
+        }
+        let [first, second, ..] = literals;
+        let sql =
+            format!("SELECT COUNT(*) FROM t WHERE {column} IN ({first}, {second}) OR id = 9000");
+        let little = FileRun {
+            budget: Some(32 << 20),
+            ..untyped(2)
+        };
+        assert_same("spans", &sql, &little);
+    }
+}
+
 #[test]
 fn a_vortex_table_joins_a_parquet_one() {
     let tables = |left: &str, right: &str| {
@@ -292,7 +398,11 @@ fn a_column_of_a_type_not_read_is_refused_where_it_is_used() {
             "unsigned 64-bit integers",
         ),
         ("SELECT id FROM t WHERE half > 1", "half", "16-bit floats"),
-        ("SELECT SUM(wide) FROM t", "wide", "the decimal type"),
+        (
+            "SELECT SUM(wide) FROM t",
+            "wide",
+            "decimals of 38 digits, 2 of them after the point,",
+        ),
     ] {
         let why = table_answer(&fixture("mixed.vortex"), sql, &untyped(1)).unwrap_err();
         assert_eq!(why.class(), ErrorClass::Refused, "{sql}: {why}");

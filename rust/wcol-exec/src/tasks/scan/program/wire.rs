@@ -151,6 +151,10 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
             push_var(out, u64::from(row - next));
             next = row + 1;
         });
+        push_var_list(out, &group.constants, |(column, value), out| {
+            push_var(out, u64::from(*column));
+            push_option(out, value.as_deref(), push_bytes);
+        });
     });
 }
 
@@ -186,6 +190,13 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
                     row.ok_or(Malformed::Invalid("a deleted row past 32 bits"))
                 })?
             },
+            constants: cur
+                .var_list(|cur| {
+                    let column = cur.var_u32()?;
+                    let value = cur.option("constant's flag", |cur| Ok(cur.bytes()?.into()))?;
+                    Ok((column, value))
+                })?
+                .into(),
         })
     })?;
     Ok(RowGroups { groups, scan })

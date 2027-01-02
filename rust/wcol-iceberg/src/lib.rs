@@ -27,7 +27,7 @@ mod vector;
 pub use manifest::{
     manifests, Content, DataFile, DeleteFile, Deletes, Listed, Manifest, TableFiles,
 };
-pub use partition::{range_bytes, Bounds, Ranges};
+pub use partition::{constant_bytes, range_bytes, Bounds, Constant, Constants, Ranges};
 pub use room::{json_bytes, Room};
 pub use table::{columns, Column, ColumnType, Table};
 pub use vector::{bitmap_rows, vector_rows};

@@ -95,7 +95,8 @@ fn read<'a>(source: &Source<'a>, alias: Option<Ident<'a>>) -> Joined<'a> {
     }
 }
 
-fn beside<'a>(left: Joined<'a>, right: Joined<'a>) -> Joined<'a> {
+/// `left` and `right`, comma-joined.
+pub(super) fn beside<'a>(left: Joined<'a>, right: Joined<'a>) -> Joined<'a> {
     let join = Join {
         kind: JoinKind::Inner,
         left,

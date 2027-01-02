@@ -51,7 +51,7 @@ use crate::plan::query_dispatch::{
 use crate::plan::result::check_exported;
 use crate::plan::sources::{SourceTable, Sources};
 #[cfg(feature = "native")]
-use crate::plan::sql_parser::{self, result_types, ResultType};
+use crate::plan::sql_parser::{result_types, ResultType};
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 pub use crate::plan::subquery::Gave;
 use crate::plan::subquery::{answer_subqueries, Answered};
@@ -176,17 +176,17 @@ pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
 pub struct Savings {
     /// The most tasks in each stage of the graph but its scans. A count that the job fixes stays.
     pub most_tasks: Option<u32>,
-    pub sets: Sets,
+    pub extras: Extras,
 }
 
-/// The sets that a job's joins imply ([`implies_sets`]), which steps find and scans test for.
-/// Those steps are among the job's, and which of them run is known only by planning with the sets,
-/// so each of its graphs is planned with the same.
+/// The steps that only make a job faster ([`has_extras`]): those that find the sets its joins
+/// imply, read the tables its scans look up, and group rows before a join. Which of them run is
+/// known only by planning with them, so each of a job's graphs is planned with the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Sets {
-    /// Those that repay their steps.
+pub enum Extras {
+    /// Those that repay their graphs.
     #[default]
-    Implied,
+    Planned,
     LeftOut,
 }
 
@@ -199,18 +199,18 @@ pub fn plan_next_within(
     json_at_root(plan_graph(host, steps, savings)?, host.job.hints.host)
 }
 
-/// Whether the job `host` asks for has steps for sets that its joins imply.
+/// Whether the job `host` asks for has steps that it can be planned without.
 #[cfg(feature = "native")]
-pub fn implies_sets(host: &PlanRequest) -> WcolResult<bool> {
+pub fn has_extras(host: &PlanRequest) -> WcolResult<bool> {
     let job = &host.job;
     let (JobRequest::Json { sql, .. } | JobRequest::Parquet { sql: Some(sql), .. }) = &job.request
     else {
         return Ok(false);
     };
     let sources = job_tables(host)?;
-    let (shapes, names) = (sources.shapes(), Names::default());
-    let written = parse_arranged(job.written(sql), &shapes, &names, job.hints.graph_rows)?;
-    Ok(sql_parser::implies_sets(&written))
+    let (shapes, names) = (sources.shapes(), [Names::default(), Names::default()]);
+    let arranged = |names, graph_rows| parse_arranged(job.written(sql), &shapes, names, graph_rows);
+    Ok(arranged(&names[0], job.hints.graph_rows)? != arranged(&names[1], None)?)
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
@@ -303,7 +303,7 @@ fn plan_graph(host: &PlanRequest, steps: &[Gave<'_>], savings: Savings) -> WcolR
     if let Some(tasks) = savings.most_tasks {
         config.at_most(tasks);
     }
-    if savings.sets == Sets::LeftOut {
+    if savings.extras == Extras::LeftOut {
         config.graph_rows = None;
     }
     match &job.request {

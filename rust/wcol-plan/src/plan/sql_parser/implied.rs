@@ -186,12 +186,6 @@ pub fn implied_most(query: &Written<'_>, id: usize) -> Option<MostValues> {
     most_of(query, &|set| set.id == id)
 }
 
-/// Whether `query` tests for a set that a join implies.
-#[cfg(feature = "native")]
-pub fn implies_sets(query: &Written<'_>) -> bool {
-    most_of(query, &|_| true).is_some()
-}
-
 /// [`Subquery::most`] of the first set in `query` that a join implies and that is one `of` those.
 fn most_of(query: &Written<'_>, of: &impl Fn(&Subquery<'_>) -> bool) -> Option<MostValues> {
     fn within(expr: &Expr<'_>, of: &impl Fn(&Subquery<'_>) -> bool) -> Option<MostValues> {

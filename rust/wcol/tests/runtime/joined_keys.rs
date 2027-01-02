@@ -198,3 +198,66 @@ fn answers_are_the_joins(at: usize, least: i64, step: i64, repeated: bool) {
         }
     }
 }
+
+/// Each of `big`'s keys comes eight times, so a grouped join's rows are grouped by it first
+/// (`plan/sql_parser/group_first.rs`): as many of `small`'s rows as have a key meet its group, and
+/// the rows of no key, or of one that the other side lacks, none.
+#[test]
+fn groups_made_before_a_join_add_up_to_those_of_its_rows() {
+    const BIG_KEYS: i64 = KEYS / 4;
+    let value = |row: i64| (row * 31 % 2_001) - 1_000;
+    let key = |row: i64, of: i64| (row % 50 != 7).then_some(row * 7_919 % of);
+    let big: Rows = (0..BIG_ROWS)
+        .map(|row| (key(row, BIG_KEYS), value(row)))
+        .collect();
+    // From the middle of `big`'s keys on, and some of them twice.
+    let least = BIG_KEYS / 2;
+    let small = (0..KEYS)
+        .chain(0..1_000)
+        .map(|row| (key(row, KEYS).map(|key| key + least), row % 10));
+    let small: Rows = small.collect();
+    let [big_path, small_path] =
+        ["big", "small"].map(|name| TempPath::new(&format!("grouped-{name}.parquet")));
+    write(&big_path, &big);
+    write(&small_path, &small);
+    let named = |name, path: &TempPath| Table::new(name, vec![path.to_path_buf()]);
+    let tables = vec![named("big", &big_path), named("small", &small_path)];
+    let tables = Arc::new(Tables::open(tables).unwrap());
+
+    let mut of_key = BTreeMap::<i64, Vec<i64>>::new();
+    for (key, value) in &big {
+        of_key.entry(key.unwrap_or(-1)).or_default().push(*value);
+    }
+    for join in ["JOIN", "LEFT JOIN"] {
+        let mut groups = BTreeMap::<i64, Vec<i64>>::new();
+        for (key, group) in &small {
+            let found = key.and_then(|key| of_key.get(&key));
+            if found.is_some() || join == "LEFT JOIN" {
+                let values = &mut groups.entry(*group).or_default();
+                values.extend(found.into_iter().flatten());
+            }
+        }
+        let rows = groups.iter().map(|(group, values)| {
+            serde_json::json!([
+                group,
+                values.len(),
+                values.iter().sum::<i64>(),
+                values.iter().min(),
+                values.iter().max(),
+            ])
+        });
+        let expected = serde_json::Value::Array(rows.collect());
+        let sql = format!(
+            "SELECT small.v, COUNT(big.v), SUM(big.v), MIN(big.v), MAX(big.v) \
+             FROM small {join} big ON small.k = big.k GROUP BY small.v ORDER BY small.v"
+        );
+        for memory in [1 << 30, 48 << 20] {
+            let limits = Limits::new(THREADS as u32, memory);
+            let query = Query::new(Arc::clone(&tables), &*sql, limits);
+            let ran = query.json(0, Executor::Threads(Threads::new(THREADS)));
+            let ran = ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let answer: serde_json::Value = serde_json::from_str(&ran.json).unwrap();
+            assert_eq!(answer["rows"], expected, "{sql}, {memory} bytes");
+        }
+    }
+}

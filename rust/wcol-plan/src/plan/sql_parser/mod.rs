@@ -21,6 +21,7 @@ mod exists;
 mod fold;
 mod functions;
 mod fuse;
+mod group_first;
 mod grouping_sets;
 mod implied;
 mod in_schema;
@@ -62,8 +63,6 @@ use clock::reads_clock;
 pub(crate) use clock::set_clock;
 pub use clock::JobTime;
 pub use functions::Function;
-#[cfg(feature = "native")]
-pub use implied::implies_sets;
 pub use implied::{implied_most, left_out};
 pub use in_schema::at_home;
 use in_schema::{is_end_of, is_with_schema, own_name, visit_tables, with_schema};

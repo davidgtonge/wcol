@@ -21,8 +21,8 @@ use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{
-    implies_sets, plan_next, plan_next_within, Gave, JobPlan, JsonGraph, Made, ParquetGraph,
-    PlanRequest, Savings, Sets, Stage,
+    has_extras, plan_next, plan_next_within, Extras, Gave, JobPlan, JsonGraph, Made, ParquetGraph,
+    PlanRequest, Savings, Stage,
 };
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
@@ -378,8 +378,8 @@ pub(crate) struct Steps {
 /// planned. Each graph, the last too, is one that `check` finds room for beside the bytes the steps
 /// hold, if one of fewer tasks has it ([`fewer`]).
 ///
-/// The sets that joins imply take memory, and spare only time: a job refused with them runs again
-/// from its start without.
+/// The steps that only spare time take memory: a job refused with them runs again from its start
+/// without.
 pub(crate) fn run_steps(
     request: &PlanRequest,
     job: &JobPlan,
@@ -387,27 +387,27 @@ pub(crate) fn run_steps(
     check: impl Fn(&JobPlan, u64) -> Option<Checked>,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Steps> {
-    let mut run = |job, sets| {
+    let mut run = |job, extras| {
         let plan =
-            |steps: &[Gave<'_>], most_tasks| plan(request, steps, Savings { most_tasks, sets });
+            |steps: &[Gave<'_>], most_tasks| plan(request, steps, Savings { most_tasks, extras });
         run_each(job, plan, &check, &mut run_graph)
     };
-    let ran = run(job, Sets::Implied);
+    let ran = run(job, Extras::Planned);
     let refused = match &ran {
         Ok(steps) => !steps.runs,
         Err(why) => why.class() == ErrorClass::Refused,
     };
-    if !refused || !implies_sets(request)? {
+    if !refused || !has_extras(request)? {
         return ran;
     }
     drop(ran);
-    let sets = Sets::LeftOut;
+    let extras = Extras::LeftOut;
     let savings = Savings {
-        sets,
+        extras,
         ..Savings::default()
     };
     let job = plan(request, &[], savings)?;
-    let mut steps = run(&job, sets)?;
+    let mut steps = run(&job, extras)?;
     steps.last.get_or_insert(job);
     Ok(steps)
 }
@@ -824,7 +824,7 @@ mod tests {
         assert!((sets.iter()).all(|set| Arc::ptr_eq(&set.words, &sets[0].words)));
 
         let no_sets = Savings {
-            sets: Sets::LeftOut,
+            extras: Extras::LeftOut,
             ..Savings::default()
         };
         let least = plan_next_within(&request, &[], no_sets).unwrap();

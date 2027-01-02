@@ -8,7 +8,7 @@ import { after, test } from 'node:test';
 import { connect } from '../index.js';
 import { addon } from '../native.js';
 import { HITS, TINY } from './files.js';
-import { parquetFiles } from './process.js';
+import { collect, parquetFiles } from './process.js';
 import { noted, together } from './runs.js';
 
 const COUNT = 'SELECT COUNT(*) AS n FROM t';
@@ -119,6 +119,43 @@ test('a place given back just as a query that waits is aborted is not lost', asy
   gone.abort(reason);
   await Promise.all([failed, aborted]);
   assert.deepEqual(await db.query(COUNT, { signal: AbortSignal.timeout(10_000) }).all(), [{ n: 8 }]);
+  await db.close();
+});
+
+test('a query aborted just as it gets its place gives it back', async (t) => {
+  const refused = new Error('no thread');
+  const gone = new AbortController();
+  // The place goes to the query that waits as soon as this has thrown, and the abort comes before
+  // that query goes on.
+  const refuse = () => {
+    queueMicrotask(() => gone.abort(reason));
+    throw refused;
+  };
+  t.mock.method(addon, 'start', refuse, { times: 1 });
+  const db = connect({ t: TINY });
+  const failed = assert.rejects(db.query(COUNT).all(), refused);
+  const aborted = assert.rejects(db.query(COUNT, { signal: gone.signal }).all(), reason);
+  await Promise.all([failed, aborted]);
+  assert.deepEqual(await db.query(COUNT, { signal: AbortSignal.timeout(10_000) }).all(), [{ n: 8 }]);
+  await db.close();
+});
+
+test('nothing is kept of a query that was aborted while it waited', async () => {
+  const db = connect({ t: HITS });
+  const running = await started(db, LONG);
+  const aborted = async () => {
+    const gone = new AbortController();
+    const never = assert.rejects(db.query(COUNT, { signal: gone.signal }).all(), reason);
+    gone.abort(reason);
+    await never;
+    return new WeakRef(gone.signal);
+  };
+  const signals = await Promise.all(Array.from({ length: 1000 }, aborted));
+  const next = db.query(COUNT).all();
+  await collect();
+  assert.equal(signals.filter((signal) => signal.deref()).length, 0);
+  await running.return();
+  assert.deepEqual(await next, [{ n: 500_000 }]);
   await db.close();
 });
 

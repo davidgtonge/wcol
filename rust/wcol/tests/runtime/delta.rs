@@ -3,7 +3,7 @@
 //! `tests/fixtures/delta` has tables that Spark wrote.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -47,17 +47,7 @@ impl Folder {
             "{}-{name}",
             COPIES.fetch_add(1, Ordering::Relaxed)
         ));
-        let from = PathBuf::from(WRITTEN).join(name).join("delta");
-        for (from, to) in [
-            (from.clone(), copy.0.clone()),
-            (from.join("_delta_log"), copy.0.join("_delta_log")),
-        ] {
-            for file in fs::read_dir(from).unwrap().map(Result::unwrap) {
-                if file.file_type().unwrap().is_file() {
-                    fs::copy(file.path(), to.join(file.file_name())).unwrap();
-                }
-            }
-        }
+        copy_within(&PathBuf::from(WRITTEN).join(name).join("delta"), &copy.0);
         copy
     }
 
@@ -106,6 +96,18 @@ impl Drop for Folder {
     }
 }
 
+/// Copy what is in the folder `from`, a partition's folders included, to the folder `to`.
+fn copy_within(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(entry.file_name());
+        match entry.file_type().unwrap().is_dir() {
+            true => copy_within(&entry.path(), &to),
+            false => drop(fs::copy(entry.path(), to).unwrap()),
+        }
+    }
+}
+
 fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
     let tables = Arc::new(Tables::open(tables)?);
     Ok(Query::new(tables, sql, Limits::new(2, 1 << 30)))
@@ -137,6 +139,13 @@ fn metadata(fields: &[Value], partitions: &[&str], mode: &str) -> Value {
 
 fn add(path: &str) -> Value {
     json!({"add": {"path": path, "partitionValues": {}, "size": 1, "dataChange": true}})
+}
+
+/// [`add`] of a file of the partition `values`.
+fn add_of(path: &str, values: Value) -> Value {
+    let mut add = add(path);
+    add["add"]["partitionValues"] = values;
+    add
 }
 
 fn remove(path: &str) -> Value {
@@ -228,6 +237,148 @@ fn a_table_answers_as_the_rows_its_log_says_it_has() {
     assert_eq!(count["rows"], json!([[68]]));
 }
 
+/// A table of `people` partitioned by city and by half, a number, whose files have neither.
+fn by_city(name: &str) -> (Folder, Vec<Value>) {
+    let folder = Folder::new(name);
+    let mut actions = vec![
+        protocol(),
+        metadata(
+            &[
+                field("id", "long"),
+                field("name", "string"),
+                field("city", "string"),
+                field("half", "integer"),
+            ],
+            &["city", "half"],
+            "none",
+        ),
+    ];
+    let cities = of_people("SELECT DISTINCT city FROM people ORDER BY city");
+    for (at, city) in cities.iter().enumerate() {
+        let of = match city[0].as_str() {
+            Some(city) => format!("city = '{city}'"),
+            None => "city IS NULL".to_string(),
+        };
+        for (half, ids) in [(1, "id < 20"), (2, "id >= 20")] {
+            let file = format!("{at}-{half}.parquet");
+            let sql = format!("SELECT id, name FROM people WHERE {of} AND {ids} ORDER BY id");
+            folder.file(&file, &sql);
+            let values = json!({"city": city[0], "half": half.to_string()});
+            actions.push(add_of(&file, values));
+        }
+    }
+    (folder, actions)
+}
+
+/// The rows of a query of `people`.
+fn of_people(sql: &str) -> Vec<Value> {
+    let ran = json_of(vec![Table::new("people", vec![PEOPLE.into()])], sql).unwrap();
+    ran["rows"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_column_that_files_leave_to_their_partitions_is_a_constant_in_each() {
+    let (folder, mut actions) = by_city("partitioned");
+    // One more, of the partition without a city, six of whose rows are deleted.
+    folder.file(
+        "more.parquet",
+        &format!("SELECT {LATER} AS id, name FROM people ORDER BY people.id"),
+    );
+    let more = add_of("more.parquet", json!({"city": "", "half": "3"}));
+    actions.push(with_vector(more, "i", IN_LOG, None));
+    folder.commit(0, &actions);
+
+    let whole = Folder::new("partitioned-alone");
+    whole.file(
+        "rows.parquet",
+        "SELECT id, name, city, CASE WHEN id < 20 THEN 1 WHEN id >= 20 THEN 2 END AS half \
+         FROM people",
+    );
+    whole.file(
+        "more.parquet",
+        &format!(
+            "SELECT {LATER} AS id, name, CASE WHEN id < 0 THEN city END AS city, \
+             CASE WHEN id >= 0 THEN 3 END AS half \
+             FROM people WHERE id NOT IN (3, 4, 7, 11, 18, 29)"
+        ),
+    );
+    let alone = ["rows.parquet", "more.parquet"].map(|name| whole.0.join(name));
+    for sql in [
+        "SELECT * FROM t ORDER BY id",
+        "SELECT COUNT(*), COUNT(city), COUNT(half), SUM(half), AVG(half) FROM t",
+        "SELECT MIN(city), MAX(city), MIN(half), MAX(half), COUNT(DISTINCT city) FROM t",
+        "SELECT MIN(half), MAX(half) FROM t",
+        "SELECT city, COUNT(*) AS n, MAX(name) FROM t GROUP BY city ORDER BY city",
+        "SELECT city, half, SUM(id) FROM t GROUP BY city, half ORDER BY city, half",
+        "SELECT half + 1 AS next, COUNT(*) FROM t GROUP BY next ORDER BY next",
+        "SELECT id, city FROM t WHERE city = 'Oslo' ORDER BY id",
+        "SELECT COUNT(*) FROM t WHERE city <> 'Oslo'",
+        "SELECT COUNT(*) FROM t WHERE city = 'Nowhere'",
+        "SELECT COUNT(*), SUM(id) FROM t WHERE city IS NULL",
+        "SELECT COUNT(*), SUM(id) FROM t WHERE city IS NOT NULL AND half = 2",
+        "SELECT COUNT(*) FROM t WHERE city LIKE '%o%' OR half > 1",
+        "SELECT id, city FROM t WHERE city IN ('Lima', 'Rome') AND id > 5 ORDER BY id",
+        "SELECT id, half, city FROM t ORDER BY city DESC, half DESC, id LIMIT 9",
+        "SELECT t.city, COUNT(*) AS n FROM t JOIN people AS p ON t.city = p.city \
+         GROUP BY t.city ORDER BY t.city",
+        "SELECT t.id, t.half, p.day FROM t JOIN people AS p ON t.half = p.id ORDER BY t.id",
+    ] {
+        let of = |files: &[PathBuf]| {
+            let people = Table::new("people", vec![PEOPLE.into()]);
+            let ran = json_of(vec![Table::new("t", files.to_vec()), people], sql);
+            ran.unwrap_or_else(|why| panic!("{sql}: {why}"))
+        };
+        assert_eq!(of(std::slice::from_ref(&folder.0)), of(&alone), "{sql}");
+    }
+}
+
+/// Overwrite the pages of a Parquet file and leave its footer.
+fn spoil(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    let end = bytes.len() - 8;
+    let footer = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap()) as usize;
+    bytes[4..end - footer].fill(0xff);
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn a_file_that_a_filter_on_its_partition_rules_out_is_not_read() {
+    let (folder, actions) = by_city("ruled-out");
+    folder.commit(0, &actions);
+    for action in &actions[2..] {
+        let add = &action["add"];
+        if add["partitionValues"] != json!({"city": "Oslo", "half": "2"}) {
+            spoil(&folder.0.join(add["path"].as_str().unwrap()));
+        }
+    }
+    let those = "FROM people WHERE city = 'Oslo' AND id >= 20";
+    let sum = of_people(&format!("SELECT SUM(id), COUNT(name) {those}"));
+    let read = folder.json("SELECT SUM(id), COUNT(name) FROM t WHERE city = 'Oslo' AND half > 1");
+    assert_eq!(read.unwrap()["rows"], json!(sum));
+    assert!(folder.json("SELECT SUM(id), COUNT(name) FROM t").is_err());
+    // What the footers and the log say is enough for these.
+    let read = folder
+        .json("SELECT COUNT(*), MIN(half), MAX(half) FROM t")
+        .unwrap();
+    let count = of_people("SELECT COUNT(*) FROM people WHERE id IS NOT NULL");
+    assert_eq!(read["rows"], json!([[count[0][0], 1, 2]]));
+}
+
+/// The log's value is the one to read, by Delta's protocol.
+#[test]
+fn a_partitions_value_is_read_in_place_of_the_files_own() {
+    let folder = Folder::new("both");
+    folder.file(
+        "a.parquet",
+        "SELECT id, 'of the file' AS city FROM people WHERE id < 2",
+    );
+    let fields = [field("id", "long"), field("city", "string")];
+    let add = add_of("a.parquet", json!({"city": "Oslo"}));
+    folder.commit(0, &[protocol(), metadata(&fields, &["city"], "none"), add]);
+    let all = folder.json("SELECT * FROM t ORDER BY id").unwrap();
+    assert_eq!(all["rows"], json!([[0, "Oslo"], [1, "Oslo"]]));
+}
+
 #[test]
 fn a_mapped_column_has_the_name_that_the_table_gives_it() {
     let folder = Folder::new("mapped");
@@ -287,13 +438,11 @@ fn a_table_that_cannot_be_read_whole_is_refused() {
     };
     let named = |why: &str| why.starts_with(&folder.0.display().to_string());
 
-    // The file does not have the column, whose value is in the log alone.
-    let mut partitioned = add("a.parquet");
-    partitioned["add"]["partitionValues"] = json!({"city": "Oslo"});
-    first(&["city"], &[partitioned]);
+    // A partition that is no value of its column's type.
+    first(&["id"], &[add_of("a.parquet", json!({"id": "one"}))]);
     let (class, why) = folder.why();
-    assert_eq!(class, ErrorClass::Refused);
-    assert!(named(&why) && why.contains("column city"), "{why}");
+    assert_eq!(class, ErrorClass::BadInput);
+    assert!(named(&why) && why.contains("column id"), "{why}");
 
     first(&[], &[add("../a.parquet")]);
     assert!(matches!(folder.why(), (ErrorClass::Refused, _)));
@@ -326,11 +475,14 @@ fn a_table_that_cannot_be_read_whole_is_refused() {
 const WRITTEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/delta");
 
 /// The tables that Spark wrote and WCOL reads whole, each with how many rows it has.
-const READ: [(&str, usize); 8] = [
+const READ: [(&str, usize); 11] = [
     ("basic-with-inserts-deletes-checkpoint", 41),
     ("basic-with-inserts-merge", 140),
     ("basic-with-inserts-updates", 100),
     ("data-reader-primitives", 11),
+    ("data-reader-timestamp_ntz", 9),
+    ("dv-partitioned-with-checkpoint", 35),
+    ("dv-with-columnmapping", 35),
     ("log-replay-dv-key-cases", 47),
     ("log-replay-special-characters", 0),
     ("multi-part-checkpoint", 31),
@@ -338,13 +490,9 @@ const READ: [(&str, usize); 8] = [
 ];
 
 /// The others, each with what its refusal names.
-const NOT_READ: [(&str, &str); 8] = [
-    ("data-reader-partition-values", "leaves to its partition"),
-    ("data-reader-timestamp_ntz", "leaves to its partition"),
-    ("dv-partitioned-with-checkpoint", "leaves to its partition"),
-    ("dv-with-columnmapping", "leaves to its partition"),
-    ("kernel-timestamp-int96", "leaves to its partition"),
+const NOT_READ: [(&str, &str); 4] = [
     // Their timestamps are INT96.
+    ("kernel-timestamp-int96", "column time"),
     ("table-with-columnmapping-mode-id", "column TimestampType"),
     ("table-with-columnmapping-mode-name", "column TimestampType"),
     ("versions-not-contiguous", "lacks commit 1"),
@@ -372,9 +520,12 @@ fn a_table_that_spark_wrote_has_the_rows_that_come_with_it() {
     }
 }
 
-/// Those of `READ` with a checkpoint, and its version.
-const SAVED: [(&str, u64); 3] = [
+/// Those of `READ` with a checkpoint, and its version. The two with deletion vectors have partitions,
+/// whose column their files leave out.
+const SAVED: [(&str, u64); 5] = [
     ("basic-with-inserts-deletes-checkpoint", 10),
+    ("dv-partitioned-with-checkpoint", 10),
+    ("dv-with-columnmapping", 10),
     ("multi-part-checkpoint", 1),
     ("only-checkpoint-files", 2),
 ];
@@ -489,6 +640,32 @@ fn a_damaged_checkpoint_is_an_error_even_where_every_commit_is_left() {
         fs::write(folder.log(name), damaged).unwrap();
         assert_eq!(folder.why().0, ErrorClass::BadInput);
     }
+}
+
+/// Its partition columns are of every type. It has nested columns too, which WCOL does not read.
+#[test]
+fn a_partitions_value_is_read_as_its_columns_type() {
+    let folder = PathBuf::from(WRITTEN).join("data-reader-partition-values");
+    let of = |files: Vec<PathBuf>, sql: &str| json_of(vec![Table::new("t", files)], sql);
+    let expected = fs::read_dir(folder.join("expected")).unwrap();
+    let expected: Vec<PathBuf> = expected.map(|file| file.unwrap().path()).collect();
+    let sql = "SELECT as_int, as_long, as_byte, as_short, as_boolean, as_float, as_double, \
+               as_string, as_string_lit_null, as_date, as_big_decimal, value FROM t ORDER BY value";
+    let read = of(vec![folder.join("delta")], sql).unwrap();
+    assert_eq!(read, of(expected.clone(), sql).unwrap());
+    assert_eq!(read["rows"].as_array().unwrap().len(), 3);
+
+    // The log says 11:11:11, without the zone, which was seven hours behind UTC.
+    let sql = "SELECT as_timestamp FROM t ORDER BY value";
+    let times = of(expected, sql).unwrap().to_string();
+    assert!(times.contains("18:11:11"), "{times}");
+    let why = of(vec![folder.join("delta")], sql).unwrap_err();
+    assert_eq!(why.class(), ErrorClass::Refused);
+    let why = why.to_string();
+    assert!(
+        why.contains("as_timestamp") && why.contains("zone"),
+        "{why}"
+    );
 }
 
 #[test]

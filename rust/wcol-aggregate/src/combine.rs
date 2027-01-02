@@ -606,7 +606,7 @@ impl<'a> KeyGroups<'a> {
         let (states, arena) = local.table.states_mut();
         // Held states first: they may not fit, and then the other aggregates take the same rows.
         let n = match aggs.iter().any(|agg| agg.held().is_some()) {
-            true => states.update_held(arena, runs, inputs),
+            true => states.update_held(arena, runs, inputs, c.config.schema.max_text()),
             false => Ok(runs.len()),
         };
         let runs = runs.upto(n.map_err(CombineError::Agg)?);

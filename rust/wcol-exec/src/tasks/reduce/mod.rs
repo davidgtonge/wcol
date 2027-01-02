@@ -235,10 +235,14 @@ pub fn key_too_long() -> WcolError {
 pub fn aggregate_error(error: AggError) -> WcolError {
     let (class, what) = match error {
         // Text longer than WCOL holds: its limit on a valid request.
-        AggError::TooLong => (
+        AggError::TooLong(most) => (
             ErrorClass::Refused,
             format!(
-                "a text MIN or MAX's value is longer than {MAX_TEXT} bytes: it is refused, never cut"
+                "a text MIN or MAX's value is longer than {most} bytes: it is refused, never cut{}",
+                match most < MAX_TEXT {
+                    true => " (a query with more text MINs and MAXes holds shorter values)",
+                    false => "",
+                }
             ),
         ),
         AggError::Overflow => (

@@ -6,14 +6,16 @@ use core::ops::Range;
 use core::slice;
 
 use crate::agg::{self, Agg};
-use crate::arena::Kind;
+use crate::arena::{self, Kind};
 use crate::columns;
 use crate::frame;
 use crate::key::{self, Layout};
 use crate::pack::{Fixed, Packing, Segment};
 use crate::run;
-use crate::stream::MAX_PAYLOAD;
+use crate::sketch;
+use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use crate::table;
+use crate::text::MAX_TEXT;
 use crate::{ConfigError, Invalid};
 
 /// What an aggregate computes. Its number is part of [`Schema::fingerprint`], which every task of
@@ -94,6 +96,8 @@ pub struct Schema {
     packing: Packing,
     /// The columns a table holds its states in, which [`Proofs::counts_rows`] shapes.
     columns: columns::Layout,
+    /// [`Schema::max_text`].
+    max_text: usize,
 }
 
 /// What the plan proves of a job's values, which lets a reducer's table hold its groups in
@@ -174,11 +178,12 @@ impl Schema {
             proofs,
             packing: Packing::Canonical,
             columns,
+            max_text: 0,
         };
         schema.packing = schema.packing_of();
-        if frame::one_row_bytes(&schema, schema.key_fixed()) > MAX_PAYLOAD {
-            return Err(ConfigError::Invalid(Invalid::RowTooLarge));
-        }
+        schema.max_text = schema
+            .text_room()
+            .ok_or(ConfigError::Invalid(Invalid::RowTooLarge))?;
         Ok(schema)
     }
 
@@ -446,10 +451,44 @@ impl Schema {
     }
 
     /// The bytes a row's held states encode in at most: every sketch a longest sparse one,
-    /// and every text value [`MAX_TEXT`](crate::text::MAX_TEXT) long.
+    /// and every text value [`Schema::max_text`] long.
     pub fn max_sketch_bytes(&self) -> usize {
         let held = self.aggs.iter().filter_map(|agg| agg.held());
-        held.map(|kind| kind.max_bytes()).sum()
+        held.map(|kind| self.max_state(kind)).sum()
+    }
+
+    /// The longest state of a held aggregate of `kind`.
+    pub(crate) fn max_state(&self, kind: Kind) -> usize {
+        match kind {
+            Kind::Sketch => sketch::MAX_SKETCH,
+            Kind::Text => arena::HEAD + self.max_text,
+        }
+    }
+
+    /// The longest value a text MIN or MAX holds: [`MAX_TEXT`], or, of so many that a row of
+    /// values that long would not fit a frame, an equal share of what the row has left. With
+    /// string keys they take a share too.
+    pub fn max_text(&self) -> usize {
+        self.max_text
+    }
+
+    /// [`Schema::max_text`], while it is still 0: `None` when a row of empty values does not
+    /// fit a frame, or holds more states than [`run::Shape::texts`] has bits.
+    ///
+    /// Texts share a frame of [`MAX_PAYLOAD`] bytes with its header: the size of a native
+    /// edge's buffers, which a frame of a header more does not fit.
+    fn text_room(&self) -> Option<usize> {
+        if self.sketches() > u32::BITS as usize {
+            return None;
+        }
+        let left = MAX_PAYLOAD.checked_sub(frame::one_row_bytes(self, self.key_fixed()))?;
+        let left = left.saturating_sub(HEADER_BYTES);
+        let texts = self.aggs.iter().filter(|a| a.held() == Some(Kind::Text));
+        let texts = texts.count();
+        Some(match texts * MAX_TEXT <= left {
+            true => MAX_TEXT,
+            false => left / (texts + usize::from(self.string_keys != 0)),
+        })
     }
 
     pub fn string_parts(&self) -> usize {

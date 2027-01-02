@@ -1,7 +1,7 @@
 //! A text MIN or MAX's value, held in its holder's [`Arena`] as tag [`TEXT`], the value's
 //! length as a `u32`, then its bytes. Values compare as bytes, as DuckDB's default collation
-//! compares them. A value longer than [`MAX_TEXT`] is an error, never cut: a MIN or MAX of a
-//! cut value could be wrong.
+//! compares them. A value longer than its schema holds (`Schema::max_text`, at most
+//! [`MAX_TEXT`]) is an error, never cut: a MIN or MAX of a cut value could be wrong.
 //!
 //! A value is copied only when it replaces the held one: into the held one's slot when it fits
 //! there, else into a new slot, the old one abandoned until [`Arena::clear`]. The arena bounds
@@ -12,11 +12,11 @@ use crate::arena::{bump, get, room, Arena, Full, Slot, HEAD};
 use crate::bytes::le_u32;
 
 pub const TEXT: u8 = 2;
-/// The longest value a state holds: a row with two of them, a sketch and a long key still fits
-/// a frame.
+/// The longest value any state holds: a row with two of them, a sketch and a long key still
+/// fits a frame. A schema of more of them holds shorter ones ([`Schema::max_text`]).
+///
+/// [`Schema::max_text`]: crate::schema::Schema::max_text
 pub const MAX_TEXT: usize = 16 * 1024;
-/// The longest state.
-pub const MAX_STATE: usize = HEAD + MAX_TEXT;
 
 /// The state of no value, as frames and spill runs carry an empty state.
 pub const EMPTY: [u8; HEAD] = [TEXT, 0, 0, 0, 0];

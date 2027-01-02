@@ -213,7 +213,9 @@ fn check_rows(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
                     let slot = word(row, span.start + 1);
                     let end = match (count, g.held()) {
                         (0, _) if slot == 0 => at,
-                        (_, Some(kind)) if count > 0 => held_end(kind, sketches, slot, at)?,
+                        (_, Some(kind)) if count > 0 => {
+                            held_end(kind, schema.max_state(kind), sketches, slot, at)?
+                        }
                         _ => return Err(DecodeError::Sketch),
                     };
                     at = end;
@@ -236,9 +238,10 @@ fn check_rows(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
 }
 
 /// Where the held state at `slot` ends, when it starts at `at` in `sketches` and is a valid
-/// one of `kind`.
+/// one of `kind` of at most `longest` bytes.
 fn held_end(
     kind: arena::Kind,
+    longest: usize,
     sketches: &[u8],
     slot: u64,
     at: usize,
@@ -247,7 +250,8 @@ fn held_end(
     let (rest, len) = (&sketches[at..], slot.capacity());
     // Its length against what is left, not its end against the whole: a frame's length near
     // `u32::MAX` added to its start overflows a 32-bit `usize`.
-    match slot.start() == at && len <= rest.len() && kind.is_valid(&rest[..len]) {
+    let fits = len <= rest.len() && len <= longest;
+    match slot.start() == at && fits && kind.is_valid(&rest[..len]) {
         true => Ok(at + len),
         false => Err(DecodeError::Sketch),
     }

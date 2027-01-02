@@ -598,7 +598,7 @@ fn a_reducer_failure_takes_its_class_from_where_it_started() {
     // A key or text longer than WCOL holds is its limit on a valid request.
     assert_eq!(class(Error::KeyTooLong), ErrorClass::Refused);
     assert_eq!(
-        class(Error::Aggregate(AggError::TooLong)),
+        class(Error::Aggregate(AggError::TooLong(1))),
         ErrorClass::Refused
     );
     assert_eq!(

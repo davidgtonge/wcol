@@ -1207,9 +1207,13 @@ value in the arena that holds approx distinct's sketches (`wcol-aggregate/src/ar
 kinds are `Sketch` and `Text`): it compares the borrowed bytes and copies a value only when it
 replaces the one held, into the held one's slot when it fits. A row's held states are updated
 first, as sketches were, and a row whose values may not fit the arena's room is compared before
-it is applied, so a full arena flushes and nothing is half applied. A value past 16 KiB fails
-the query rather than be cut; a row of four text values at that length would not fit a frame,
-so a query with four is refused when planned (`Invalid::RowTooLarge`). Like sketches, text
+it is applied, so a full arena flushes and nothing is half applied. A value past the schema's
+limit (`Schema::max_text`) fails the query rather than be cut. The limit is 16 KiB while a row
+of values that long fits a frame, as with three texts; with more, what the row has left in a
+64 KiB frame, header and all, is shared equally among the texts, and string keys take one
+share: 16,338 bytes for four texts by an integer key, 8,158 for eight, 4,068 for sixteen
+(13,069, 7,251 and 3,829 by a string key). A schema of more than 32 held states is refused
+when planned (`Invalid::RowTooLarge`). Like sketches, text
 states keep their scan on the combining path: Raw frames carry none. The reducer plans 128
 bytes of arena a group for each, and the finaliser writes each value as text, NULL for a group
 with none.

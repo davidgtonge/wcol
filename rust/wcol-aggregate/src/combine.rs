@@ -557,10 +557,19 @@ impl Combining<'_> {
     }
 }
 
-impl KeyGroups<'_> {
+impl<'a> KeyGroups<'a> {
     /// How many leading keys have groups.
     pub fn count(&self) -> usize {
         self.ids.len()
+    }
+
+    /// The groups of runs whose keys recur, run `r`'s key `keys[r]` being one with a group, which
+    /// takes its place: [`KeyGroups::update`] then takes a head for each run, not each key.
+    pub fn by_run(self, keys: &'a mut [u32]) -> Self {
+        for key in keys.iter_mut() {
+            *key = self.ids[*key as usize];
+        }
+        Self { ids: keys, ..self }
     }
 
     /// Update every aggregate of each key's group with its kept rows' values of `inputs`, `rows`

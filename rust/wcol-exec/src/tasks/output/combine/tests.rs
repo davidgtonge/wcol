@@ -1,6 +1,6 @@
 use super::agg_inputs::input;
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wcol_aggregate::agg::{FloatEntries, FloatRows, Input, IntEntries, IntRows};
 use wcol_data::{FloatValues, IntValues, SelectionMask};
@@ -185,11 +185,12 @@ fn text_keys_are_written_as_their_canonical_keys() {
             let batch = [int, *text];
             let end = key(&mut keyed, &schema, &inputs, &batch, 0..rows);
             assert_eq!(end, Ok(rows));
+            let keys = row_keys(&keyed, rows);
             let mut canonical = vec![0; schema.max_key_bytes()];
             for r in (0..rows).filter(|&r| !dropped(r)) {
                 let parts: Vec<Part> = inputs.keys.iter().map(|&c| part(r, c)).collect();
                 let len = put_key(&schema, &parts, &mut canonical).unwrap();
-                let k = keyed.refs[r] as usize;
+                let k = keys[r] as usize;
                 let span = keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize;
                 assert_eq!(&keyed.keys[span], &canonical[..len], "row {r}: {parts:?}");
                 let hash = canonical_key_hash(&schema, &canonical[..len]);
@@ -215,8 +216,9 @@ fn text_keyed_by_its_hash_is_written_as_the_hash() {
     }];
     keyed.keep_words(None, 3);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..3), Ok(3));
-    let parts: Vec<_> = (0..3)
-        .map(|r| key_at(&keyed, &schema, keyed.refs[r]))
+    let parts: Vec<_> = row_keys(&keyed, 3)
+        .into_iter()
+        .map(|k| key_at(&keyed, &schema, k))
         .collect();
     let hash = |text: &[u8]| Part::Int(text_hash(text));
     assert_eq!(parts, [[hash(b"ab")], [Part::Null], [hash(b"cd")]]);
@@ -504,6 +506,23 @@ fn key(
     keyed.key(schema, inputs, columns, rows)
 }
 
+/// Each of the batch's first `rows`' key in the segment, its run's: [`NO_KEY`] of a dropped row,
+/// or one before the segment.
+fn row_keys(keyed: &Keyed, rows: usize) -> Vec<u32> {
+    let mut keys = vec![NO_KEY; rows];
+    let heads = keyed.heads[..keyed.runs].iter().map(|&head| head as usize);
+    for (run, head) in heads.take_while(|&head| head < rows).enumerate() {
+        let key = keyed.few.map_or(run as u32, |_| keyed.refs[run]);
+        keys[head..].fill(key);
+    }
+    for (row, key) in keys.iter_mut().enumerate() {
+        if keyed.kept[row / 32] >> (row % 32) & 1 == 0 {
+            *key = NO_KEY;
+        }
+    }
+    keys
+}
+
 /// Key `k` of the segment.
 fn key_at<'k>(keyed: &'k Keyed, schema: &'k Schema, k: u32) -> Vec<Part<'k>> {
     let span = keyed.key_offsets[k as usize] as usize..keyed.key_offsets[k as usize + 1] as usize;
@@ -536,17 +555,18 @@ fn kept_rows_point_at_their_keys_and_a_run_at_one() {
     let selection = every_third_dropped(40);
     keyed.keep_words(selection.words(), 40);
     assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..40), Ok(40));
+    let keys = row_keys(&keyed, 40);
     let mut runs = 0;
     let mut last: Option<(Option<i64>, u32)> = None;
     for r in (0..40).filter(|&r| selection.is_selected(r)) {
         let value = (r % 5 != 4).then_some(r as i64 / 2);
         let part = value.map_or(Part::Null, Part::Int);
-        assert_eq!(key_at(&keyed, &schema, keyed.refs[r]), [part], "row {r}");
+        assert_eq!(key_at(&keyed, &schema, keys[r]), [part], "row {r}");
         match last {
-            Some((before, k)) if before == value => assert_eq!(keyed.refs[r], k, "row {r}"),
+            Some((before, k)) if before == value => assert_eq!(keys[r], k, "row {r}"),
             _ => runs += 1,
         }
-        last = Some((value, keyed.refs[r]));
+        last = Some((value, keys[r]));
     }
     assert_eq!(keyed.n_keys, runs);
 }
@@ -574,7 +594,7 @@ fn a_float_keys_by_its_canonical_value() {
     keyed.keep_words(None, 6);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..6), Ok(6));
     // -0.0 runs on from 0.0, and a NaN from a NaN.
-    assert_eq!(keyed.refs[..6], [0, 0, 1, 1, 2, 2]);
+    assert_eq!(row_keys(&keyed, 6), [0, 0, 1, 1, 2, 2]);
     assert_eq!(keyed.n_keys, 3);
     let [Part::Float(zero)] = key_at(&keyed, &schema, 0)[..] else {
         panic!("{:?}", key_at(&keyed, &schema, 0));
@@ -665,13 +685,14 @@ fn column_keys_pack_and_hash_as_their_canonical_keys() {
         keyed.keep_words(Some(&kept), rows);
         let end = key(&mut keyed, &schema, &inputs, &batch, 0..rows);
         assert_eq!(end, Ok(rows));
+        let keys = row_keys(&keyed, rows);
         let mut canonical = vec![0; schema.max_key_bytes()];
         let mut packed = [0; MAX_FIXED];
         for r in (0..rows).filter(|r| r % 3 != 2) {
             let parts = parts_of(r, &group_by);
             let len = put_key(&schema, &parts, &mut canonical).unwrap();
             fixed.pack(&canonical[..len], &mut packed).unwrap();
-            let k = keyed.refs[r] as usize;
+            let k = keys[r] as usize;
             let stored =
                 &keyed.keys[keyed.key_offsets[k] as usize..keyed.key_offsets[k + 1] as usize];
             assert_eq!(stored, &packed[..fixed.key_len()], "row {r}: {parts:?}");
@@ -681,10 +702,10 @@ fn column_keys_pack_and_hash_as_their_canonical_keys() {
     }
 }
 
-/// A run of one dictionary entry takes one key, found by its ids, a NULL part matching any
-/// NULL; an entry seen apart is keyed again, and a new segment keys its rows afresh.
+/// Few dictionary entries key once a segment, whichever runs have them, found by their ids, a
+/// NULL part matching any NULL; a new segment keys its rows afresh.
 #[test]
-fn dictionary_runs_are_keyed_by_their_ids() {
+fn a_dictionarys_few_entries_key_once_a_segment() {
     let (schema, inputs, mut keyed) = keying(vec![0], 8);
     let entries = DictEntries::int64(&[10, 20, 30]);
     let column = [WcolColumn::DictId {
@@ -696,17 +717,99 @@ fn dictionary_runs_are_keyed_by_their_ids() {
     keyed.keep_words(None, 8);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..8), Ok(8));
     // 10, 10, 20, NULL, NULL, 10, 30, 30.
-    assert_eq!(keyed.refs[..8], [0, 0, 1, 2, 2, 3, 4, 4]);
-    let keys: Vec<_> = (0..5).map(|k| key_at(&keyed, &schema, k)).collect();
+    assert_eq!(row_keys(&keyed, 8), [0, 0, 1, 2, 2, 0, 3, 3]);
+    let keys: Vec<_> = (0..4).map(|k| key_at(&keyed, &schema, k)).collect();
     let int = |v| vec![Part::Int(v)];
-    assert_eq!(keys, [int(10), int(20), vec![Part::Null], int(10), int(30)]);
+    assert_eq!(keys, [int(10), int(20), vec![Part::Null], int(30)]);
+    assert_eq!((keyed.n_keys, keyed.runs), (4, 5));
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 5..8), Ok(8));
-    assert_eq!(keyed.refs[5..8], [0, 1, 1]);
+    assert_eq!(row_keys(&keyed, 8)[5..], [0, 1, 1]);
     assert_eq!(keyed.n_keys, 2);
 }
 
+/// Rows to forward have a key each, though their batch's keys are few and it was first keyed to
+/// group them: a combiner may turn to forwarding mid-batch.
+#[test]
+fn forwarded_rows_of_few_keys_have_a_key_each() {
+    let (schema, inputs, mut keyed) = keying(vec![0], 8);
+    let entries = DictEntries::int64(&[10, 20]);
+    let column = [WcolColumn::DictId {
+        column: 0,
+        ids: &[0, 1, 0, 0, 1, 1, 0, 1],
+        present: &[1; 8],
+        dictionary: DictRef::Shared(&entries),
+    }];
+    let mut places = Places::default();
+    let batch = WcolBatch::new(8, 0, &column).unwrap();
+    place(&mut places, &inputs, &batch).unwrap();
+    let columns = Columns {
+        batch: batch.columns,
+        places: &places,
+    };
+    // Row 3 dropped.
+    keyed.keep_words(Some(&[0b1111_0111]), 8);
+    keyed.mark_runs(columns, 1, 0..8);
+    assert_eq!(keyed.key(&schema, &inputs, columns, 0..8), Ok(8));
+    assert_eq!(keyed.n_keys, 2);
+    keyed.start_each(2..8);
+    assert_eq!(keyed.key(&schema, &inputs, columns, 2..8), Ok(8));
+    keyed.point_at_keys();
+    let rows = [2, 4, 5, 6, 7];
+    assert_eq!(keyed.forwarded_rows(), rows);
+    assert_eq!(rows.map(|r| keyed.refs[r as usize]), [0, 1, 2, 3, 4]);
+    let keys: Vec<_> = (0..5).map(|k| key_at(&keyed, &schema, k)).collect();
+    assert_eq!(keys, [10, 20, 20, 10, 20].map(|v| [Part::Int(v)]));
+}
+
+/// Keys are few when every part has a dictionary and the entries, and a NULL a part, make no
+/// more numbers than there is room for: each of them then has a number of its own.
+#[test]
+fn few_keys_have_a_number_each() {
+    let entries = DictEntries::int64(&[10, 20, 30]);
+    // Each pair of an entry or a NULL, whose id says nothing.
+    let pairs = (0..16).map(|r| (r / 4, r % 4));
+    let ids: [Vec<u32>; 2] = [
+        pairs.clone().map(|p| p.0).collect(),
+        pairs.clone().map(|p| p.1).collect(),
+    ];
+    let present = ids
+        .clone()
+        .map(|ids| ids.iter().map(|&id| u8::from(id < 3)).collect::<Vec<u8>>());
+    let part = |p: usize| WcolColumn::DictId {
+        column: [0, 3][p],
+        ids: &ids[p],
+        present: &present[p],
+        dictionary: DictRef::Shared(&entries),
+    };
+    let plain = WcolColumn::I64 {
+        column: 3,
+        values: IntValues::I64(&[7; 16]),
+        present: &[1; 16],
+    };
+    let (_, inputs, _) = keying(vec![0, 3], 16);
+    let with = |batch: [WcolColumn<'_>; 2], check: &dyn Fn(Columns<'_, '_>)| {
+        let mut places = Places::default();
+        let batch = WcolBatch::new(16, 0, &batch).unwrap();
+        place(&mut places, &inputs, &batch).unwrap();
+        check(Columns {
+            batch: batch.columns,
+            places: &places,
+        });
+    };
+    with([part(0), part(1)], &|columns| {
+        assert_eq!(few::numbers(columns, 2, 16), Some(16));
+        assert_eq!(few::numbers(columns, 2, 15), None);
+        let numbers: BTreeSet<usize> = (0..16).map(|r| few::number(columns, 2, r)).collect();
+        assert_eq!(numbers, (0..16).collect());
+    });
+    with([part(0), plain], &|columns| {
+        assert_eq!(few::numbers(columns, 2, 4096), None);
+    });
+}
+
 /// Distinct dictionary entries of equal values key alike, so their rows share a group: of
-/// three dictionary columns, the second's entries 0 and 2 are both 10.
+/// three dictionary columns, the second's entries 0 and 2 are both 10. The same whether the keys are
+/// few, or more than the batch has rows.
 #[test]
 fn equal_dictionary_values_share_a_group() {
     let catalog = catalog();
@@ -714,8 +817,6 @@ fn equal_dictionary_values_share_a_group() {
     let config = config(&job, &catalog, SLOT).unwrap();
     let inputs = Inputs::of(&job, &catalog, &config.schema).unwrap();
     let schema = config.schema.clone();
-    let mut keyed = Keyed::new(&config, 8);
-    let mut combiner = Combiner::new(config).unwrap();
     let os = DictEntries::int64(&[1, 2]);
     let ua = DictEntries::int64(&[10, 20, 10]);
     let refresh = DictEntries::int64(&[0, 1]);
@@ -740,21 +841,26 @@ fn equal_dictionary_values_share_a_group() {
             dictionary: DictRef::Shared(&refresh),
         },
     ];
-    keyed.keep_words(None, 8);
-    assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
-    // (1,10,0), (2,20,1), (1,10,0), (1,10,0) by entry 2, (2,20,1), (1,10,0), (1,10,0) by
-    // entry 2, (2,20,1): every row's ids differ from the row's before.
-    assert_eq!(keyed.n_keys, 8);
-    let Taking::Local(mut local) = combiner.taking() else {
-        panic!("a combiner that forwards from open");
-    };
-    let (offsets, hashes, mut ids) = (&keyed.key_offsets[..=8], &keyed.hashes[..8], [0; 8]);
-    let given = local.group_ids(offsets, &keyed.keys, hashes, &mut ids);
-    assert_eq!(given.map(|groups| groups.count()), Ok(8));
-    let groups: Vec<u32> = (0..8).map(|r| ids[keyed.refs[r] as usize]).collect();
-    let (a, b) = (groups[0], groups[1]);
-    assert_ne!(a, b);
-    assert_eq!(groups, [a, b, a, a, b, a, a, b]);
+    for (batch_rows, n) in [(8, 8), (64, 3)] {
+        let mut keyed = Keyed::new(&config, batch_rows);
+        let mut combiner = Combiner::new(config.clone()).unwrap();
+        keyed.keep_words(None, 8);
+        assert_eq!(key(&mut keyed, &schema, &inputs, &columns, 0..8), Ok(8));
+        // (1,10,0), (2,20,1), (1,10,0), (1,10,0) by entry 2, (2,20,1), (1,10,0), (1,10,0) by
+        // entry 2, (2,20,1): every row's ids differ from the row's before, and entry 2's from 0's.
+        assert_eq!((keyed.n_keys, keyed.runs), (n, 8));
+        let Taking::Local(mut local) = combiner.taking() else {
+            panic!("a combiner that forwards from open");
+        };
+        let (offsets, hashes, mut ids) = (&keyed.key_offsets[..=n], &keyed.hashes[..n], [0; 8]);
+        let given = local.group_ids(offsets, &keyed.keys, hashes, &mut ids[..n]);
+        assert_eq!(given.map(|groups| groups.count()), Ok(n));
+        let keys = row_keys(&keyed, 8).into_iter();
+        let groups: Vec<u32> = keys.map(|k| ids[k as usize]).collect();
+        let (a, b) = (groups[0], groups[1]);
+        assert_ne!(a, b);
+        assert_eq!(groups, [a, b, a, a, b, a, a, b]);
+    }
 }
 
 /// With no key, nothing is keyed but the one empty key, when a row is kept: the batch is one
@@ -816,12 +922,48 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
     assert_eq!(keyed.n_keys, fit);
     assert_eq!(keyed.key(&schema, &inputs, columns, 2 * fit..n), Ok(n));
     assert_eq!(keyed.n_keys, n / 2 - fit);
+    let keys = row_keys(&keyed, n);
     for r in 2 * fit..n - 1 {
-        let k = keyed.refs[r];
+        let k = keys[r];
         assert_eq!(k as usize, r / 2 - fit, "row {r}");
         let word = &words[r * long..][..long];
         assert_eq!(key_at(&keyed, &schema, k), [Part::Bytes(word)], "row {r}");
     }
+}
+
+/// Few keys' segment ends at the first row of the key its bytes have no room for, rows of keys
+/// that had room before it taken and after it left; the next keys again the ones it has.
+#[test]
+fn a_segment_of_few_keys_ends_when_its_key_bytes_are_full() {
+    let (schema, inputs, mut keyed) = keying(vec![2], 64);
+    let long = 8 << 10;
+    let fit = keyed.keys.len() / (schema.key_fixed() + long);
+    let texts: Vec<Vec<u8>> = (0..=fit).map(|e| vec![b'a' + e as u8; long]).collect();
+    let entries = DictEntries::byte_arrays(&texts);
+    // Each entry that fits, twice over, then the one that does not, then the first two.
+    let fits = (0..2 * fit as u32).map(|r| r % fit as u32);
+    let ids: Vec<u32> = fits.chain([fit as u32, 0, fit as u32, 1]).collect();
+    let n = ids.len();
+    let column = [WcolColumn::DictId {
+        column: 2,
+        ids: &ids,
+        present: &vec![1; n],
+        dictionary: DictRef::Shared(&entries),
+    }];
+    keyed.keep_words(None, n);
+    assert_eq!(
+        key(&mut keyed, &schema, &inputs, &column, 0..n),
+        Ok(2 * fit)
+    );
+    assert_eq!(keyed.n_keys, fit);
+    assert_eq!(row_keys(&keyed, 2 * fit), ids[..2 * fit]);
+    assert_eq!(
+        key(&mut keyed, &schema, &inputs, &column, 2 * fit..n),
+        Ok(n)
+    );
+    assert_eq!(row_keys(&keyed, n)[2 * fit..], [0, 1, 0, 2]);
+    let parts: Vec<_> = (0..3).map(|k| key_at(&keyed, &schema, k)).collect();
+    assert_eq!(parts, [fit, 0, 1].map(|e| [Part::Bytes(&texts[e])]));
 }
 
 /// A key that breaks what the plan proved of its column, a value wider than the column's type
@@ -850,7 +992,10 @@ fn a_key_past_its_proofs_is_an_error() {
         assert_eq!(err.class(), class, "{err}");
         assert!(err.as_str().contains(said), "{err}");
         assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..1), Ok(1));
-        assert_eq!(key_at(&keyed, &schema, keyed.refs[0]), [Part::Int(1)]);
+        assert_eq!(
+            key_at(&keyed, &schema, row_keys(&keyed, 1)[0]),
+            [Part::Int(1)]
+        );
     }
 }
 

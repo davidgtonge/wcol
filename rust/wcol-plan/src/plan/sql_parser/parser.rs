@@ -9,6 +9,7 @@ mod window_clause;
 
 use super::*;
 use std::borrow::Cow;
+use wcol_exec::program::native::NativeHost;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
 /// nesting and the number of composite nodes are all bounded to keep the Wasm stack safe.
@@ -64,7 +65,7 @@ pub(super) enum InSchema<'a> {
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn new(input: &'a str, in_schema: InSchema<'a>) -> PResult<Self> {
+    pub(super) fn new(input: &'a str, in_schema: InSchema<'a>, params: Bound<'a>) -> PResult<Self> {
         if input.len() > MAX_SQL_BYTES {
             return Err(ParseError::unsupported(
                 "sql is longer than 64 KiB",
@@ -84,13 +85,8 @@ impl<'a> Parser<'a> {
             refused: None,
             distinct_on: Vec::new(),
             windows: Vec::new(),
-            params: Bound::default(),
+            params,
         })
-    }
-
-    /// This, at its text's start, whose parameters are `params`.
-    pub(super) fn with(self, params: Bound<'a>) -> Self {
-        Self { params, ..self }
     }
 
     /// Counts one composite expression node (binary, unary or AND).
@@ -405,7 +401,7 @@ impl<'a> Parser<'a> {
 
     /// Whether the token is a parameter, which a host that takes none has no token for.
     fn at_param(&self) -> bool {
-        cfg!(feature = "native") && self.cur.kind == TokKind::Param
+        NativeHost::HERE.is_some() && self.cur.kind == TokKind::Param
     }
 
     /// The parameter that the token is: where the text may have none, no character of its SQL.

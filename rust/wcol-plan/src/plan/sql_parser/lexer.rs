@@ -2,6 +2,7 @@
 
 use super::*;
 use std::str::FromStr;
+use wcol_exec::program::native::NativeHost;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TokKind {
@@ -223,7 +224,7 @@ impl<'a> Lexer<'a> {
             }
             b'"' => return self.quoted_ident(start),
             b'\'' => self.text(start)?,
-            b'?' | b'$' if cfg!(feature = "native") => self.parameter(c, start)?,
+            b'?' | b'$' if NativeHost::HERE.is_some() => self.parameter(c, start)?,
             _ if is_ident_start(c) => {
                 while let Some(n) = self.peek_byte() {
                     if is_ident_continue(n) {

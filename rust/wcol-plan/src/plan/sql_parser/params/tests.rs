@@ -26,7 +26,7 @@ fn text(value: &str) -> Value {
 /// `values`, those of each `?` or of `$1` and on.
 fn numbered(values: &[Value]) -> Params {
     let named = |(at, value): (usize, &Value)| ((at + 1).to_string(), value.clone());
-    values.iter().enumerate().map(named).collect()
+    Params::new(values.iter().enumerate().map(named).collect(), NativeHost)
 }
 
 fn read<'a>(text: &'a str, params: &'a Params, names: &'a Names) -> WcolResult<Written<'a>> {
@@ -197,7 +197,8 @@ fn a_mark_in_a_text_a_name_or_a_comment_is_no_parameter() {
 
 #[test]
 fn parameters_may_be_named() {
-    let given = Params::from([("from".into(), Value::Int(1)), ("x_1".into(), text("y"))]);
+    let values = [("from".into(), Value::Int(1)), ("x_1".into(), text("y"))];
+    let given = Params::new(values.into(), NativeHost);
     same(
         "SELECT a FROM t WHERE a > $from AND a < $from + 5 AND b = $x_1",
         &given,
@@ -233,7 +234,7 @@ fn each_parameter_has_a_value_and_each_value_a_parameter() {
         ("SELECT $x", &two, "the query's parameter $x has no value"),
         (
             "SELECT ?",
-            &Params::new(),
+            &numbered(&[]),
             "the query's parameter $1 has no value",
         ),
         (

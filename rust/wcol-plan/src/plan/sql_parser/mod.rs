@@ -39,7 +39,6 @@ mod no_from;
 mod one_row;
 mod order_joins;
 mod over_groups;
-#[cfg_attr(not(feature = "native"), path = "no_params.rs")]
 mod params;
 mod parser;
 mod qualify;
@@ -172,7 +171,7 @@ pub fn arrange<'a>(
 
 #[cfg(test)]
 pub fn parse_query(input: &str) -> PResult<Written<'_>> {
-    Parser::new(input, InSchema::Refused)?.parse_query()
+    Parser::new(input, InSchema::Refused, Bound::default())?.parse_query()
 }
 
 /// `sql`, whose tables are all in the schema `home`, parsed: each is called by its name there
@@ -184,11 +183,10 @@ fn parse_at<'a>(
     params: Bound<'a>,
     names: &'a Names,
 ) -> PResult<Written<'a>> {
-    let parser = |in_schema| Ok(Parser::new(sql, in_schema)?.with(params));
     if home.is_empty() {
-        return parser(InSchema::Refused)?.parse_query();
+        return Parser::new(sql, InSchema::Refused, params)?.parse_query();
     }
-    let mut query = parser(InSchema::Home(home, names))?.parse_query()?;
+    let mut query = Parser::new(sql, InSchema::Home(home, names), params)?.parse_query()?;
     visit_tables(&mut query, &[], &mut |name| {
         if !is_with_schema(name.0) {
             *name = names.add(at_home(home, name.0));
@@ -208,17 +206,17 @@ pub fn parse_of<'a>(
     names: &'a Names,
 ) -> PResult<Written<'a>> {
     match home.is_empty() && tables.iter().any(|table| is_with_schema(table.name)) {
-        true => Parser::new(sql, InSchema::Any(names))?
-            .with(params)
-            .parse_query(),
+        true => Parser::new(sql, InSchema::Any(names), params)?.parse_query(),
         false => parse_at(sql, home, params, names),
     }
 }
 
-/// Whether `sql`, of parameters `params`, reads the clock, or a column so named, whatever its tables are.
+/// Whether `sql`, of parameters `params`, reads the clock, or a column so named, whatever its
+/// tables are.
 pub fn sql_reads_clock<'a>(sql: &'a str, params: Bound<'a>) -> PResult<bool> {
-    let parser = Parser::new(sql, InSchema::Refused)?;
-    Ok(reads_clock(&mut parser.with(params).parse_whole()?))
+    Ok(reads_clock(
+        &mut Parser::new(sql, InSchema::Refused, params)?.parse_whole()?,
+    ))
 }
 
 /// The own names of what `sql` reads rows by: its tables, all in the schema `home`, or in none if
@@ -240,7 +238,7 @@ pub fn names_read(sql: &str, home: &[String]) -> PResult<Vec<String>> {
 #[cfg(feature = "iceberg")]
 pub fn tables_read(sql: &str) -> PResult<Vec<Vec<String>>> {
     let kept = Names::default();
-    let mut query = Parser::new(sql, InSchema::Any(&kept))?.parse_query()?;
+    let mut query = Parser::new(sql, InSchema::Any(&kept), Bound::default())?.parse_query()?;
     let mut read: Vec<Ident<'_>> = Vec::new();
     visit_tables(&mut query, &[], &mut |name| {
         if !read.iter().any(|other| lower::same_name(*other, *name)) {
@@ -269,7 +267,7 @@ pub fn check_names(sql: &str) -> PResult<()> {
 }
 
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
-    let mut parser = Parser::new(input, InSchema::Refused)?;
+    let mut parser = Parser::new(input, InSchema::Refused, Bound::default())?;
     if parser.cur.is("CREATE") {
         parser.parse_create_model()
     } else {

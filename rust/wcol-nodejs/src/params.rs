@@ -7,6 +7,7 @@ use std::str::FromStr;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::program::native::NativeHost;
 use wcol_plan::plan::job::{ParamValue, Params};
 
 /// A parameter's value, and what SQL has it as.
@@ -47,7 +48,7 @@ impl Param {
 
 /// `given`, by the parameters' names, as a query takes them.
 pub fn values(given: BTreeMap<String, Param>) -> WcolResult<Params> {
-    (given.into_iter())
+    let values = (given.into_iter())
         .map(|(name, param)| match param.value() {
             Some(value) => Ok((name, value)),
             None => Err(WcolError::new(
@@ -55,7 +56,8 @@ pub fn values(given: BTreeMap<String, Param>) -> WcolResult<Params> {
                 format!("${name} stands for no value of SQL's"),
             )),
         })
-        .collect()
+        .collect::<WcolResult<_>>()?;
+    Ok(Params::new(values, NativeHost))
 }
 
 #[cfg(test)]

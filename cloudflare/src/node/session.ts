@@ -73,7 +73,8 @@ export function graphSlotObjectName(jobId: string, attempt: number, slot: number
 /**
  * The name of the object whose container reduces at plan slot `slot`: for a job on the shared
  * objects, that of every such job of deploy `deployId`, which keeps its container between them.
- * Its nodes are its own all the same, and destroyed when its attempt ends.
+ * Its nodes are its own all the same: each run of Wasm leaves its memory to the isolate until that
+ * collects it, and the isolates of reused nodes ran out.
  */
 export function containerObjectName(jobId: string, attempt: number, slot: number, deployId: string | undefined): string {
   return isSharedJob(jobId) ? `shared:${deployId ?? ""}:a${attempt}:s${slot}` : graphSlotObjectName(jobId, attempt, slot);

@@ -1,6 +1,6 @@
 /**
  * Jobs on the shared objects, as the front Worker sends them there: one after another they have
- * the same coordinator and containers, and one that overlaps has objects of its own.
+ * the same coordinator, nodes and containers, and one that overlaps has objects of its own.
  * Needs the Wasm and `cargo build -p wcol-reducer-server`.
  */
 import fs from "node:fs";
@@ -40,10 +40,10 @@ describe("jobs on the shared objects", { skip: !fs.existsSync(reducerBin) && "bu
     containers.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const cluster = (readMs = 0, onCall?: (name: string, method: string) => void) => {
+  const cluster = (readMs = 0) => {
     containers?.stop();
     containers = nativeContainers(dir);
-    return inProcessCluster(jobBucket(source, { readMs }), { containers, before: async ({ name, method }) => onCall?.(name, method) });
+    return inProcessCluster(jobBucket(source, { readMs }), { containers });
   };
   const assertAnswered = (answer: { status: number; body: Record<string, unknown> }, jobId: string) => {
     assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
@@ -62,20 +62,6 @@ describe("jobs on the shared objects", { skip: !fs.existsSync(reducerBin) && "bu
     assert.equal((await jobs.ask("none")).status, 404);
     assert.equal((await jobs.post(job("a"))).body.idempotent, true);
   });
-
-  for (const reducers of ["node", "container"]) {
-    it(`end each of their nodes once, after its work, with ${reducers} reducers`, { timeout: 60_000 }, async () => {
-      const calls = new Map<string, string[]>();
-      const jobs = cluster(0, (name, method) => calls.set(name, [...(calls.get(name) ?? []), method]));
-      assertAnswered(await jobs.post(job("done", { reducers })), "shared_done");
-      await jobs.idle();
-      assert.ok(calls.size > 0);
-      for (const [name, methods] of calls) {
-        assert.equal(methods.indexOf("abortAttempt"), methods.length - 1, `${name}: ${methods.join()}`);
-        assert.ok(methods.length > 1, `${name} was called only to be ended`);
-      }
-    });
-  }
 
   it("have objects of their own when they overlap, and are found again there", { timeout: 60_000 }, async () => {
     const jobs = cluster(20);

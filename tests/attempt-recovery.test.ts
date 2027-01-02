@@ -22,7 +22,7 @@ import { writeAttemptTiming } from "../cloudflare/src/coordinator/attempt-timing
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
-import { nodeSlots, nodesReached, rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
+import { nodesReached, rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { timedRecord } from "../scripts/harness.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
@@ -168,17 +168,6 @@ describe("the nodes an attempt uses", () => {
     assert.equal(nodesReached([]), 0);
     assert.equal(nodesReached([COORDINATOR_SLOT]), 0);
     assert.equal(nodesReached([COORDINATOR_SLOT, 0, 3, 3, 1]), 4);
-  });
-
-  it("are each slot that ran a task on a node, once: no container's, and never the coordinator's", () => {
-    const tasks = [
-      { slot: 0, kind: "scan" },
-      { slot: 0, kind: "reducer" },
-      { slot: 1, kind: "reducer" },
-      { slot: COORDINATOR_SLOT, kind: "finaliser" },
-    ] as const;
-    assert.deepEqual(nodeSlots(tasks, "node"), [0, 1]);
-    assert.deepEqual(nodeSlots(tasks, "container"), [0]);
   });
 });
 

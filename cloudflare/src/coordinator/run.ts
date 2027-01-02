@@ -31,7 +31,7 @@ import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { recordFailure } from "./ledger.ts";
 import { beatingYield, watchStall } from "./renewal.ts";
-import { knownNodes, nodeSlots, nodesReached, rememberSlots } from "./slots.ts";
+import { knownNodes, nodesReached, rememberSlots } from "./slots.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
@@ -40,9 +40,6 @@ export type GraphRun =
   /** A Parquet job's files, and the graph that wrote them: the job's last. */
   | { kind: "objects"; outputs: ObjectPart[]; graph: GraphPlan }
   | { kind: "model"; name: string; artifact: ModelArtifact; summary: ModelTrainingSummary };
-
-/** What an attempt ran, and the slots whose nodes its graphs used (`endNodes`). */
-export type AttemptRun = { readonly ran: GraphRun; readonly nodes: readonly number[] };
 
 /** Show this attempt in the console, replacing the job's previous one. */
 function registerLive(ctx: GraphJobContext, jobId: string, attempt: number, prepared: Prepared, report: AttemptReport): void {
@@ -76,7 +73,7 @@ export async function runPrepared(
   attempt: number,
   failTaskId: number | undefined,
   planSpan?: StageSpan,
-): Promise<AttemptRun> {
+): Promise<GraphRun> {
   const graph = graphOf(prepared.plan);
   // Retry and recovery both arrive here: stop the attempt this one supersedes first.
   if (attempt > 1) await abortAttempt(ctx.env, job, prepared.plan, attempt - 1, `superseded by attempt ${attempt}`);
@@ -207,13 +204,12 @@ async function runAttempt(
   attempt: number,
   failTaskId: number | undefined,
   report: AttemptReport,
-): Promise<AttemptRun> {
+): Promise<GraphRun> {
   const wasm = await ctx.wasm.load();
   const plan = prepared.plan;
   if (plan.kind === "model") {
     if (plan.graph.kind !== "graph") throw new WcolError("bug", "CREATE MODEL requires a row execution graph");
-    // A model ends its residents itself.
-    return { ran: await runModel(ctx, job, prepared, attempt, report, wasm), nodes: [] };
+    return await runModel(ctx, job, prepared, attempt, report, wasm);
   }
   const limits = {
     openingConcurrency: ctx.settings.dispatchConcurrency,
@@ -222,7 +218,6 @@ async function runAttempt(
     maxActiveScans: ctx.settings.maxActiveScans,
   };
   const invoked: number[] = [];
-  const onNodes = new Set<number>();
   let known = knownNodes(job, plan);
   let graphsRun = 0;
   /** The job with the tables its steps wrote so far as sources after its own. */
@@ -237,7 +232,6 @@ async function runAttempt(
       if (!(await rememberSlots(ctx, job.jobId, attempt, slots))) throw new WcolError("retryable", "the job's attempt was superseded between its graphs");
       known = nodesReached(slots);
     }
-    for (const slot of nodeSlots(graph.tasks, job.reducerRuntime ?? "node")) onNodes.add(slot);
     const failing = graphsRun === 0 ? failTaskId : undefined;
     graphsRun += 1;
     const watch = watchStall(ctx, job.jobId, attempt);
@@ -277,6 +271,5 @@ async function runAttempt(
     prepared.descriptor.byteCap,
   );
   await rememberSlots(ctx, job.jobId, attempt, invoked);
-  const ran: GraphRun = answer.kind === "json" ? answer : { kind: "objects", outputs: answer.outputs, graph: answer.graph };
-  return { ran, nodes: [...onNodes] };
+  return answer.kind === "json" ? answer : { kind: "objects", outputs: answer.outputs, graph: answer.graph };
 }

@@ -80,7 +80,7 @@ export type {
  */
 const NODE_CLAIM_WAIT_MS = 120 * 1000;
 
-/** How long an aborted node has for its answer and its last records before it is destroyed. */
+/** How long an aborted node has for its answer and its error records before it is destroyed. */
 const ABORTED_NODE_MS = 2_000;
 
 /** Graph task execution on a node Durable Object. */
@@ -499,7 +499,7 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
       this.releaseOwned(hold.execution.id, "abortAttempt");
     } else await this.rearm().catch(() => undefined);
     if (this.residentKMeans && residentOfAttempt(this.residentKMeans, params)) await this.endResidentKMeans();
-    this.destroySoon(`attempt ${params.executionAttempt} of ${params.jobId} was aborted: ${params.error ?? "no reason"}`);
+    this.destroySoon(`attempt ${params.executionAttempt} of ${params.jobId} was aborted`);
     return this.failure;
   }
 

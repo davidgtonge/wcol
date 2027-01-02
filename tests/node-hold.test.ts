@@ -28,6 +28,8 @@ async function nodeOverTable() {
     onDeleteAll: async (): Promise<void> => undefined,
     reads: 0,
     alarm: null as number | null,
+    /** Why the object's instance was ended, if it was. */
+    destroyed: deferred<string>(),
   };
   const put = bucket.put.bind(bucket);
   bucket.put = async (...args: Parameters<typeof put>) => {
@@ -61,7 +63,7 @@ async function nodeOverTable() {
     },
     sql: { exec: () => [] },
   };
-  const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, { OUTPUT: bucket } as never);
+  const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined, abort: io.destroyed.resolve } as unknown as DurableObjectState, { OUTPUT: bucket } as never);
   const footer = await readParquetFooter(async (offset, length) => file.slice(offset, offset + length), file.byteLength);
   const plan = (request: object) =>
     planJob(coordinator, {
@@ -331,5 +333,13 @@ describe("a node whose storage is purged", () => {
     assert.equal(waited, "ran");
     assert.deepEqual(armed, [true], "the task let in runs under its own lease alarm");
     assert.deepEqual([...held.bucket.objects.keys()].filter((key) => key.startsWith("out/")), ["out/next.parquet"]);
+  });
+});
+
+describe("an aborted node", () => {
+  it("answers the abort, and is then destroyed with the calls still open on it", async () => {
+    const held = await nodeOverTable();
+    assert.equal(await held.node.abortAttempt({ ...attempt, error: "superseded" }), undefined);
+    assert.equal(await held.io.destroyed.promise, "attempt 1 of job was aborted");
   });
 });

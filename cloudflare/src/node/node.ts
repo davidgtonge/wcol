@@ -80,6 +80,9 @@ export type {
  */
 const NODE_CLAIM_WAIT_MS = 120 * 1000;
 
+/** How long an aborted node has for its answer and its error records before it is destroyed. */
+const ABORTED_NODE_MS = 2_000;
+
 /** Graph task execution on a node Durable Object. */
 export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNode {
   /** Who holds the node. Every change of it goes through `claim` and `releaseOwned`. */
@@ -496,7 +499,17 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
       this.releaseOwned(hold.execution.id, "abortAttempt");
     } else await this.rearm().catch(() => undefined);
     if (this.residentKMeans && residentOfAttempt(this.residentKMeans, params)) await this.endResidentKMeans();
+    this.destroySoon(`attempt ${params.executionAttempt} of ${params.jobId} was aborted`);
     return this.failure;
+  }
+
+  /**
+   * End this instance and every call still open on it. The object is its attempt's alone, so an
+   * abort leaves it nothing to do. But an edge whose scan is gone can keep its accept open for
+   * minutes, and with it this object's memory: enough of them ran later jobs out of memory.
+   */
+  private destroySoon(reason: string): void {
+    setTimeout(() => this.ctx.abort(reason), ABORTED_NODE_MS);
   }
 
   /** What the alarm was due for has run out, unless it was renewed: the lease of a held node, or an idle one's session. */

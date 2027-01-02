@@ -8,6 +8,7 @@ members = [
   "wcol-athena",
   "wcol-cache",
   "wcol-lake",
+  "wcol-tables",
   "wcol-request",
   "wcol-exec",
   "wcol-plan",

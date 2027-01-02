@@ -24,10 +24,10 @@ use wcol_athena::Athena;
 use wcol_plan::plan::job::Dialect;
 use wcol_remote::config::{Config, Credentials};
 use wcol_server::callers::Callers;
-use wcol_server::engine::{Engine, Limits};
-use wcol_server::remote::STORE_REQUESTS;
 use wcol_server::server::{Mode, Server, Settings, Tables};
-use wcol_server::tables::Table;
+use wcol_tables::engine::{Engine, Limits};
+use wcol_tables::remote::STORE_REQUESTS;
+use wcol_tables::tables::Table;
 
 /// Longer than any test. One that is about a limit sets its own, so that no other fails where it
 /// only runs slowly.

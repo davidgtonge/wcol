@@ -18,6 +18,7 @@ use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::{utf8_span, Entry, EntryKind, FloatValues, IntValues, WcolColumn};
 
 use super::{words, Columns};
+use crate::kernels::compute::is_text;
 use crate::program::aggregates::text_hash;
 
 /// Why a segment's new keys were not written.
@@ -502,7 +503,7 @@ fn gather(
     words: &mut [u64],
 ) -> Result<(), Fault> {
     match (column, float) {
-        (column, false) if text == TextKeys::Hashed && is_text(column) => {
+        (column, false) if text == TextKeys::Hashed && is_text(*column) => {
             fill(words, heads, column.present(), |r| text_word(column, r))
         }
         (
@@ -573,15 +574,6 @@ fn fill(words: &mut [u64], heads: &[u32], present: &[u8], word: impl Fn(usize) -
 #[inline(never)]
 fn no_entry(id: u32) -> ! {
     panic!("dictionary id {id} out of range")
-}
-
-/// Whether `column` holds text: plain, or a dictionary's.
-fn is_text(column: &WcolColumn<'_>) -> bool {
-    match column {
-        WcolColumn::Utf8 { .. } => true,
-        WcolColumn::DictId { dictionary, .. } => dictionary.as_entries().kind() == EntryKind::Bytes,
-        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
-    }
 }
 
 /// The word of row `r`'s text, present: its hash.

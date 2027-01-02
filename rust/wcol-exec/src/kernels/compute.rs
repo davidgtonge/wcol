@@ -704,7 +704,7 @@ fn row_text<'a>(
 }
 
 /// Whether `column`'s rows are text: plain, or ids of a dictionary of it.
-fn is_text(column: WcolColumn<'_>) -> bool {
+pub(crate) fn is_text(column: WcolColumn<'_>) -> bool {
     match column {
         WcolColumn::Utf8 { .. } => true,
         WcolColumn::DictId { dictionary, .. } => dictionary.as_entries().kind() == EntryKind::Bytes,

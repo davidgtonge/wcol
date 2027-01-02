@@ -79,7 +79,7 @@ fn shared_within<'a>(
     sources: &'a [Source<'a>],
     stop: &'a AtomicBool,
 ) -> Shared<'a, Vec<u8>> {
-    let table = Table::new(tasks, Claims::new(&[]), pool);
+    let table = Table::new(tasks, None, Claims::new(&[]), pool);
     Shared::new(table, 0, sources, Threads::new(2), stop)
 }
 
@@ -616,6 +616,7 @@ fn scans_a_tasks_end_makes_room_for_run_side_by_side() {
     let going = AtomicBool::new(false);
     let prepared = Prepared {
         tasks,
+        waits: None,
         claims: Claims::new(&[]),
         pool,
         executor: Threads::new(2),

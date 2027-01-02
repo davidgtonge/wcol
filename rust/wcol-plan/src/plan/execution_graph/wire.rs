@@ -75,6 +75,8 @@ pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec
                 edges,
                 root_task_id,
                 output,
+                // A host in another process leaves them out.
+                sent_keys: _,
             } = graph;
             let mut out = vec![WIRE_TAG_EXECUTION_GRAPH];
             push_len(&mut out, tasks.len());

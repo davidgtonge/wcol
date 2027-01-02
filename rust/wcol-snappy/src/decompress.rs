@@ -1,23 +1,72 @@
-//! Raw Snappy blocks: an uncompressed length, then literals and copies of earlier output.
+//! The decompressor: a block whole, or in pieces as they arrive.
 
-use std::hint::select_unpredictable;
+use core::fmt;
+use core::hint::select_unpredictable;
 
-use super::{gather, Held};
-use crate::bytes::le;
-use crate::Malformed;
-
-/// Where a Snappy block is.
+/// Why a block cannot be decompressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Snappy {
-    /// The block's uncompressed length, a varint: its value so far, and the next byte's shift.
-    Length {
-        value: u64,
-        shift: u32,
-    },
-    /// An element's tag, then the bytes after it that a copy or long literal needs.
+pub enum DecompressError {
+    /// The uncompressed length is a varint that no `u32` holds.
+    Length,
+    /// The uncompressed length is not the output's.
+    OutputSize,
+    /// An element copies from before the output's start, or goes past its end.
+    Element,
+    /// The block ends before the uncompressed length is reached.
+    Truncated,
+}
+
+impl fmt::Display for DecompressError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Length => "the Snappy block's uncompressed length is not a 32-bit number",
+            Self::OutputSize => "the output is not of the Snappy block's uncompressed length",
+            Self::Element => "the Snappy block copies or writes outside its output",
+            Self::Truncated => "the Snappy block ends too soon",
+        })
+    }
+}
+
+impl core::error::Error for DecompressError {}
+
+/// Decompress a block, all of `input`, into all of `out`, whose length must be the block's
+/// uncompressed length ([`decompressed_len`]). After an error `out` holds anything.
+pub fn decompress(input: &[u8], out: &mut [u8]) -> Result<(), DecompressError> {
+    let mut decoder = Decoder::default();
+    decoder.feed(input, out)?;
+    decoder.finish(out)
+}
+
+/// The uncompressed length that the block `input` starts with. Nothing else of the block is read,
+/// so this may be up to `u32::MAX` whatever the block holds: bound it before allocating as much.
+pub fn decompressed_len(mut input: &[u8]) -> Result<usize, DecompressError> {
+    let len = Length::default().take(&mut input)?;
+    len.ok_or(DecompressError::Truncated)
+}
+
+/// A block being decompressed from pieces of any size, in order: how far it is, with at most a few
+/// bytes of an element that the last piece cut. The pieces and the output are the caller's.
+///
+/// Each block takes a new one, [`Decoder::default`]. After an error it is of no more use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Decoder {
+    stage: Stage,
+    /// Bytes of the output written.
+    written: usize,
+}
+
+/// Where a block is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Length(Length),
+    /// An element's tag.
     Tag,
+    /// The bytes after `tag` that a copy or long literal needs: the little-endian `value` of those
+    /// read, and the next one's shift.
     Extra {
         tag: u8,
+        value: u32,
+        shift: u32,
     },
     /// `left` bytes of a literal still to copy.
     Literal {
@@ -25,78 +74,106 @@ pub(super) enum Snappy {
     },
 }
 
-/// Take what `input` holds of a raw Snappy block (the uncompressed length as a varint, then
-/// literal and copy elements) into `out` after its first `*written` bytes.
-pub(super) fn snappy(
-    stage: &mut Snappy,
-    held: &mut Held,
-    written: &mut usize,
-    mut input: &[u8],
-    out: &mut [u8],
-) -> Result<(), Malformed> {
-    loop {
-        *stage = match *stage {
-            Snappy::Length { value, shift } => {
-                let Some((&byte, rest)) = input.split_first() else {
-                    return Ok(());
-                };
-                input = rest;
-                // Five bytes hold any `u32`; more would be silently dropped.
-                if shift == 28 && byte > 0xf {
-                    return Err(Malformed::Varint);
-                }
-                let value = value | u64::from(byte & 0x7f) << shift;
-                match byte & 0x80 {
-                    0 if value != out.len() as u64 => return Err(Malformed::PageSize),
-                    0 => Snappy::Tag,
-                    _ => Snappy::Length {
-                        value,
-                        shift: shift + 7,
-                    },
-                }
+impl Default for Stage {
+    fn default() -> Self {
+        Self::Length(Length::default())
+    }
+}
+
+/// A block's uncompressed length, a varint: its value so far, and the next byte's shift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Length {
+    value: u32,
+    shift: u32,
+}
+
+impl Length {
+    /// Take the length's bytes from `input`: `None` when it ends first.
+    fn take(&mut self, input: &mut &[u8]) -> Result<Option<usize>, DecompressError> {
+        while let Some((&byte, rest)) = input.split_first() {
+            *input = rest;
+            // Five bytes hold any `u32`; more would be silently dropped.
+            if self.shift == 28 && byte > 0xf {
+                return Err(DecompressError::Length);
             }
-            Snappy::Tag => {
-                let (used, next) = elements(input, written, out)?;
-                input = &input[used..];
-                // Anything left is an element whose header the piece cut.
-                match input.split_first() {
-                    Some((&tag, rest)) if next == Snappy::Tag => {
+            self.value |= u32::from(byte & 0x7f) << self.shift;
+            self.shift += 7;
+            if byte < 0x80 {
+                return Ok(Some(self.value as usize));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Decoder {
+    /// Decompress the block's next piece into `out`: the same buffer each time, of the block's
+    /// uncompressed length, holding what earlier pieces wrote. Until the block ends, what is past
+    /// that may be anything. Whatever the input holds, this panics only if `out` has another length
+    /// than before, or if it is called again after an error.
+    pub fn feed(&mut self, mut input: &[u8], out: &mut [u8]) -> Result<(), DecompressError> {
+        loop {
+            self.stage = match &mut self.stage {
+                Stage::Length(length) => match length.take(&mut input)? {
+                    None => return Ok(()),
+                    Some(len) if len != out.len() => return Err(DecompressError::OutputSize),
+                    Some(_) => Stage::Tag,
+                },
+                Stage::Tag => {
+                    let (used, next) = elements(input, &mut self.written, out)?;
+                    input = &input[used..];
+                    // Anything left is an element whose header the piece cut.
+                    match input.split_first() {
+                        Some((&tag, rest)) if next == Stage::Tag => {
+                            input = rest;
+                            Stage::Extra {
+                                tag,
+                                value: 0,
+                                shift: 0,
+                            }
+                        }
+                        _ => {
+                            self.stage = next;
+                            return Ok(());
+                        }
+                    }
+                }
+                Stage::Extra { tag, value, shift } => {
+                    while *shift < 8 * extra(*tag) as u32 {
+                        let Some((&byte, rest)) = input.split_first() else {
+                            return Ok(());
+                        };
                         input = rest;
-                        Snappy::Extra { tag }
+                        *value |= u32::from(byte) << *shift;
+                        *shift += 8;
                     }
-                    _ => {
-                        *stage = next;
-                        return Ok(());
-                    }
-                }
-            }
-            Snappy::Extra { tag } => {
-                let n = extra(tag);
-                let Some(bytes) = gather(held, &mut input, n) else {
-                    return Ok(());
-                };
-                match element(tag, le(&bytes[..n]), *written, out)? {
-                    Element::Literal(left) => Snappy::Literal { left },
-                    Element::Copied(len) => {
-                        *written += len;
-                        Snappy::Tag
+                    match element(*tag, *value, self.written, out)? {
+                        Element::Literal(left) => Stage::Literal { left },
+                        Element::Copied(len) => {
+                            self.written += len;
+                            Stage::Tag
+                        }
                     }
                 }
-            }
-            Snappy::Literal { left } => {
-                let n = left.min(input.len());
-                let (bytes, rest) = input.split_at(n);
-                out[*written..*written + n].copy_from_slice(bytes);
-                (*written, input) = (*written + n, rest);
-                match left - n {
-                    0 => Snappy::Tag,
-                    left => {
-                        *stage = Snappy::Literal { left };
-                        return Ok(());
+                Stage::Literal { left } => {
+                    let n = (*left).min(input.len());
+                    let (bytes, rest) = input.split_at(n);
+                    out[self.written..self.written + n].copy_from_slice(bytes);
+                    (self.written, input) = (self.written + n, rest);
+                    *left -= n;
+                    match *left {
+                        0 => Stage::Tag,
+                        _ => return Ok(()),
                     }
                 }
-            }
-        };
+            };
+        }
+    }
+
+    /// Check that the block is whole: no element is cut, and every byte of `out` is written.
+    pub fn finish(&self, out: &[u8]) -> Result<(), DecompressError> {
+        let whole = self.stage == Stage::Tag && self.written == out.len();
+        whole.then_some(()).ok_or(DecompressError::Truncated)
     }
 }
 
@@ -107,7 +184,7 @@ fn elements(
     input: &[u8],
     written: &mut usize,
     out: &mut [u8],
-) -> Result<(usize, Snappy), Malformed> {
+) -> Result<(usize, Stage), DecompressError> {
     let (mut rest, mut pos) = (input, *written);
     let (mut stretch, mut was_apart) = (SHORT, false);
     let stage = loop {
@@ -137,7 +214,7 @@ fn elements(
         // whatever the element needs of them; the last few bytes of a piece are left to the
         // stages.
         let &[tag, b1, b2, b3, b4, ..] = rest else {
-            break Snappy::Tag;
+            break Stage::Tag;
         };
         let n = extra(tag);
         let value = u32::from_le_bytes([b1, b2, b3, b4]) & mask(n);
@@ -148,7 +225,7 @@ fn elements(
                 out[pos..pos + n].copy_from_slice(&rest[..n]);
                 (pos, rest) = (pos + n, &rest[n..]);
                 if n < len {
-                    break Snappy::Literal { left: len - n };
+                    break Stage::Literal { left: len - n };
                 }
             }
             Element::Copied(len) => pos += len,
@@ -159,22 +236,22 @@ fn elements(
 }
 
 /// Decompress elements in whole pieces, from `tag` and the bytes after it, `rest`, to `pos` in
-/// the page on: the bytes left, from the tag of the element it stops at, and where the page is
-/// written to. It stops near the end of either, and at an element to take exactly: a literal
-/// whose length follows its tag, or near the page's start; a four-byte copy; a corrupt copy.
+/// `out` on: the bytes left, from the tag of the element it stops at, and where `out` is written
+/// to. It stops near the end of either, and at an element to take exactly: a literal
+/// whose length follows its tag, or near the output's start; a four-byte copy; a corrupt copy.
 // Out of line, so that the code it would be inlined into cannot take its registers, and given
 // only what its loop uses: x86-64 has just enough, and `pos` on the stack cost it 0.37
 // instructions more per decompressed byte; the next tag there would hold up every element.
 #[inline(never)]
 fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (usize, usize) {
-    // With `SLOP` bytes of input after the tag and of page after `pos`, a literal the tag
+    // With `SLOP` bytes of input after the tag and of output after `pos`, a literal the tag
     // holds, or a copy that does not overlap what it writes, however near, moves as a piece of
-    // 32 bytes, and a second for an element longer than 32, from the input or the page before
+    // 32 bytes, and a second for an element longer than 32, from the input or the output before
     // `pos`. Each piece is read whole before it is written: what it reads past the element's
     // source it writes past its end (see `SLOP`). Neither which source, nor where the next tag
-    // is, takes a branch: hits' string pages switch between literal and copy at about three
+    // is, takes a branch: strings switch between literal and copy at about three
     // elements in five, which no predictor learns. A literal's offset, from the table, is its
-    // pieces' length, so its unchosen source is in the page too. A piece of 64 for every
+    // pieces' length, so its unchosen source is in the output too. A piece of 64 for every
     // element is faster on arm64, but slower on x86-64, where it is four 16-byte loads and four
     // stores.
     //
@@ -209,14 +286,14 @@ fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (us
     (rest.len() + 1, pos)
 }
 
-/// Decompress a run of numbers from the tag that `rest` starts with, to `pos` in the page on:
-/// what is left, and where the page is written to. A number is that of `offset` bytes before it
+/// Decompress a run of numbers from the tag that `rest` starts with, to `pos` in `out` on:
+/// what is left, and where `out` is written to. A number is that of `offset` bytes before it
 /// but for its low bytes, as most are in a column in no order: a literal of 1 to 4 bytes, then a
 /// copy of the others, 8 bytes in all at most, from at least 8 back.
 ///
 /// It takes the two elements in one step of the chain from tag to tag, as the word that holds
 /// the literal's tag holds the copy's too; and it writes them as one word, which is what the
-/// next number like it reads. But it finds each number by a branch, which string pages would
+/// next number like it reads. But it finds each number by a branch, which strings would
 /// mispredict, so it is only tried between stretches of [`quick`].
 // Out of line, as `quick`.
 #[inline(never)]
@@ -259,7 +336,7 @@ const MASKS: [u32; 4] = [0, 0xff, 0xffff, 0];
 
 /// What each tag says to the fast loop: its length (bits 0 to 7), and an offset (from bit 8):
 /// a one-byte copy's high bits, in place, and a short literal's pieces' length, 32 or 64
-/// bytes, so that its unchosen source is in the page. A literal whose length follows its tag
+/// bytes, so that its unchosen source is in the output. A literal whose length follows its tag
 /// has length 255 and offset 0, which fails the fast loop's test.
 const FAST: [u32; 256] = {
     let mut fast = [0; 256];
@@ -313,7 +390,7 @@ const TAGS: [u16; 256] = {
     tags
 };
 
-/// What an element does at `written` in the page.
+/// What an element does at `written` in the output.
 enum Element {
     /// A literal of this many bytes, checked to fit, follows.
     Literal(usize),
@@ -328,7 +405,12 @@ fn mask(n: usize) -> u32 {
 }
 
 /// One element, from its tag and `value`, the little-endian integer its `extra` bytes hold.
-fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Element, Malformed> {
+fn element(
+    tag: u8,
+    value: u32,
+    written: usize,
+    out: &mut [u8],
+) -> Result<Element, DecompressError> {
     let room = out.len() - written;
     let form = usize::from(TAGS[usize::from(tag)]);
     if tag & 3 == 0 {
@@ -339,24 +421,24 @@ fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Elemen
         }
         .filter(|&len| len <= room)
         .map(Element::Literal)
-        .ok_or(Malformed::Snappy);
+        .ok_or(DecompressError::Element);
     }
     let (len, offset) = (form & 0xff, form & 0x700 | value as usize);
     if offset == 0 || offset > written || len > room {
-        return Err(Malformed::Snappy);
+        return Err(DecompressError::Element);
     }
     copy_back_exact(out, written, offset, len);
     Ok(Element::Copied(len))
 }
 
-/// Bytes of input after an element's tag, and of the page from where it starts, that let
+/// Bytes of input after an element's tag, and of the output from where it starts, that let
 /// [`quick`] move it in whole pieces, past its end: a literal the tag holds, or a copy that
 /// does not overlap what it writes, in one or two pieces of 32 bytes, and a copy that does as
 /// 64 bytes of its value over and over, or in pieces of 16 or 8, or its pattern doubled, which
 /// write fewer than 16 bytes past it. Pieces of a fixed size are copies the compiler inlines,
 /// where a copy of the element's own length is a call to `memmove`. The bytes past an element's
-/// end are bytes of the page no element has written yet: the elements after it write them, and
-/// nothing reads a page before it is whole.
+/// end are bytes of the output no element has written yet: the elements after it write them, and
+/// nothing reads the output before it is whole.
 const SLOP: usize = 80;
 
 /// Pieces of an overlapping copy: of 16 or 8 bytes from at least that far back.
@@ -368,15 +450,15 @@ const PIECE: usize = 16;
 #[inline(always)]
 fn piece(out: &mut [u8], to: usize, literal: bool, input: &[u8], from: usize) {
     let input: &[u8; 32] = input[..32].try_into().unwrap();
-    let page: &[u8; 32] = out[from..][..32].try_into().unwrap();
-    let bytes = *select_unpredictable(literal, input, page);
+    let earlier: &[u8; 32] = out[from..][..32].try_into().unwrap();
+    let bytes = *select_unpredictable(literal, input, earlier);
     out[to..][..32].copy_from_slice(&bytes);
 }
 
 /// Copy `len` bytes, at most 64, from `offset` back in `out` to `pos`, `offset` less than
 /// `len`, so that the copy overlaps what it writes and repeats the last `offset` bytes: a value
 /// of 1, 2, 4 or 8 bytes written over and over; or in pieces of 16 or 8 from at least that far
-/// back; or from nearer, its pattern doubled first. Within [`SLOP`] bytes of the page from `pos`.
+/// back; or from nearer, its pattern doubled first. Within [`SLOP`] bytes of `out` from `pos`.
 #[inline(always)]
 fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
     let from = pos - offset;
@@ -432,7 +514,7 @@ fn expand(out: &mut [u8], pos: usize, from: usize, len: usize) {
     forward::<8>(out, to, from, end.saturating_sub(to));
 }
 
-/// `copy_back` exactly, near the page's end: one byte is a fill, and longer patterns are
+/// `copy_back` exactly, near the output's end: one byte is a fill, and longer patterns are
 /// copied a whole period at a time, each from the same source.
 #[inline(never)]
 fn copy_back_exact(out: &mut [u8], pos: usize, offset: usize, len: usize) {

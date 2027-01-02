@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 const MAIN = "wcol-engine";
 
 /** The crates that programs are to use. The rest are there because these are built on them. */
-const PUBLIC: ReadonlySet<string> = new Set(["wcol", "wcol-arrow", "wcol-datafusion"]);
+const PUBLIC: ReadonlySet<string> = new Set(["wcol", "wcol-arrow", "wcol-datafusion", "wcol-snappy"]);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rust = path.join(root, "rust");

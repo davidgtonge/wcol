@@ -13,11 +13,13 @@
 //!   for never comes here: the task's host gives it back at once ([`super::task::Host`]).
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
 use wcol_exec::transport::spill::{Grant, GrowPlan};
+use wcol_plan::plan::execution_graph::SentKeys;
 
 use super::claims::Claims;
 use super::io::Completion;
@@ -27,9 +29,25 @@ use super::run::{
 };
 use super::spill::Grown;
 
+/// Tasks that open once others have ended, by their places in the graph.
+#[derive(Clone, Debug)]
+pub(super) struct Waits {
+    pub tasks: Range<usize>,
+    pub ends: Range<usize>,
+}
+
+impl Waits {
+    /// The probe side's scans, for the build side's, which tell it of `keys`.
+    pub fn of(keys: &SentKeys) -> Self {
+        let [ends, tasks] = keys.places();
+        Self { tasks, ends }
+    }
+}
+
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
 pub(super) struct Table<U, T, E> {
     slots: Vec<Life<U, T, E>>,
+    waits: Option<Waits>,
     ready: Vec<usize>,
     /// Tasks ever put on `ready` since the run began, with it ([`Self::queue`]).
     queued: usize,
@@ -66,8 +84,13 @@ pub(super) enum Landed {
 }
 
 impl<U, T, E> Table<U, T, E> {
-    /// `slots`, each unopened or parked and queued, all ready.
-    pub fn new(slots: Vec<Life<U, T, E>>, claims: Claims, pool: Pool) -> Self {
+    /// `slots`, each unopened or parked and queued, all ready but those that `waits` has wait.
+    pub fn new(
+        slots: Vec<Life<U, T, E>>,
+        waits: Option<Waits>,
+        claims: Claims,
+        pool: Pool,
+    ) -> Self {
         Self {
             ready: (0..slots.len()).collect(),
             queued: 0,
@@ -75,9 +98,19 @@ impl<U, T, E> Table<U, T, E> {
             pending: slots.iter().map(|_| AtomicBool::new(false)).collect(),
             unfinished: slots.len(),
             slots,
+            waits,
             claims,
             pool,
         }
+    }
+
+    /// Whether task `at` is to open only once others have ended, and not all have.
+    fn waits(&self, at: usize) -> bool {
+        let runs = |ends: &Range<usize>| {
+            let has_ended = |life: &Life<U, T, E>| matches!(life, Life::Ended(_));
+            !self.slots[ends.clone()].iter().all(has_ended)
+        };
+        (self.waits.as_ref()).is_some_and(|waits| waits.tasks.contains(&at) && runs(&waits.ends))
     }
 
     pub fn slots(&self) -> &[Life<U, T, E>] {
@@ -129,7 +162,11 @@ impl<U, T, E> Table<U, T, E> {
     /// which is queued again once a task ends ([`Pool::open`]).
     pub fn start(&mut self, place: ReadyPlace) -> Result<Option<Started<U, T>>, BadTransition> {
         let at = self.ready.swap_remove(place.0);
-        let Some(room) = self.pool.open(at) else {
+        let room = match self.waits(at) {
+            true => None,
+            false => self.pool.open(at),
+        };
+        let Some(room) = room else {
             self.slots[at].turned_away()?;
             return Ok(None);
         };

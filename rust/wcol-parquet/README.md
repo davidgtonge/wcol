@@ -26,8 +26,8 @@ a change.
 It always reads Snappy. The features `gzip` and `zstd` add GZIP and ZSTD pages, and are on by
 default. `zstd` needs a C compiler.
 
-It is built on `wcol-data` and `wcol-predicate`. `wcol-exec`, `wcol-plan`, `wcol`, `wcol-server` and
-`wcol-datafusion` use it.
+It is built on `wcol-data`, `wcol-predicate` and `wcol-snappy`. `wcol-exec`, `wcol-plan`, `wcol`,
+`wcol-server` and `wcol-datafusion` use it.
 
 ## Tests
 

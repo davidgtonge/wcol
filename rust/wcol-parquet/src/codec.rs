@@ -1,5 +1,5 @@
 //! Page compression: the codecs the scanner decodes, and decompression into the caller's page
-//! buffer.
+//! buffer. Snappy is `wcol-snappy`'s.
 //!
 //! A page's stored bytes may arrive in pieces of any size, as reads complete:
 //! [`Decompressor::feed`] takes each in turn, keeping between pieces only a few bytes of an
@@ -11,12 +11,12 @@
 //! feature, and ZSTD only with `zstd`: without it, [`Codec::decodes`] is false, and a scan of
 //! such a chunk is refused when it starts, so it never reaches a [`Decompressor`].
 
-use self::snappy::{snappy, Snappy};
+use wcol_snappy::DecompressError;
+
 use crate::{Error, Malformed};
 
 #[cfg(feature = "gzip")]
 mod gzip;
-mod snappy;
 #[cfg(feature = "zstd")]
 mod zstd;
 
@@ -103,9 +103,10 @@ pub struct Decompressor {
     #[cfg(feature = "zstd")]
     zstd: Option<zstd::Stream>,
     stage: Stage,
-    /// Bytes of the page written.
+    /// Bytes of the page written. A Snappy block counts its own.
     written: usize,
-    held: Held,
+    #[cfg(feature = "gzip")]
+    held: gzip::Held,
 }
 
 /// Where decompression is in its page.
@@ -115,18 +116,11 @@ enum Stage {
     #[default]
     Idle,
     Copy,
-    Snappy(Snappy),
+    Snappy(wcol_snappy::Decoder),
     #[cfg(feature = "gzip")]
     Gzip(gzip::Stage),
     #[cfg(feature = "zstd")]
     Zstd(zstd::Frame),
-}
-
-/// The bytes of a short header (a Snappy element's, or gzip's) cut by the end of a piece.
-#[derive(Clone, Copy, Debug, Default)]
-struct Held {
-    bytes: [u8; 10],
-    len: usize,
 }
 
 impl Decompressor {
@@ -159,9 +153,12 @@ impl Decompressor {
     pub fn start(&mut self, codec: Codec) {
         self.stage = match codec {
             Codec::Uncompressed => Stage::Copy,
-            Codec::Snappy => Stage::Snappy(Snappy::Length { value: 0, shift: 0 }),
+            Codec::Snappy => Stage::Snappy(wcol_snappy::Decoder::default()),
             #[cfg(feature = "gzip")]
-            Codec::Gzip => Stage::Gzip(gzip::Stage::Header),
+            Codec::Gzip => {
+                self.held = gzip::Held::default();
+                Stage::Gzip(gzip::Stage::Header)
+            }
             #[cfg(not(feature = "gzip"))]
             Codec::Gzip => unreachable!("a scan refuses gzip chunks without the gzip feature"),
             #[cfg(feature = "zstd")]
@@ -174,14 +171,13 @@ impl Decompressor {
             Codec::Zstd => unreachable!("a scan refuses ZSTD chunks without the zstd feature"),
         };
         self.written = 0;
-        self.held.len = 0;
     }
 
     /// Decompress the next piece of the page's stored bytes into `out`: the whole page, the
     /// header's uncompressed size, holding what earlier pieces wrote. Bytes past the page's
     /// end are an error.
     pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<(), Malformed> {
-        let (held, written) = (&mut self.held, &mut self.written);
+        let written = &mut self.written;
         match &mut self.stage {
             Stage::Idle => unreachable!("a page is started before it is fed"),
             Stage::Copy => {
@@ -191,9 +187,12 @@ impl Decompressor {
                 *written = end;
                 Ok(())
             }
-            Stage::Snappy(stage) => snappy(stage, held, written, input, out),
+            Stage::Snappy(block) => Ok(block.feed(input, out)?),
             #[cfg(feature = "gzip")]
-            Stage::Gzip(stage) => gzip::feed(stage, &mut self.inflate, held, written, input, out),
+            Stage::Gzip(stage) => {
+                let (inflate, held) = (&mut self.inflate, &mut self.held);
+                gzip::feed(stage, inflate, held, written, input, out)
+            }
             #[cfg(feature = "zstd")]
             Stage::Zstd(frame) => {
                 let stream = self.zstd.as_mut().expect("a page of ZSTD started");
@@ -207,8 +206,8 @@ impl Decompressor {
     pub fn finish(&mut self, out: &[u8]) -> Result<(), Malformed> {
         let whole = match std::mem::take(&mut self.stage) {
             Stage::Idle => unreachable!("a page is started before it is finished"),
-            Stage::Copy | Stage::Snappy(Snappy::Tag) => self.written == out.len(),
-            Stage::Snappy(_) => false,
+            Stage::Copy => self.written == out.len(),
+            Stage::Snappy(block) => return Ok(block.finish(out)?),
             #[cfg(feature = "gzip")]
             Stage::Gzip(gzip::Stage::End) if self.written != out.len() => {
                 return Err(Malformed::PageSize)
@@ -240,25 +239,15 @@ impl Decompressor {
     }
 }
 
-/// The next `n` bytes, at most 10, from `input` after any held from earlier pieces; `None`,
-/// holding them, when `input` ends first.
-fn gather(held: &mut Held, input: &mut &[u8], n: usize) -> Option<[u8; 10]> {
-    let mut bytes = [0; 10];
-    if held.len == 0 {
-        if let Some((first, rest)) = input.split_at_checked(n) {
-            bytes[..n].copy_from_slice(first);
-            *input = rest;
-            return Some(bytes);
+impl From<DecompressError> for Malformed {
+    fn from(error: DecompressError) -> Self {
+        match error {
+            DecompressError::Length => Self::Varint,
+            DecompressError::OutputSize => Self::PageSize,
+            DecompressError::Element => Self::Snappy,
+            DecompressError::Truncated => Self::Truncated,
         }
     }
-    let k = (n - held.len).min(input.len());
-    held.bytes[held.len..held.len + k].copy_from_slice(&input[..k]);
-    (held.len, *input) = (held.len + k, &input[k..]);
-    if held.len < n {
-        return None;
-    }
-    held.len = 0;
-    Some(held.bytes)
 }
 
 #[cfg(test)]

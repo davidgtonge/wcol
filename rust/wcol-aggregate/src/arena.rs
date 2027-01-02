@@ -34,14 +34,6 @@ impl Kind {
         }
     }
 
-    /// The longest state of this kind.
-    pub const fn max_bytes(self) -> usize {
-        match self {
-            Kind::Sketch => sketch::MAX_SKETCH,
-            Kind::Text => text::MAX_STATE,
-        }
-    }
-
     /// The length of the state of this kind whose first [`HEAD`] bytes are `head`, or `None`
     /// when no valid one starts so: for framing bytes not yet checked, as a spill run's.
     pub fn framed_len(self, head: &[u8]) -> Option<usize> {

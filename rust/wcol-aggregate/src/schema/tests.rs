@@ -1,7 +1,10 @@
 use super::row_key::fold;
 use super::*;
+use crate::frame;
 use crate::pack::{CANONICAL, MAX_FIXED};
+use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use crate::testutil::spec;
+use crate::text::MAX_TEXT;
 use crate::{ConfigError, Invalid};
 
 #[test]
@@ -100,27 +103,60 @@ fn an_aggregate_s_kind_keeps_its_number_and_a_schema_its_fingerprint() {
 }
 
 /// A run's shape marks which held states are text, by their order among the held states
-/// ([`run::Shape::texts`]), and a row holds at most three, so the mask never needs more bits:
-/// a fourth does not fit a frame.
+/// ([`run::Shape::texts`]). Three sketches fill a frame; a fourth held state is a text, which
+/// holds less.
 #[test]
-fn held_states_mark_their_texts_and_a_row_holds_at_most_three() {
-    let held = |aggs: &[Agg]| {
-        let kind = |agg| match agg {
-            Agg::MinText => AggKind::Min,
-            Agg::MaxText => AggKind::Max,
-            Agg::Sketch => AggKind::ApproxDistinct,
-            _ => AggKind::CountStar,
-        };
-        Schema::new(
-            &[KeyKind::Int],
-            aggs.iter().map(|&agg| spec(kind(agg), agg)).collect(),
-        )
-    };
+fn held_states_mark_their_texts() {
     let s = held(&[Agg::MinText, Agg::Count, Agg::Sketch, Agg::MaxText]).unwrap();
     assert_eq!((s.sketches(), s.texts()), (3, 0b101));
-    let four = held(&[Agg::Sketch, Agg::MinText, Agg::MaxText, Agg::MaxText]);
     let too_large = Err(ConfigError::Invalid(Invalid::RowTooLarge));
-    assert_eq!(four.map(drop), too_large);
+    assert_eq!(held(&[Agg::Sketch; 4]).map(drop), too_large);
+    // A run's shape has a bit for each of 32 held states.
+    assert_eq!(held(&[Agg::MinText; 32]).unwrap().texts(), u32::MAX);
+    assert_eq!(held(&[Agg::MinText; 33]).map(drop), too_large);
+}
+
+/// The longest value each text holds: [`MAX_TEXT`] while a row of such values fits a frame,
+/// then an equal share of the frame, of which string keys take one too.
+#[test]
+fn the_more_texts_a_row_holds_the_shorter_each_may_be() {
+    let max = |keys: &[KeyKind], texts| {
+        let specs = vec![spec(AggKind::Min, Agg::MinText); texts];
+        Schema::new(keys, specs).unwrap()
+    };
+    let int: &[KeyKind] = &[KeyKind::Int];
+    let string: &[KeyKind] = &[KeyKind::String];
+    for keys in [int, string] {
+        assert_eq!(max(keys, 3).max_text(), MAX_TEXT);
+    }
+    for (texts, of_int, of_string) in [(4, 16338, 13069), (8, 8158, 7251), (16, 4068, 3829)] {
+        assert_eq!(max(int, texts).max_text(), of_int, "{texts}");
+        assert_eq!(max(string, texts).max_text(), of_string, "{texts}");
+    }
+    for keys in [&[][..], int, string] {
+        for texts in 1..=32 {
+            let s = max(keys, texts);
+            let longest = frame::one_row_bytes(&s, s.key_fixed());
+            assert!(HEADER_BYTES + longest <= MAX_PAYLOAD, "{texts} texts");
+            // A string key keeps a share of the frame as long as a value's.
+            let room = s.max_key_bytes() - s.key_fixed();
+            assert!(
+                keys != string || room >= s.max_text().min(MAX_TEXT - 200),
+                "{texts} texts leave {room}"
+            );
+        }
+    }
+}
+
+fn held(aggs: &[Agg]) -> Result<Schema, ConfigError> {
+    let kind = |agg| match agg {
+        Agg::MinText => AggKind::Min,
+        Agg::MaxText => AggKind::Max,
+        Agg::Sketch => AggKind::ApproxDistinct,
+        _ => AggKind::CountStar,
+    };
+    let specs = aggs.iter().map(|&agg| spec(kind(agg), agg)).collect();
+    Schema::new(&[KeyKind::Int], specs)
 }
 
 #[test]

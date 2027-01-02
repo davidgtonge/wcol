@@ -484,6 +484,8 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
     sealInputsOnNode(this.requireActive(params).ingress, params);
   }
 
+  async reach(): Promise<void> {}
+
   async placement(): Promise<ReducerPlacementFacts> {
     return { colo: await coloOnce(), runtime: "node" };
   }

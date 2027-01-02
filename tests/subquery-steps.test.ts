@@ -189,7 +189,8 @@ describe("the nodes of a job's later graphs", () => {
         env: { WCOL_JOB_SYNC_MS: "0" },
         // The first attempt's scans never start, so its reducers wait for them; nothing of it is heard again.
         before: ({ method, params }) => {
-          const { executionAttempt } = params as { executionAttempt: number };
+          // `reach` and `placement` take none.
+          const executionAttempt = (params as { executionAttempt: number } | undefined)?.executionAttempt;
           if (executionAttempt === 1 && method === "runTask") return lost;
           if (executionAttempt === 2) atNext ??= held();
         },

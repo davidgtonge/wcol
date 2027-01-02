@@ -261,6 +261,8 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
     });
   }
 
+  async reach(): Promise<void> {}
+
   async placement(): Promise<ReducerPlacementFacts> {
     // Read before the wait: the reducer may end meanwhile.
     const placed = placedOf(this.reducer);

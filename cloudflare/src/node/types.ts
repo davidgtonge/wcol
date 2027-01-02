@@ -141,6 +141,8 @@ export type ReducerPlacementFacts =
 
 /** What the object of a task that takes edges answers, a node (`node.ts`) or a container (`reducer-container.ts`). */
 export type ReducerNode = {
+  /** Answers once the object runs, whatever it does: asked before a call that cannot be sent again. */
+  reach(): Promise<void>;
   prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle>;
   acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }>;
   completeScan(params: CompleteScanParams): Promise<void>;

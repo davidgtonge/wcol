@@ -63,6 +63,7 @@ async function runIntoEdges(
       partition,
       stream,
       reducerRuntime: output.reducerRuntime,
+      signal: abort.signal,
     }),
   );
   try {

@@ -33,9 +33,14 @@ export async function acceptHashPartition(
     partition: number;
     stream: ReadableStream<Uint8Array>;
     reducerRuntime: ReducerRuntime;
+    signal: AbortSignal;
   },
 ): Promise<void> {
   const stub = reducerStub(env, params.jobId, params.executionAttempt, params.dest.slot, params.reducerRuntime);
+  // A call on its way to an object that is still starting can drop. The runtime sends it again,
+  // but not one that carries a stream: that edge would be lost, and the attempt with it.
+  await stub.reach();
+  params.signal.throwIfAborted();
   await stub.acceptEdge({
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
@@ -76,6 +81,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       partition: port,
       stream,
       reducerRuntime: params.reducerRuntime,
+      signal: scanAbort.signal,
     }).then(admitted, (error: unknown) => {
       admitted();
       throw error;

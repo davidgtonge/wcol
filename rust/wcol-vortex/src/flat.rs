@@ -32,6 +32,10 @@ fn follow(buf: &[u8], at: usize) -> WcolResult<usize> {
     }
 }
 
+pub fn utf8(bytes: &[u8]) -> WcolResult<&str> {
+    std::str::from_utf8(bytes).map_err(|_| damaged("a name that is not UTF-8"))
+}
+
 #[derive(Clone, Copy)]
 pub struct Table<'a> {
     buf: &'a [u8],
@@ -52,6 +56,10 @@ impl<'a> Table<'a> {
             buf,
             at: follow(buf, 0)?,
         })
+    }
+
+    pub fn position(self) -> usize {
+        self.at
     }
 
     /// Where field `n` lies, if the table holds it.
@@ -121,7 +129,7 @@ impl<'a> Table<'a> {
     }
 
     pub fn string(self, n: usize) -> WcolResult<&'a str> {
-        std::str::from_utf8(self.bytes(n)?).map_err(|_| damaged("a name that is not UTF-8"))
+        utf8(self.bytes(n)?)
     }
 }
 
@@ -135,15 +143,15 @@ impl<'a> Vector<'a> {
         })
     }
 
-    /// Element `i` of a vector of strings.
-    pub fn string(self, i: usize) -> WcolResult<&'a str> {
+    /// The bytes of element `i` of a vector of strings.
+    pub fn bytes(self, i: usize) -> WcolResult<&'a [u8]> {
+        debug_assert!(i < self.len);
         let start = follow(self.buf, self.at + 4 * i)?;
         let len = u32_at(self.buf, start)? as usize;
-        let bytes = (start + 4)
+        (start + 4)
             .checked_add(len)
             .and_then(|end| self.buf.get(start + 4..end))
-            .ok_or_else(|| damaged("a string runs past the metadata"))?;
-        std::str::from_utf8(bytes).map_err(|_| damaged("a name that is not UTF-8"))
+            .ok_or_else(|| damaged("a string runs past the metadata"))
     }
 
     /// Element `i` of a vector of structs of `N` bytes.

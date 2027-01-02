@@ -88,16 +88,16 @@ fn unpack<P: Packed, T: Value>(
     }
 }
 
-pub(super) fn numbers<T: Value>(
-    decoder: Decoder<'_>,
-    node: &Node,
+pub(super) fn numbers<'a, T: Value>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     ptype: PType,
     shape: Shape,
     range: Range<usize>,
     out: &mut Out<T>,
     cache: &mut Cache<Out<T>>,
 ) -> WcolResult<()> {
-    let metadata = Message(&node.metadata);
+    let metadata = Message(node.metadata);
     let width = usize_of(metadata.uint(1)?)?;
     let offset = usize_of(metadata.uint(2)?)?;
     let patches = metadata.message(3)?;

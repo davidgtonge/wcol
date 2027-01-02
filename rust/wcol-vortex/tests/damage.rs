@@ -12,6 +12,22 @@ fn small() -> Vec<u8> {
 /// What DuckDB reads of the same rows.
 const EXPECTED: &str = include_str!("fixtures/small.digests");
 
+/// Runs `each` over parts of `cases`, one on each core, and adds up what they count. A panic
+/// in any fails the test.
+fn on_every_core<T: Sync>(cases: &[T], each: impl Fn(&[T]) -> usize + Sync) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = cases
+            .chunks(cases.len().div_ceil(cores).max(1))
+            .map(|part| scope.spawn(|| each(part)))
+            .collect();
+        parts
+            .into_iter()
+            .map(|part| part.join().expect("no panic"))
+            .sum()
+    })
+}
+
 /// Scans every column of `file` together, in batches that cross its blocks of 1,024.
 fn scan_all(file: &[u8]) -> Result<(), String> {
     let columns = footer(file, file.len())
@@ -52,12 +68,20 @@ fn a_file_cut_at_any_byte_is_an_error() {
 fn a_file_short_of_bytes_anywhere_is_an_error_or_rows() {
     let file = small();
     let mut rng = Rng(11);
-    for _ in 0..200 {
-        let at = rng.below(file.len() as u64) as usize;
-        let mut cut = file.clone();
-        cut.drain(at..(at + 1 + rng.below(64) as usize).min(file.len()));
-        let _ = scan_all(&cut);
-    }
+    let cuts: Vec<std::ops::Range<usize>> = (0..200)
+        .map(|_| {
+            let at = rng.below(file.len() as u64) as usize;
+            at..(at + 1 + rng.below(64) as usize).min(file.len())
+        })
+        .collect();
+    on_every_core(&cuts, |cuts| {
+        for range in cuts {
+            let mut cut = file.clone();
+            cut.drain(range.clone());
+            let _ = scan_all(&cut);
+        }
+        0
+    });
 }
 
 #[test]
@@ -68,15 +92,18 @@ fn a_flipped_byte_is_an_error_or_rows() {
     let anywhere = std::iter::repeat_with(|| rng.below(file.len() as u64) as usize).take(300);
     let mut flips: Vec<usize> = anywhere.collect();
     flips.extend((file.len().saturating_sub(6 << 10)..file.len()).step_by(8));
-    let mut flipped = file.clone();
-    let mut errors = 0;
-    for at in flips {
-        for mask in [0x01, 0xff] {
-            flipped[at] ^= mask;
-            errors += usize::from(scan_all(&flipped).is_err());
-            flipped[at] ^= mask;
+    let errors = on_every_core(&flips, |flips| {
+        let mut flipped = file.clone();
+        let mut errors = 0;
+        for &at in flips {
+            for mask in [0x01, 0xff] {
+                flipped[at] ^= mask;
+                errors += usize::from(scan_all(&flipped).is_err());
+                flipped[at] ^= mask;
+            }
         }
-    }
+        errors
+    });
     assert!(errors > 50, "damage found only {errors} times");
 }
 

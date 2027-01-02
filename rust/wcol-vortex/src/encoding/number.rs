@@ -28,7 +28,7 @@ macro_rules! integer {
         }
     )*};
 }
-integer!(u8 i32 i64 u64);
+integer!(u8 u16 i32 i64 u64);
 
 impl Value for f32 {
     fn from_bits(bits: u64) -> Self {
@@ -88,10 +88,10 @@ impl<T: Value> Out<T> {
     }
 }
 
-/// Appends rows `range` of the array at `at`, of `ptype` (a boolean is `U8`), to `out`.
-pub(crate) fn numbers<T: Value>(
-    decoder: Decoder<'_>,
-    at: usize,
+/// Appends rows `range` of the array `node`, of `ptype` (a boolean is `U8`), to `out`.
+pub(crate) fn numbers<'a, T: Value>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     ptype: PType,
     shape: Shape,
     range: Range<usize>,
@@ -101,7 +101,6 @@ pub(crate) fn numbers<T: Value>(
     if range.start > range.end || range.end > shape.len {
         return Err(damaged("rows past an array's end"));
     }
-    let node = decoder.node(at);
     let start = out.values.len();
     let rows = range.len();
     let value = |bits| T::from_bits(ptype.extend(bits));
@@ -126,7 +125,7 @@ pub(crate) fn numbers<T: Value>(
         }
         Encoding::Bool => {
             let buffer = decoder.buffer(node, 0)?;
-            let offset = usize_of(Message(&node.metadata).uint(1)?)?;
+            let offset = usize_of(Message(node.metadata).uint(1)?)?;
             let bits = offset
                 .checked_add(shape.len)
                 .filter(|bits| bits.div_ceil(8) <= buffer.len());
@@ -149,7 +148,7 @@ pub(crate) fn numbers<T: Value>(
             out.fill(held, rows);
         }
         Encoding::Sequence => {
-            let metadata = Message(&node.metadata);
+            let metadata = Message(node.metadata);
             let bits = |number| -> WcolResult<u64> {
                 let held = metadata
                     .message(number)?
@@ -180,7 +179,7 @@ pub(crate) fn numbers<T: Value>(
             }
         }
         Encoding::FrameOfReference => {
-            let Scalar::Bits(reference) = decoder.scalar(&node.metadata)? else {
+            let Scalar::Bits(reference) = decoder.scalar(node.metadata)? else {
                 return Err(damaged("a frame of reference that is no number"));
             };
             let child = decoder.child(node, 0)?;
@@ -192,7 +191,7 @@ pub(crate) fn numbers<T: Value>(
         Encoding::BitPacked => bitpacked::numbers(decoder, node, ptype, shape, range, out, cache)?,
         Encoding::RunEnd => {
             let (runs, rows) = decoder.runs(node, range)?;
-            let count = usize_of(Message(&node.metadata).uint(2)?)?;
+            let count = usize_of(Message(node.metadata).uint(2)?)?;
             let mut values = Out::default();
             let of = Shape {
                 len: count,
@@ -203,7 +202,7 @@ pub(crate) fn numbers<T: Value>(
             out.gather(&values, &rows, None)?;
         }
         Encoding::Dict => {
-            let metadata = Message(&node.metadata);
+            let metadata = Message(node.metadata);
             let len = usize_of(metadata.uint(1)?)?;
             let codes_ptype = PType::from_code(metadata.uint(2)?)?;
             if !codes_ptype.is_unsigned() {
@@ -227,23 +226,21 @@ pub(crate) fn numbers<T: Value>(
                 &mut codes,
                 &mut Cache::new(),
             )?;
-            if !cache.contains_key(&at) {
-                if len
-                    .checked_mul(size_of::<T>() + 1)
-                    .is_none_or(|bytes| bytes > decoder.limit)
-                {
-                    return Err(refused("a dictionary larger than the budget"));
-                }
+            if !cache.contains_key(&node.key()) {
+                let bytes = len.saturating_mul(size_of::<T>() + 1);
+                decoder
+                    .room
+                    .take(bytes, "a dictionary larger than the budget")?;
                 let mut values = Out::default();
                 let of = Shape { len, ..shape };
                 let child = decoder.child(node, 1)?;
                 numbers(decoder, child, ptype, of, 0..len, &mut values, cache)?;
-                cache.insert(at, values);
+                cache.insert(node.key(), values);
             }
-            out.gather(&cache[&at], &codes.values, Some(&codes.present))?;
+            out.gather(&cache[&node.key()], &codes.values, Some(&codes.present))?;
         }
         Encoding::Sparse => {
-            let metadata = Message(&node.metadata)
+            let metadata = Message(node.metadata)
                 .message(1)?
                 .ok_or_else(|| damaged("a sparse array without patches"))?;
             let fill = match decoder.scalar(decoder.buffer(node, 0)?)? {
@@ -276,9 +273,9 @@ pub(super) fn out_from<T>(out: &mut Out<T>, start: usize) -> (&mut [T], &mut [u8
 }
 
 /// Writes the patches of `node`, whose values are its second child, over a range's rows.
-pub(super) fn patch<T: Value>(
-    decoder: Decoder<'_>,
-    node: &Node,
+pub(super) fn patch<'a, T: Value>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     ptype: PType,
     shape: Shape,
     patches: &super::Patches,
@@ -308,9 +305,9 @@ pub(super) fn patch<T: Value>(
 }
 
 /// Marks NULL the rows of `range` that `node`'s validity child, if at `i`, says are.
-pub(super) fn set_validity(
-    decoder: Decoder<'_>,
-    node: &Node,
+pub(super) fn set_validity<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     i: usize,
     shape: Shape,
     range: Range<usize>,

@@ -4,20 +4,20 @@
 //! a planned column's chunk: a column has one segment of data resident, and no value is copied
 //! to make up a batch.
 //!
-//! [`Config::memory_bytes`] bounds the segments held, the dictionaries decoded and the batch.
-//! Not counted: the numbers a decoder holds on its way (codes, run ends, offsets), which are
-//! eight bytes a row of the batch for each level of an array; the arrays' trees; and what a
-//! vector holds past its length.
+//! [`Config::memory_bytes`] bounds the segments held, the dictionaries decoded, the batch and
+//! the text on the way to it. Not counted: the numbers a decoder holds on its way (run ends,
+//! offsets, patches), which are eight bytes for each row of the batch, or entry of a dictionary,
+//! and each level of an array; and what a vector holds past its length.
 
 use std::mem;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatValues, IntValues, WcolColumn};
 
-use crate::encoding::{numbers, text, Cache, Decoder, Out, Shape, Text, Value};
+use crate::encoding::{numbers, text, Cache, Decoder, Out, Room, Shape, Text, Value};
 use crate::footer::Footer;
-use crate::layout::{Chunk, Column, Dictionary};
-use crate::segment::{self, Segment};
+use crate::layout::{Chunk, Column};
+use crate::segment::{self, ArrayId, Node, Segment};
 use crate::types::{PType, Type};
 use crate::{damaged, refused};
 
@@ -165,9 +165,9 @@ impl Data {
             Type::Number(F64) => Self::F64(Numbers::new(F64)),
             Type::Number(U64 | F16) => return Err(refused("this number type")),
             Type::Utf8 | Type::Binary => Self::Text(Strings {
-                out: Text::new(0),
+                out: Text::default(),
                 cache: Cache::new(),
-                dictionary: Text::new(0),
+                dictionary: Text::default(),
             }),
         })
     }
@@ -196,6 +196,25 @@ impl Data {
                     .map(|text| text.bytes.len() + 5 * text.present.len());
                 strings.out.bytes.len() + dictionaries.sum::<usize>()
             }
+        }
+    }
+
+    /// Drops the text of the batch lent last, capacity and all: it counts no more.
+    fn release_batch(&mut self) {
+        if let Self::Text(strings) = self {
+            strings.out = Text::default();
+        }
+    }
+
+    /// Drops the dictionary of the layout read before.
+    fn release_dictionary(&mut self) {
+        match self {
+            Self::Bool(typed) => typed.dictionary = Out::default(),
+            Self::I32(typed) => typed.dictionary = Out::default(),
+            Self::I64(typed) => typed.dictionary = Out::default(),
+            Self::F32(typed) => typed.dictionary = Out::default(),
+            Self::F64(typed) => typed.dictionary = Out::default(),
+            Self::Text(strings) => strings.dictionary = Text::default(),
         }
     }
 
@@ -412,25 +431,25 @@ impl Scanner {
             let left = chunk.rows - planned.row as u64;
             rows = rows.min(usize::try_from(left).unwrap_or(usize::MAX));
         }
+        for planned in &mut self.planned {
+            planned.data.release_batch();
+        }
         for at in 0..self.planned.len() {
-            let held: usize = self.planned.iter().map(|p| p.data.held_bytes()).sum();
+            let column = &self.footer.columns[self.planned[at].index];
+            let chunk = column.chunks[self.planned[at].chunk];
+            let ids = &self.footer.array_ids;
+            let named = |e: WcolError| e.context(format_args!("column {}", column.name));
+            if let Some(of) = chunk.dictionary {
+                if self.planned[at].decoded != Some(of) {
+                    self.planned[at].data.release_dictionary();
+                    let room = room(self.spare, &self.planned);
+                    decode_dictionary(&mut self.planned[at], column, of, ids, &room)
+                        .map_err(named)?;
+                }
+            }
+            let room = room(self.spare, &self.planned);
             let planned = &mut self.planned[at];
-            let column = &self.footer.columns[planned.index];
-            let chunk = column.chunks[planned.chunk];
-            // Its last batch's text goes as this one's comes.
-            let held = match &planned.data {
-                Data::Text(strings) => held - strings.out.bytes.len(),
-                _ => held,
-            };
-            decode_column(
-                planned,
-                column,
-                chunk,
-                rows,
-                self.spare.saturating_sub(held),
-                &self.footer.array_ids,
-            )
-            .map_err(|e| e.context(format_args!("column {}", column.name)))?;
+            decode_column(planned, column, chunk, rows, ids, &room).map_err(named)?;
             planned.row += rows;
             if planned.row as u64 == chunk.rows {
                 planned.chunk += 1;
@@ -444,10 +463,16 @@ impl Scanner {
     }
 }
 
+/// What is left for dictionaries and text, given what the columns hold.
+fn room(spare: usize, planned: &[Planned]) -> Room {
+    let held: usize = planned.iter().map(|p| p.data.held_bytes()).sum();
+    Room::new(spare.saturating_sub(held))
+}
+
 /// The parsed segment of a slot that has been read.
-fn parsed<'a>(slot: &'a mut Slot, ids: &[String]) -> WcolResult<&'a Segment> {
+fn parsed(slot: &mut Slot) -> WcolResult<&Segment> {
     if let Slot::Read(bytes) = slot {
-        *slot = Slot::Parsed(segment::parse(mem::take(bytes), ids)?);
+        *slot = Slot::Parsed(segment::parse(mem::take(bytes))?);
     }
     match slot {
         Slot::Parsed(segment) => Ok(segment),
@@ -464,42 +489,30 @@ fn decode_column(
     column: &Column,
     chunk: Chunk,
     rows: usize,
-    limit: usize,
-    ids: &[String],
+    ids: &[ArrayId],
+    room: &Room,
 ) -> WcolResult<()> {
     let range = planned.row..planned.row + rows;
     let len = usize::try_from(chunk.rows).map_err(|_| refused("a chunk of so many rows"))?;
-    let nullable = column.nullable;
-    let shape = Shape { len, nullable };
-
-    if let Some(of) = chunk.dictionary {
-        if planned.decoded != Some(of) {
-            let dictionary = column.dictionaries[of];
-            let segment = parsed(&mut planned.dictionary_slot, ids)?;
-            let decoder = Decoder::new(segment, limit);
-            decode_dictionary(decoder, dictionary, nullable, &mut planned.data)?;
-            // What is held from here on is the values.
-            planned.dictionary_slot = Slot::Empty;
-            planned.dictionary_segment = None;
-            planned.decoded = Some(of);
-        }
-    }
-    let segment = parsed(&mut planned.slot, ids)?;
-    let decoder = Decoder::new(segment, limit);
+    let shape = Shape {
+        len,
+        nullable: column.nullable,
+    };
+    let decoder = Decoder::new(parsed(&mut planned.slot)?, ids, room);
+    let root = decoder.root()?;
 
     let Some(of) = chunk.dictionary else {
         return match &mut planned.data {
-            Data::Bool(typed) => typed.decode(decoder, shape, range),
-            Data::I32(typed) => typed.decode(decoder, shape, range),
-            Data::I64(typed) => typed.decode(decoder, shape, range),
-            Data::F32(typed) => typed.decode(decoder, shape, range),
-            Data::F64(typed) => typed.decode(decoder, shape, range),
+            Data::Bool(typed) => typed.decode(decoder, root, shape, range),
+            Data::I32(typed) => typed.decode(decoder, root, shape, range),
+            Data::I64(typed) => typed.decode(decoder, root, shape, range),
+            Data::F32(typed) => typed.decode(decoder, root, shape, range),
+            Data::F64(typed) => typed.decode(decoder, root, shape, range),
             Data::Text(strings) => {
                 strings.out.clear();
-                strings.out.limit = limit;
                 text(
                     decoder,
-                    0,
+                    root,
                     shape,
                     range,
                     &mut strings.out,
@@ -512,7 +525,7 @@ fn decode_column(
     let ptype = column.dictionaries[of].codes;
     numbers(
         decoder,
-        0,
+        root,
         ptype,
         shape,
         range,
@@ -527,25 +540,26 @@ fn decode_column(
         Data::F64(typed) => typed.gather(&codes),
         Data::Text(strings) => {
             strings.out.clear();
-            strings.out.limit = limit;
+            let valid = Some(&codes.present[..]);
             strings
                 .out
-                .gather(&strings.dictionary, &codes.values, Some(&codes.present))
+                .gather(&strings.dictionary, &codes.values, valid, room)
         }
     }
 }
 
 impl<T: Value> Numbers<T> {
-    fn decode(
+    fn decode<'a>(
         &mut self,
-        decoder: Decoder<'_>,
+        decoder: Decoder<'a>,
+        node: Node<'a>,
         shape: Shape,
         range: std::ops::Range<usize>,
     ) -> WcolResult<()> {
         self.out.clear();
         numbers(
             decoder,
-            0,
+            node,
             self.ptype,
             shape,
             range,
@@ -561,30 +575,34 @@ impl<T: Value> Numbers<T> {
     }
 }
 
+/// Decodes the dictionary `of` a column's layout, whose segment has been read.
 fn decode_dictionary(
-    decoder: Decoder<'_>,
-    dictionary: Dictionary,
-    nullable: bool,
-    data: &mut Data,
+    planned: &mut Planned,
+    column: &Column,
+    of: usize,
+    ids: &[ArrayId],
+    room: &Room,
 ) -> WcolResult<()> {
+    let dictionary = column.dictionaries[of];
     // A value or an offset, and a presence, before any text.
-    let len = usize::try_from(dictionary.len)
-        .ok()
-        .filter(|len| {
-            len.checked_mul(9)
-                .is_some_and(|fixed| fixed <= decoder.limit)
-        })
-        .ok_or_else(|| refused("a dictionary larger than the budget"))?;
-    let shape = Shape { len, nullable };
-    fn values<T: Value>(
-        decoder: Decoder<'_>,
+    let len = usize::try_from(dictionary.len).unwrap_or(usize::MAX);
+    let fixed = len.saturating_mul(planned.data.row_bytes());
+    room.take(fixed, "a dictionary larger than the budget")?;
+    let shape = Shape {
+        len,
+        nullable: column.nullable,
+    };
+    let decoder = Decoder::new(parsed(&mut planned.dictionary_slot)?, ids, room);
+    let root = decoder.root()?;
+    fn values<'a, T: Value>(
+        decoder: Decoder<'a>,
+        root: Node<'a>,
         typed: &mut Numbers<T>,
         shape: Shape,
     ) -> WcolResult<()> {
-        typed.dictionary.clear();
         numbers(
             decoder,
-            0,
+            root,
             typed.ptype,
             shape,
             0..shape.len,
@@ -592,23 +610,24 @@ fn decode_dictionary(
             &mut Cache::new(),
         )
     }
-    match data {
-        Data::Bool(typed) => values(decoder, typed, shape),
-        Data::I32(typed) => values(decoder, typed, shape),
-        Data::I64(typed) => values(decoder, typed, shape),
-        Data::F32(typed) => values(decoder, typed, shape),
-        Data::F64(typed) => values(decoder, typed, shape),
-        Data::Text(strings) => {
-            strings.dictionary.clear();
-            strings.dictionary.limit = decoder.limit - 9 * len;
-            text(
-                decoder,
-                0,
-                shape,
-                0..len,
-                &mut strings.dictionary,
-                &mut Cache::new(),
-            )
-        }
-    }
+    match &mut planned.data {
+        Data::Bool(typed) => values(decoder, root, typed, shape),
+        Data::I32(typed) => values(decoder, root, typed, shape),
+        Data::I64(typed) => values(decoder, root, typed, shape),
+        Data::F32(typed) => values(decoder, root, typed, shape),
+        Data::F64(typed) => values(decoder, root, typed, shape),
+        Data::Text(strings) => text(
+            decoder,
+            root,
+            shape,
+            0..len,
+            &mut strings.dictionary,
+            &mut Cache::new(),
+        ),
+    }?;
+    // What is held from here on is the values.
+    planned.dictionary_slot = Slot::Empty;
+    planned.dictionary_segment = None;
+    planned.decoded = Some(of);
+    Ok(())
 }

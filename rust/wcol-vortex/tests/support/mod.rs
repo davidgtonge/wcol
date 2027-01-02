@@ -1,6 +1,8 @@
 //! A host that scans a file held in memory, and the digests of what it reads, as
 //! `tests/fixtures/make.py` writes them for DuckDB's reading.
 
+#![allow(dead_code, reason = "each test binary uses its part")]
+
 use std::fmt::Write;
 
 use wcol_data::error::{WcolError, WcolResult};

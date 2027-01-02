@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use wcol_data::error::WcolResult;
 
-use super::{usize_of, Cache, Decoder, Shape};
+use super::{usize_of, Cache, Decoder, Room, Shape};
 use crate::proto::{Message, Scalar};
 use crate::segment::{Encoding, Node};
 use crate::types::PType;
@@ -22,51 +22,45 @@ pub(crate) struct Text {
     pub offsets: Vec<u32>,
     pub bytes: Vec<u8>,
     pub present: Vec<u8>,
-    /// The most bytes of values it may come to hold.
-    pub limit: usize,
 }
 
-impl Text {
-    pub fn new(limit: usize) -> Self {
+impl Default for Text {
+    fn default() -> Self {
         Self {
             offsets: vec![0],
             bytes: Vec::new(),
             present: Vec::new(),
-            limit: limit.min(u32::MAX as usize),
         }
     }
+}
 
+impl Text {
     pub fn clear(&mut self) {
         self.offsets.truncate(1);
         self.bytes.clear();
         self.present.clear();
     }
 
-    /// Room for `more` bytes, or an error if they would pass the limit.
-    fn reserve(&mut self, more: u64) -> WcolResult<()> {
-        let most = self.limit.saturating_sub(self.bytes.len());
-        match usize::try_from(more) {
-            Ok(more) if more <= most => {
-                self.bytes.reserve(more);
-                Ok(())
-            }
-            _ => Err(refused("more text than the budget holds")),
-        }
+    /// Takes room for `more` bytes of values, which the caller is to append.
+    fn reserve(&mut self, more: u64, room: &Room) -> WcolResult<()> {
+        let more = usize::try_from(more).unwrap_or(usize::MAX);
+        room.take(more, "more text than the budget holds")?;
+        self.bytes.reserve(more);
+        Ok(())
     }
 
     /// Ends a row, whose bytes are those appended since the last.
     fn end(&mut self, present: bool) -> WcolResult<()> {
-        if self.bytes.len() > self.limit {
-            return Err(refused("more text than the budget holds"));
-        }
-        self.offsets.push(self.bytes.len() as u32);
+        let end = u32::try_from(self.bytes.len())
+            .map_err(|_| refused("more than 4 GiB of text at once"))?;
+        self.offsets.push(end);
         self.present.push(u8::from(present));
         Ok(())
     }
 
-    fn push(&mut self, value: Option<&[u8]>) -> WcolResult<()> {
+    fn push(&mut self, value: Option<&[u8]>, room: &Room) -> WcolResult<()> {
         if let Some(value) = value {
-            self.reserve(value.len() as u64)?;
+            self.reserve(value.len() as u64, room)?;
             self.bytes.extend_from_slice(value);
         }
         self.end(value.is_some())
@@ -78,17 +72,23 @@ impl Text {
     }
 
     /// Appends `source`'s rows that `rows` names, NULL where `valid` says so.
-    pub fn gather(&mut self, source: &Text, rows: &[u64], valid: Option<&[u8]>) -> WcolResult<()> {
+    pub fn gather(
+        &mut self,
+        source: &Text,
+        rows: &[u64],
+        valid: Option<&[u8]>,
+        room: &Room,
+    ) -> WcolResult<()> {
         for (i, &row) in rows.iter().enumerate() {
             if valid.is_some_and(|valid| valid[i] == 0) {
-                self.push(None)?;
+                self.push(None, room)?;
                 continue;
             }
             let row = usize_of(row)?;
             if row >= source.present.len() {
                 return Err(damaged("a code past its dictionary"));
             }
-            self.push(source.row(row))?;
+            self.push(source.row(row), room)?;
         }
         Ok(())
     }
@@ -99,10 +99,10 @@ fn total(lengths: &[u64]) -> u64 {
     lengths.iter().fold(0, |sum, &len| sum.saturating_add(len))
 }
 
-/// Appends rows `range` of the array at `at` to `out`.
-pub(crate) fn text(
-    decoder: Decoder<'_>,
-    at: usize,
+/// Appends rows `range` of the array `node` to `out`.
+pub(crate) fn text<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
     out: &mut Text,
@@ -111,7 +111,6 @@ pub(crate) fn text(
     if range.start > range.end || range.end > shape.len {
         return Err(damaged("rows past an array's end"));
     }
-    let node = decoder.node(at);
     match node.encoding {
         Encoding::VarBin => var_bin(decoder, node, shape, range, out),
         Encoding::VarBinView => views(decoder, node, shape, range, out),
@@ -123,10 +122,12 @@ pub(crate) fn text(
                 Scalar::Null if shape.nullable => None,
                 _ => return Err(damaged("a constant of another type than its array")),
             };
-            range.into_iter().try_for_each(|_| out.push(value))
+            range
+                .into_iter()
+                .try_for_each(|_| out.push(value, decoder.room))
         }
         Encoding::Dict => {
-            let metadata = Message(&node.metadata);
+            let metadata = Message(node.metadata);
             let len = usize_of(metadata.uint(1)?)?;
             let ptype = PType::from_code(metadata.uint(2)?)?;
             if !ptype.is_unsigned() {
@@ -150,22 +151,25 @@ pub(crate) fn text(
                 &mut codes,
                 &mut Cache::new(),
             )?;
-            if !cache.contains_key(&at) {
+            if !cache.contains_key(&node.key()) {
                 // An offset and a presence for each entry, before its bytes.
-                let fixed = len.checked_mul(5).filter(|&fixed| fixed <= decoder.limit);
-                let fixed = fixed.ok_or_else(|| refused("a dictionary larger than the budget"))?;
-                let mut values = Text::new(decoder.limit - fixed);
+                let fixed = len.saturating_mul(5);
+                decoder
+                    .room
+                    .take(fixed, "a dictionary larger than the budget")?;
+                let mut values = Text::default();
                 let of = Shape { len, ..shape };
                 let child = decoder.child(node, 1)?;
                 text(decoder, child, of, 0..len, &mut values, cache)?;
-                cache.insert(at, values);
+                cache.insert(node.key(), values);
             }
-            out.gather(&cache[&at], &codes.values, Some(&codes.present))
+            let entries = &cache[&node.key()];
+            out.gather(entries, &codes.values, Some(&codes.present), decoder.room)
         }
         Encoding::RunEnd => {
             let (runs, rows) = decoder.runs(node, range)?;
-            let len = usize_of(Message(&node.metadata).uint(2)?)?;
-            let mut values = Text::new(decoder.limit);
+            let len = usize_of(Message(node.metadata).uint(2)?)?;
+            let mut values = Text::default();
             let child = decoder.child(node, 1)?;
             text(
                 decoder,
@@ -175,10 +179,12 @@ pub(crate) fn text(
                 &mut values,
                 cache,
             )?;
-            out.gather(&values, &rows, None)
+            out.gather(&values, &rows, None, decoder.room)?;
+            decoder.room.give(values.bytes.len());
+            Ok(())
         }
         Encoding::Sparse => {
-            let metadata = Message(&node.metadata)
+            let metadata = Message(node.metadata)
                 .message(1)?
                 .ok_or_else(|| damaged("a sparse array without patches"))?;
             let fill = match decoder.scalar(decoder.buffer(node, 0)?)? {
@@ -188,7 +194,7 @@ pub(crate) fn text(
             };
             let rows = range.len();
             let patches = decoder.patches(node, metadata, range)?;
-            let mut values = Text::new(decoder.limit);
+            let mut values = Text::default();
             let of = Shape {
                 len: patches.len,
                 ..shape
@@ -198,30 +204,31 @@ pub(crate) fn text(
             let mut next = 0;
             for row in 0..rows {
                 if patches.rows.get(next) == Some(&row) {
-                    out.push(values.row(next))?;
+                    out.push(values.row(next), decoder.room)?;
                     next += 1;
                 } else {
-                    out.push(fill)?;
+                    out.push(fill, decoder.room)?;
                 }
             }
             if next != patches.rows.len() {
                 return Err(damaged("patches out of order"));
             }
+            decoder.room.give(values.bytes.len());
             Ok(())
         }
         _ => Err(damaged("text held as numbers")),
     }
 }
 
-fn views(
-    decoder: Decoder<'_>,
-    node: &Node,
+fn views<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
     out: &mut Text,
 ) -> WcolResult<()> {
     // The buffers of the long values, then the views.
-    let data = node.buffers.len().checked_sub(1);
+    let data = node.buffers().checked_sub(1);
     let data = data.ok_or_else(|| damaged("views without a buffer"))?;
     let views = decoder.buffer(node, data)?;
     if shape.len.checked_mul(VIEW) != Some(views.len()) {
@@ -236,7 +243,7 @@ fn views(
         .enumerate()
     {
         if valid.as_ref().is_some_and(|valid| valid[i] == 0) {
-            out.push(None)?;
+            out.push(None, decoder.room)?;
             continue;
         }
         let len = word(view, 0);
@@ -252,15 +259,15 @@ fn views(
                 .and_then(|end| decoder.buffer(node, buffer).ok()?.get(offset..end))
                 .ok_or_else(|| damaged("a view past its buffer"))?
         };
-        out.push(Some(value))?;
+        out.push(Some(value), decoder.room)?;
     }
     Ok(())
 }
 
 /// A range of the rows' places in a stream of codes: one more offset than rows.
-fn code_offsets(
-    decoder: Decoder<'_>,
-    node: &Node,
+fn code_offsets<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     child: usize,
     ptype: PType,
     shape: Shape,
@@ -279,15 +286,15 @@ fn code_offsets(
 }
 
 /// Offsets into one buffer of bytes.
-fn var_bin(
-    decoder: Decoder<'_>,
-    node: &Node,
+fn var_bin<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
     out: &mut Text,
 ) -> WcolResult<()> {
     let bytes = decoder.buffer(node, 0)?;
-    let ptype = PType::from_code(Message(&node.metadata).uint(1)?)?;
+    let ptype = PType::from_code(Message(node.metadata).uint(1)?)?;
     let len = shape
         .len
         .checked_add(1)
@@ -311,7 +318,7 @@ fn var_bin(
     let valid = decoder.validity(node, 1, shape, range)?;
     for (i, place) in offsets.values.windows(2).enumerate() {
         if valid.as_ref().is_some_and(|valid| valid[i] == 0) {
-            out.push(None)?;
+            out.push(None, decoder.room)?;
             continue;
         }
         let value = usize_of(place[0])
@@ -319,20 +326,20 @@ fn var_bin(
             .zip(usize_of(place[1]).ok())
             .and_then(|(from, to)| bytes.get(from..to))
             .ok_or_else(|| damaged("offsets past their buffer"))?;
-        out.push(Some(value))?;
+        out.push(Some(value), decoder.room)?;
     }
     Ok(())
 }
 
-fn fsst(
-    decoder: Decoder<'_>,
-    node: &Node,
+fn fsst<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
     out: &mut Text,
 ) -> WcolResult<()> {
     // The older form keeps the codes in a child, with two buffers here.
-    if node.buffers.len() != 3 {
+    if node.buffers() != 3 {
         return Err(refused("FSST of other than three buffers"));
     }
     let symbols = decoder.buffer(node, 0)?;
@@ -341,7 +348,7 @@ fn fsst(
     if symbols.len() != 8 * widths.len() || widths.iter().any(|&width| !(1..=8).contains(&width)) {
         return Err(damaged("a symbol table of the wrong shape"));
     }
-    let metadata = Message(&node.metadata);
+    let metadata = Message(node.metadata);
     let lengths_ptype = PType::from_code(metadata.uint(1)?)?;
     let lengths = decoder.child(node, 0)?;
     // Writers give the lengths as signed or unsigned; none is negative.
@@ -362,10 +369,10 @@ fn fsst(
     let offsets_ptype = PType::from_code(metadata.uint(2)?)?;
     let offsets = code_offsets(decoder, node, 1, offsets_ptype, shape, range.clone())?;
     let valid = decoder.validity(node, 2, shape, range)?;
-    out.reserve(total(&decoded.values))?;
+    out.reserve(total(&decoded.values), decoder.room)?;
     for (i, place) in offsets.windows(2).enumerate() {
         if valid.as_ref().is_some_and(|valid| valid[i] == 0) {
-            out.push(None)?;
+            out.push(None, decoder.room)?;
             continue;
         }
         let mut row = usize_of(place[0])
@@ -405,15 +412,15 @@ fn fsst(
     Ok(())
 }
 
-fn on_pair(
-    decoder: Decoder<'_>,
-    node: &Node,
+fn on_pair<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
     out: &mut Text,
 ) -> WcolResult<()> {
     let tokens = decoder.buffer(node, 0)?;
-    let metadata = Message(&node.metadata);
+    let metadata = Message(node.metadata);
     let ptype = |number| PType::from_code(metadata.uint(number)?);
     // A token's number is 16 bits.
     let dictionary = usize_of(metadata.uint(3)?)?;
@@ -449,7 +456,7 @@ fn on_pair(
     )?;
     let valid = decoder.validity(node, 4, shape, range)?;
     let decoded = total(&lengths.values);
-    out.reserve(decoded)?;
+    out.reserve(decoded, decoder.room)?;
 
     let count = usize_of(metadata.uint(4)?)?;
     let (from, to) = (offsets[0], offsets[offsets.len() - 1]);
@@ -457,23 +464,38 @@ fn on_pair(
     if to > count as u64 || to - from > decoded {
         return Err(damaged("more codes than the values can hold"));
     }
-    let codes = decoder.indices(
+    let codes_ptype = ptype(6)?;
+    if !matches!(codes_ptype, PType::U8 | PType::U16) {
+        return Err(damaged("codes wider than a token's number"));
+    }
+    // A value and a presence for each code while they are turned into their tokens.
+    let held = usize_of(to - from)?.saturating_mul(3);
+    decoder.room.take(held, "more text than the budget holds")?;
+    let mut codes = super::Out::<u16>::default();
+    let of = Shape {
+        len: count,
+        nullable: false,
+    };
+    super::numbers(
+        decoder,
         decoder.child(node, 1)?,
-        ptype(6)?,
-        count,
+        codes_ptype,
+        of,
         usize_of(from)?..usize_of(to)?,
+        &mut codes,
+        &mut Cache::new(),
     )?;
     for (i, place) in offsets.windows(2).enumerate() {
         if valid.as_ref().is_some_and(|valid| valid[i] == 0) {
-            out.push(None)?;
+            out.push(None, decoder.room)?;
             continue;
         }
         let end = usize_of(lengths.values[i])
             .ok()
             .and_then(|len| out.bytes.len().checked_add(len))
             .ok_or_else(|| damaged("a value too long"))?;
-        for &code in &codes[(place[0] - from) as usize..(place[1] - from) as usize] {
-            let code = usize_of(code)?;
+        for &code in &codes.values[(place[0] - from) as usize..(place[1] - from) as usize] {
+            let code = usize::from(code);
             if code >= dictionary {
                 return Err(damaged("a code past the tokens"));
             }
@@ -488,5 +510,6 @@ fn on_pair(
         }
         out.end(true)?;
     }
+    decoder.room.give(held);
     Ok(())
 }

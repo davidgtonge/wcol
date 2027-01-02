@@ -8,15 +8,16 @@ mod bitpacked;
 mod number;
 mod text;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
 use wcol_data::error::WcolResult;
 
-use crate::damaged;
 use crate::proto::{scalar, Message, Scalar};
-use crate::segment::{Node, Segment};
+use crate::segment::{ArrayId, Node, Segment};
 use crate::types::PType;
+use crate::{damaged, refused};
 
 pub(crate) use number::{numbers, Out, Value};
 pub(crate) use text::{text, Text};
@@ -27,15 +28,37 @@ pub(crate) struct Shape {
     pub nullable: bool,
 }
 
-/// The dictionaries decoded of one segment's arrays, by node.
+/// The dictionaries decoded of one segment's arrays, by [`Node::key`].
 pub(crate) type Cache<V> = HashMap<usize, V>;
+
+/// What is left of the budget for dictionaries and text. Everything that holds either takes it
+/// from here before it grows.
+pub(crate) struct Room(Cell<usize>);
+
+impl Room {
+    pub fn new(bytes: usize) -> Self {
+        Self(Cell::new(bytes))
+    }
+
+    /// Takes `bytes`, or refuses `what` they are for.
+    pub fn take(&self, bytes: usize, what: &'static str) -> WcolResult<()> {
+        let left = self.0.get().checked_sub(bytes);
+        self.0.set(left.ok_or_else(|| refused(what))?);
+        Ok(())
+    }
+
+    /// Returns what was taken for something now dropped.
+    pub fn give(&self, bytes: usize) {
+        self.0.set(self.0.get().saturating_add(bytes));
+    }
+}
 
 /// One segment being decoded.
 #[derive(Clone, Copy)]
 pub(crate) struct Decoder<'a> {
-    pub segment: &'a Segment,
-    /// The most bytes a dictionary or a range's text may take: what is left of the budget.
-    pub limit: usize,
+    segment: &'a Segment,
+    ids: &'a [ArrayId],
+    pub room: &'a Room,
     /// The searches of run ends or patch indices this decoding is within.
     searches: u8,
 }
@@ -44,37 +67,31 @@ pub(crate) struct Decoder<'a> {
 const MAX_SEARCHES: u8 = 2;
 
 impl<'a> Decoder<'a> {
-    pub fn new(segment: &'a Segment, limit: usize) -> Self {
+    pub fn new(segment: &'a Segment, ids: &'a [ArrayId], room: &'a Room) -> Self {
         Self {
             segment,
-            limit,
+            ids,
+            room,
             searches: 0,
         }
     }
 
-    fn node(self, at: usize) -> &'a Node {
-        &self.segment.nodes[at]
+    pub fn root(self) -> WcolResult<Node<'a>> {
+        self.segment.root(self.ids)
     }
 
-    fn child(self, node: &Node, i: usize) -> WcolResult<usize> {
-        node.children
-            .get(i)
-            .copied()
-            .ok_or_else(|| damaged("an array lacks a child"))
+    fn child(self, node: Node<'a>, i: usize) -> WcolResult<Node<'a>> {
+        node.child(i, self.ids)
     }
 
-    fn buffer(self, node: &Node, i: usize) -> WcolResult<&'a [u8]> {
-        let range = node
-            .buffers
-            .get(i)
-            .ok_or_else(|| damaged("an array lacks a buffer"))?;
-        Ok(&self.segment.bytes[range.clone()])
+    fn buffer(self, node: Node<'a>, i: usize) -> WcolResult<&'a [u8]> {
+        self.segment.buffer(&node, i)
     }
 
     /// Indices, offsets or codes: a range of an array of `len` unsigned numbers, none NULL.
     fn indices(
         self,
-        at: usize,
+        node: Node<'a>,
         ptype: PType,
         len: usize,
         range: Range<usize>,
@@ -87,14 +104,14 @@ impl<'a> Decoder<'a> {
             len,
             nullable: false,
         };
-        numbers::<u64>(self, at, ptype, shape, range, &mut out, &mut Cache::new())?;
+        numbers::<u64>(self, node, ptype, shape, range, &mut out, &mut Cache::new())?;
         Ok(out.values)
     }
 
     /// The first of `len` ascending numbers that `before` does not hold for.
     fn partition(
         self,
-        at: usize,
+        node: Node<'a>,
         ptype: PType,
         len: usize,
         before: impl Fn(u64) -> bool,
@@ -109,7 +126,7 @@ impl<'a> Decoder<'a> {
         let (mut low, mut high) = (0, len);
         while low < high {
             let middle = low + (high - low) / 2;
-            if before(within.indices(at, ptype, len, middle..middle + 1)?[0]) {
+            if before(within.indices(node, ptype, len, middle..middle + 1)?[0]) {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -121,14 +138,14 @@ impl<'a> Decoder<'a> {
     /// The validity of `range`, if `node` has a validity child at `i`.
     fn validity(
         self,
-        node: &Node,
+        node: Node<'a>,
         i: usize,
         shape: Shape,
         range: Range<usize>,
     ) -> WcolResult<Option<Vec<u8>>> {
-        let Some(&at) = node.children.get(i).filter(|_| shape.nullable) else {
+        if !shape.nullable || i >= node.children() {
             return Ok(None);
-        };
+        }
         let mut out = Out::<u8>::default();
         let bools = Shape {
             nullable: false,
@@ -136,7 +153,7 @@ impl<'a> Decoder<'a> {
         };
         numbers(
             self,
-            at,
+            self.child(node, i)?,
             PType::U8,
             bools,
             range,
@@ -148,8 +165,8 @@ impl<'a> Decoder<'a> {
 
     /// The rows of `range` of a run-end array: its runs `first..end` that reach them, and each
     /// row's run among those.
-    fn runs(self, node: &Node, range: Range<usize>) -> WcolResult<(Range<usize>, Vec<u64>)> {
-        let metadata = Message(&node.metadata);
+    fn runs(self, node: Node<'a>, range: Range<usize>) -> WcolResult<(Range<usize>, Vec<u64>)> {
+        let metadata = Message(node.metadata);
         let ptype = PType::from_code(metadata.uint(1)?)?;
         let count = usize_of(metadata.uint(2)?)?;
         let offset = metadata.uint(3)?;
@@ -187,7 +204,7 @@ impl<'a> Decoder<'a> {
     /// one's row counted from the range's start. Their indices are `node`'s first child.
     fn patches(
         self,
-        node: &Node,
+        node: Node<'a>,
         metadata: Message<'_>,
         range: Range<usize>,
     ) -> WcolResult<Patches> {

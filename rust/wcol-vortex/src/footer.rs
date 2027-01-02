@@ -3,8 +3,9 @@
 
 use wcol_data::error::WcolResult;
 
-use crate::flat::{bytes, Table};
+use crate::flat::{bytes, utf8, Table, Vector};
 use crate::layout::{Column, Layouts};
+use crate::segment::{array_id, ArrayId};
 use crate::types;
 use crate::{damaged, refused};
 
@@ -15,13 +16,16 @@ const END: usize = 8;
 pub(crate) const FIRST_TAIL: u64 = u16::MAX as u64 + END as u64;
 /// The most bytes of schema, layouts and segment map that are read.
 const MAX_METADATA: u64 = 64 << 20;
+/// The most IDs of a kind a file may list, and the longest read: offsets may share a string.
+const MAX_IDS: usize = 1024;
+const MAX_ID: usize = 64;
 
 pub struct Footer {
     pub rows: u64,
     pub columns: Vec<Column>,
     pub(crate) segments: Vec<Segment>,
     /// The array encodings' IDs, which a segment's tree names by index.
-    pub(crate) array_ids: Vec<String>,
+    pub(crate) array_ids: Vec<ArrayId>,
 }
 
 #[derive(Clone, Copy)]
@@ -101,18 +105,29 @@ pub fn open(file_len: u64, tail: &[u8]) -> WcolResult<Opening> {
     read(file_len, dtype, layout, footer).map(Opening::Footer)
 }
 
+/// The IDs a footer lists in `specs`.
+fn ids(specs: Vector<'_>) -> WcolResult<Vec<&str>> {
+    if specs.len > MAX_IDS {
+        return Err(refused("a file that lists more than 1,024 IDs"));
+    }
+    (0..specs.len)
+        .map(|i| {
+            let id = specs.table(i)?.bytes(0)?;
+            if id.len() > MAX_ID {
+                return Err(refused("an ID of more than 64 bytes"));
+            }
+            utf8(id)
+        })
+        .collect()
+}
+
 fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult<Footer> {
     let footer = Table::root(footer)?;
-    let array_specs = footer.vector(0, 4)?;
-    let mut array_ids = Vec::with_capacity(array_specs.len);
-    for i in 0..array_specs.len {
-        array_ids.push(array_specs.table(i)?.string(0)?.to_string());
-    }
-    let layout_ids = footer.vector(1, 4)?;
-    let mut ids = Vec::with_capacity(layout_ids.len);
-    for i in 0..layout_ids.len {
-        ids.push(layout_ids.table(i)?.string(0)?);
-    }
+    let array_ids = ids(footer.vector(0, 4)?)?
+        .into_iter()
+        .map(array_id)
+        .collect();
+    let layout_ids = ids(footer.vector(1, 4)?)?;
     if footer.vector(3, 4)?.len != 0 || footer.vector(4, 4)?.len != 0 {
         return Err(refused("compressed or encrypted segments"));
     }
@@ -132,6 +147,7 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
     }
 
     // The root's type is a struct (tag 7) of the columns.
+    let dtype_len = dtype.len();
     let dtype = Table::root(dtype)?;
     if dtype.u8(0)? != 7 {
         return Err(refused("a file whose rows are not of columns"));
@@ -148,8 +164,8 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
     }
 
     let mut layouts = Layouts {
-        ids,
-        segments: segments.len(),
+        ids: layout_ids,
+        claimed: vec![false; segments.len()],
         budget: layout.len(),
     };
     let root = Table::root(layout)?;
@@ -162,8 +178,14 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
         return Err(damaged("a column without a layout"));
     }
     let mut columns = Vec::with_capacity(names.len);
+    // Names of their own lie within the schema: shared ones would be copied for each column.
+    let mut names_left = dtype_len;
     for i in 0..names.len {
-        let name = names.string(i)?.to_string();
+        let name = names.bytes(i)?;
+        names_left = names_left
+            .checked_sub(name.len())
+            .ok_or_else(|| damaged("column names longer than the schema"))?;
+        let name = utf8(name)?.to_string();
         let (ty, nullable) = types::column(dtypes.table(i)?)
             .map_err(|e| e.context(format_args!("column {name}")))?;
         let mut column = Column {

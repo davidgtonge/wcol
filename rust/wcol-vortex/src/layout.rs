@@ -3,6 +3,8 @@
 //!
 //! Zone maps are passed over: nothing is skipped by them yet.
 
+use std::mem;
+
 use wcol_data::error::WcolResult;
 
 use crate::flat::Table;
@@ -39,7 +41,10 @@ pub(crate) struct Dictionary {
 pub(crate) struct Layouts<'a> {
     /// The file's layout IDs, which a node names by index.
     pub ids: Vec<&'a str>,
-    pub segments: usize,
+    /// The segments a chunk or a dictionary holds. Layout nodes may be shared (the writer shares
+    /// those of no rows), but a segment with rows is one layout's, so there are no more chunks
+    /// and dictionaries than segments however the nodes are shared.
+    pub claimed: Vec<bool>,
     /// The nodes that may still be visited.
     pub budget: usize,
 }
@@ -63,12 +68,19 @@ impl<'a> Layouts<'a> {
             return Err(damaged("a flat layout of other than one segment"));
         }
         let segment = u32::from_le_bytes(segments.record(0)?) as usize;
-        if segment >= self.segments {
+        if segment >= self.claimed.len() {
             return Err(damaged("a layout of an unlisted segment"));
         }
         // An array's tree held here and not in its segment is a writer's experiment.
         if !node.bytes(2)?.is_empty() {
             return Err(refused("a flat layout with an array tree of its own"));
+        }
+        Ok(segment)
+    }
+
+    fn claim(&mut self, segment: usize) -> WcolResult<usize> {
+        if mem::replace(&mut self.claimed[segment], true) {
+            return Err(damaged("a segment in two layouts"));
         }
         Ok(segment)
     }
@@ -100,7 +112,7 @@ impl<'a> Layouts<'a> {
                 if rows > 0 {
                     column.chunks.push(Chunk {
                         rows,
-                        segment,
+                        segment: self.claim(segment)?,
                         dictionary,
                     });
                 }
@@ -132,8 +144,9 @@ impl<'a> Layouts<'a> {
                 if self.id(values)? != "vortex.flat" {
                     return Err(refused("a dictionary in more than one segment"));
                 }
+                let segment = self.segment(values)?;
                 column.dictionaries.push(Dictionary {
-                    segment: self.segment(values)?,
+                    segment: self.claim(segment)?,
                     len: values.u64(1)?,
                     codes,
                 });

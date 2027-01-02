@@ -95,7 +95,7 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   for two groupings that spill and a sort of text. The server is outside the container, and nothing
   reads its counters. How many requests and bytes a query takes is held by
   `rust/wcol/tests/runtime/remote.rs`, which the `rust` job runs, and the Windows one.
-- **The command's size.** The `wcol` command for x86-64 may be 8,700,000 bytes, about 3% over
+- **The command's size.** The `wcol` command for x86-64 may be 8,800,000 bytes, about 3% over
   what it is. Raise the limit in `native.yml` in the PR that needs it, and say there what the bytes
   are for.
 - **What fails.** Any answer that differs, any refusal (every ClickBench query is supported), a

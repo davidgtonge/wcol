@@ -275,12 +275,74 @@ fn what_each_branch_of_an_or_has_is_taken_out() {
         ("(k = j AND a = 1) OR k = j", "k = j"),
         ("(k = j AND a = 1) OR k = i", "(k = j AND a = 1) OR k = i"),
     ] {
-        let [sql, expected] =
-            [predicate, expected].map(|predicate| format!("SELECT x FROM t WHERE {predicate}"));
-        let mut query = parse_query(&sql).unwrap();
-        query.where_.iter_mut().for_each(factor);
-        assert_eq!(query, parse_query(&expected).unwrap(), "{sql}");
+        assert_factored(predicate, expected);
     }
+}
+
+/// TPC-DS's queries 13 and 48: an OR beside other conditions gives the equality that joins two
+/// tables, and keeps a test of one table that its branches share too.
+#[test]
+fn an_or_beside_other_conditions_gives_the_equality_that_joins() {
+    let either = "((t.k = u.k AND t.c = 1 AND u.b = 2) OR (u.b = 3 AND t.k = u.k AND t.c = 1))";
+    let rest = "((t.c = 1 AND u.b = 2) OR (u.b = 3 AND t.c = 1))";
+    for (predicate, expected) in [
+        (
+            format!("t.a = 1 AND {either}"),
+            format!("t.a = 1 AND t.k = u.k AND {rest}"),
+        ),
+        // Each OR joins two tables of its own.
+        (
+            format!("{either} AND ((u.j = v.j AND v.a = 1) OR (u.j = v.j AND v.a = 2))"),
+            format!("t.k = u.k AND {rest} AND u.j = v.j AND (v.a = 1 OR v.a = 2)"),
+        ),
+        // Both columns of a key of two.
+        (
+            "t.a = 1 AND ((t.k = u.k AND t.j = u.j AND u.b = 2) OR (t.k = u.k AND t.j = u.j))"
+                .into(),
+            "t.a = 1 AND t.k = u.k AND t.j = u.j".into(),
+        ),
+    ] {
+        assert_factored(&predicate, &expected);
+    }
+}
+
+/// TPC-DS's query 85, where `t` and `u` are each joined to `v`: an equality that a join does not
+/// need stays in its OR, as does one of more than two columns.
+#[test]
+fn an_or_beside_other_conditions_keeps_what_joins_nothing_new() {
+    for predicate in [
+        "t.k = v.k AND u.k = v.k AND ((t.a = u.a AND t.b = 1) OR (t.a = u.a AND t.b = 2))",
+        "t.k + 1 = u.k AND ((t.a = u.a AND t.b = 1) OR (t.a = u.a AND t.b = 2))",
+        "t.c = 1 AND ((CAST(t.a AS BIGINT) = u.a AND t.b = 1) OR (CAST(t.a AS BIGINT) = u.a AND t.b = 2))",
+        "t.c = 1 AND ((t.a = t.b AND u.b = 1) OR (t.a = t.b AND u.b = 2))",
+        "t.c = 1 AND ((t.a = u.a AND t.b = 1) OR (t.a = u.b AND t.b = 2))",
+        // `o` is a table of the query around this one.
+        "t.c = 1 AND ((t.a = o.a AND t.b = 1) OR (t.a = o.a AND t.b = 2))",
+    ] {
+        assert_factored(predicate, predicate);
+    }
+}
+
+/// An equality in the ON joins two tables for an OR of the WHERE too: the OR stays, beside what it
+/// asks of `lineitem`.
+#[test]
+fn an_or_keeps_the_equality_of_tables_an_on_joins() {
+    let either = "((lp = oc AND lw = 1) OR (lp = oc AND lw = 2))";
+    let sql = format!("SELECT ow FROM lineitem JOIN orders ON lo = ok WHERE od = 1 AND {either}");
+    let names = Names::default();
+    let predicates = asked(arranged(&sql, &names));
+    let ors = predicates.iter().filter(|one| matches!(one, Expr::Or(..)));
+    assert_eq!((predicates.len(), ors.count()), (3, 2));
+}
+
+/// Asserts that [`factor`] makes `expected` of `predicate`, the WHERE of a query of three tables.
+fn assert_factored(predicate: &str, expected: &str) {
+    let [sql, expected] =
+        [predicate, expected].map(|predicate| format!("SELECT x FROM t WHERE {predicate}"));
+    let mut query = parse_query(&sql).unwrap();
+    let tables = [Ident("t"), Ident("u"), Ident("v")];
+    factor(query.where_.iter_mut().collect(), &tables);
+    assert_eq!(query, parse_query(&expected).unwrap(), "{sql}");
 }
 
 /// An OR of two tables asks each for what every one of its branches does, and stays. One of which a

@@ -333,6 +333,32 @@ fn an_exists_rows_are_tested_for_the_keys_it_is_asked_of() {
     implies_within(&sql, &[&test]);
 }
 
+/// TPC-H's query 21: two EXISTS of one table gain the same test, names and all, as one read of it
+/// then still finds both's rows.
+#[test]
+fn two_exists_of_a_table_gain_the_same_test() {
+    let sql = "SELECT COUNT(*) FROM part WHERE pn = 7 \
+               AND EXISTS (SELECT * FROM lineitem WHERE lp = pk AND ls <> pn) \
+               AND NOT EXISTS (SELECT * FROM lineitem WHERE lp = pk AND ls <> pn AND lo = 1)";
+    let names = Names::default();
+    let mut query = arranged(sql, &names);
+    let mut tests = Vec::new();
+    visit_mut(query.where_.as_mut().unwrap(), &mut |expr| {
+        if let Expr::Exists { query, .. } = expr {
+            let asked = query.query.where_.clone().map_or_else(Vec::new, conjuncts);
+            tests.extend(
+                asked
+                    .into_iter()
+                    .filter(|one| matches!(one, Expr::InQuery { .. })),
+            );
+        }
+        true
+    });
+    tests.iter_mut().for_each(plain);
+    assert_eq!(tests.len(), 2);
+    assert_eq!(tests[0], tests[1]);
+}
+
 #[test]
 fn an_exists_gains_no_test_that_would_drop_an_answer_or_a_fused_read() {
     for sql in [

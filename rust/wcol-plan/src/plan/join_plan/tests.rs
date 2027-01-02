@@ -607,3 +607,18 @@ fn an_or_of_one_side_runs_in_its_scan_but_where_the_join_fills_it() {
     assert_eq!(filters("LEFT", "b"), (0, 1));
     assert_eq!(filters("FULL", "a"), (0, 1));
 }
+
+/// A WHERE of what is computed of one side's columns runs in its scan where that has a value for
+/// every row. A sum may overflow for a row that the join drops, so it is of the joined rows alone.
+#[test]
+fn a_computed_test_runs_in_its_sides_scan_where_no_row_fails_it() {
+    let joined = |test: &str| {
+        let sql = format!("SELECT COUNT(*) FROM hits a JOIN hits b ON a.n = b.n WHERE {test}");
+        let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
+        joins(&exec)[0].1.filter.len()
+    };
+    assert_eq!(joined("a.id < a.n"), 0);
+    assert_eq!(joined("b.g LIKE '%a%'"), 0);
+    assert_eq!(joined("a.id + a.n > 3"), 1);
+    assert_eq!(joined("a.id < b.id"), 1);
+}

@@ -117,6 +117,7 @@ mod tests {
             ("1e3", double(1000.0)),
             ("CAST(0.1 AS DOUBLE)", double(0.1)),
             ("CAST(7 AS INTEGER)", Value::Int(7)),
+            ("1 + 1", Value::Int(2)),
             ("FALSE", Value::Truth(false)),
             ("'it''s'", Value::Text("it's".into())),
             ("DATE '2024-02-29'", Value::Date("2024-02-29".into())),
@@ -127,7 +128,7 @@ mod tests {
         }
         for sql in [
             "a",
-            "1 + 1",
+            "2147483647 + 1",
             "(SELECT 1)",
             "CAST('7' AS INTEGER)",
             "CAST(1.5 AS INTEGER)",

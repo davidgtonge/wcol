@@ -4,17 +4,61 @@ What each release changed for the people who use it. [The releases](https://gith
 
 ## Not released yet
 
-### A wrong answer, now right
-
-- **`ORDER BY` an alias could put the rows in the order of another column, in v0.2.4 and v0.3.0, with no error.** With a `LIMIT`, they could be the wrong rows too. It took an alias that is also the name of an earlier column of the `SELECT`, and `ORDER BY` with that name alone, as in `SELECT city, SUM(pages) AS city … ORDER BY city`. Most such queries of one table were right. Wrong were those with `ROLLUP`, `CUBE`, `GROUPING SETS`, `MEDIAN` or another quantile, `QUALIFY` or `DISTINCT ON`, those that compute with aggregates, such as a `CASE` of a `SUM`, and nested queries with a `LIMIT`. So were joins of three tables or more, and of a table to a query of one row. After an `INTERSECT` or `EXCEPT`, where such a name is the earlier column's, the order was the alias's. Releases before v0.2.4 may have it too: we did not try them. In those releases, give the column an alias that no other column has as its name.
-
 ### More SQL
 
 - **Joins on no equality, and `CROSS JOIN`,** of two tables whose rows make at most 10 million pairs. So a table can be joined to a short list, or to price bands as `ON v.price >= r.least AND v.price < r.most`, by every kind of join. ([#950](https://github.com/davidgtonge/wcol/issues/950))
 
-### Changed
+## v0.4.0
 
-- **`ORDER BY` an alias that the `SELECT` gives twice is the last of the two, as in DuckDB.** `SELECT id AS q, -id AS q … ORDER BY q` was in the order of the first. `DISTINCT ON` takes the last too. After an `INTERSECT` or `EXCEPT` the name is still the first's, as it is in DuckDB. In Trino's SQL such an `ORDER BY` is refused, as Trino does.
+2 January 2027. Some sorted queries came back in the wrong order in v0.2.4 and v0.3.0, with no error, so move to this version if you use either. `@wcol/node` takes parameters, reads S3, runs several queries at once and gives Arrow. Joins are much faster.
+
+### Wrong answers, now right
+
+- **`ORDER BY` an alias could put the rows in the order of another column, in v0.2.4 and v0.3.0, with no error.** With a `LIMIT`, they could be the wrong rows too. It took an alias that is also the name of an earlier column of the `SELECT`, and `ORDER BY` with that name alone, as in `SELECT city, SUM(pages) AS city … ORDER BY city`. Most such queries of one table were right. Wrong were those with `ROLLUP`, `CUBE`, `GROUPING SETS`, `MEDIAN` or another quantile, `QUALIFY` or `DISTINCT ON`, those that compute with aggregates, such as a `CASE` of a `SUM`, and nested queries with a `LIMIT`. So were joins of three tables or more, and of a table to a query of one row. After an `INTERSECT` or `EXCEPT`, where such a name is the earlier column's, the order was the alias's. Releases before v0.2.4 may have it too: we did not try them. In those releases, give the column an alias that no other column has as its name.
+- **An alias that the `SELECT` gives twice is the last of the two, as in DuckDB.** `SELECT id AS q, -id AS q … ORDER BY q` was in the order of the first. `HAVING q > 3`, `ORDER BY q + 1`, `DISTINCT ON (q)` and `GROUP BY ROLLUP (q)` read the first as well, so they could keep other rows than DuckDB does. `QUALIFY` by such an alias, which was refused, is answered. Still the first's is the name that another query reads it by, and that of an `ORDER BY` after an `INTERSECT` or `EXCEPT`, as in DuckDB. In Trino's SQL an `ORDER BY` of such a name is refused, as Trino does.
+
+### In Node.js
+
+[The package's page](https://github.com/davidgtonge/wcol/blob/main/nodejs/README.md) shows how to use each.
+
+- **Parameters.** `db.query('SELECT * FROM hits WHERE Title = ? LIMIT ?', { params: [title, 10] })`. `?`, `$1` and `$name` all work, and nothing in a value is ever read as SQL. ([#999](https://github.com/davidgtonge/wcol/pull/999))
+- **Files in S3 and at URLs,** with the option `remote: true`. It is off by default, because whoever names a file there has your process send requests with its credentials. ([#1008](https://github.com/davidgtonge/wcol/pull/1008))
+- **Several queries at once on a connection,** with `connect(tables, { concurrency: 4 })`, so that a short one need not wait behind a long one. They share the connection's memory in equal parts. ([#1014](https://github.com/davidgtonge/wcol/pull/1014), [#1016](https://github.com/davidgtonge/wcol/pull/1016))
+- **Arrow.** `.arrow()` gives an answer as an Arrow IPC stream, which any Arrow library reads. ([#1021](https://github.com/davidgtonge/wcol/pull/1021))
+- **Your program goes on while it reads a large answer.** Before, Node.js did nothing else until the last row: a server answered nobody, and `AbortSignal.timeout` was seen only at the end. ([#1010](https://github.com/davidgtonge/wcol/pull/1010))
+- **Memory in a container.** The page now says what to leave beside `memory`: 256 MiB, so 1,280 MiB for a `memory` of 1 GiB. ([#1026](https://github.com/davidgtonge/wcol/pull/1026))
+
+### Faster
+
+- **Joins of files on your machine.** Our 22 queries derived from TPC-H's, over 3.4 GB of Parquet at its scale 10, take 54 to 55% of v0.3.0's time in all, and none takes longer. That is with 4 threads, on an AMD EPYC 7763 and an Arm Neoverse-N2. A small table is looked up as the large one is read, rows are added up before a join that needs only their sums, and the large table's rows that match nothing are dropped early. ([#931](https://github.com/davidgtonge/wcol/pull/931), [#937](https://github.com/davidgtonge/wcol/pull/937), [#1004](https://github.com/davidgtonge/wcol/pull/1004))
+- **Groups by a few short texts,** such as a status or a flag, take about half the time. ([#939](https://github.com/davidgtonge/wcol/pull/939))
+- **`HAVING` on one `SUM`** of whole numbers or decimals. One such query over 30 million rows went from 990 to 165 ms. ([#940](https://github.com/davidgtonge/wcol/pull/940))
+- **Snappy.** Columns with repeats unpack faster, those of numbers most, and Parquet files that WCOL writes are 4 to 15% smaller in about the same time. ([#938](https://github.com/davidgtonge/wcol/pull/938), [#1005](https://github.com/davidgtonge/wcol/pull/1005), [#1036](https://github.com/davidgtonge/wcol/pull/1036))
+- **Filters with a sum of constants,** as `month BETWEEN 1200 AND 1200 + 11`, skip the parts of a file that they rule out, as if you had written the result. ([#998](https://github.com/davidgtonge/wcol/pull/998))
+
+### More SQL
+
+[SQL in full](sql.md) has the rules of each.
+
+- **`IN` lists that hold expressions,** as `year IN (1999, 1999 + 1)`. ([#998](https://github.com/davidgtonge/wcol/pull/998))
+- **`SUM` and `AVG` of a `DECIMAL` over a window.** ([#997](https://github.com/davidgtonge/wcol/pull/997))
+- **More than three `MIN`s and `MAX`es of texts in a query,** and `ROLLUP`, `CUBE` and `GROUPING SETS` by more than three texts. The more there are, the shorter each text may be, and the query fails if one is longer. ([#995](https://github.com/davidgtonge/wcol/pull/995))
+- **Joins on an equality that stands in every branch of an `OR`,** also where the `OR` is beside other conditions, as in `a.day = 1 AND ((a.k = b.k AND b.x = 2) OR (a.k = b.k AND b.y = 3))`. ([#1023](https://github.com/davidgtonge/wcol/pull/1023))
+- **`HAVING` by an alias in a join of three tables or more,** as `HAVING revenue > 100`. ([#937](https://github.com/davidgtonge/wcol/pull/937))
+- **`SUBSTRING` from 0 or with a negative length,** and with a start that a subquery gives. ([#1002](https://github.com/davidgtonge/wcol/pull/1002))
+
+### For programs in Rust
+
+- **[`wcol-snappy`](https://crates.io/crates/wcol-snappy)** is new: Snappy in safe Rust, with no dependencies. [How it works](https://wcol.dev/how-it-works/snappy/) ([#986](https://github.com/davidgtonge/wcol/pull/986), [#1000](https://github.com/davidgtonge/wcol/pull/1000), [#1036](https://github.com/davidgtonge/wcol/pull/1036))
+- **`wcol-datafusion`.** Several queries at once share the session's memory. Before, two could leave the others none, and those failed. More of the queries for the first few groups are now left to DataFusion, where WCOL would have sorted every group. Joins are planned as they are without WCOL. [How to use it](datafusion.md) ([#934](https://github.com/davidgtonge/wcol/pull/934))
+- **Delta Lake, as a first version.** With the feature `delta`, which is off by default, a Delta table in a folder on your machine takes the place of a file. Partitions and checkpoints are read, and the rows that the table has deleted are left out. Tables with timestamps of the old `INT96` kind, which many that Spark wrote have, are refused. ([#936](https://github.com/davidgtonge/wcol/pull/936), [#1003](https://github.com/davidgtonge/wcol/pull/1003), [#1007](https://github.com/davidgtonge/wcol/pull/1007))
+
+### Before you upgrade
+
+- **An alias given twice,** as above, may now keep other rows, or be refused where the last of the two has a type that the clause can't take.
+- **Products and sums past 32 bits in a join** may now fail, as they do in a query of one table and in DuckDB. v0.3.0 answers `SELECT MAX(d.id * 1000000) FROM f JOIN d ON f.fk = d.id` where `d.id` is a 32-bit column that holds 5,000, and this version says that it overflows. Write `CAST(d.id AS BIGINT) * 1000000`. ([#937](https://github.com/davidgtonge/wcol/pull/937))
+- **Cloudflare.** Deploy both Workers together.
+- **Rust programs.** Ask for `0.4.0`. The crates ask for exactly each other's version, so move them together.
 
 ## v0.3.0
 

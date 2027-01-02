@@ -49,7 +49,10 @@ function valuesOf(count, { column: { type }, valid, values, ends }) {
     value = type === 'int64' ? (row) => BigInt(text(row)) : text;
   } else {
     const array = new ARRAYS[/** @type {keyof typeof ARRAYS} */ (type)](values);
-    value = type === 'boolean' ? (row) => array[row] === 1 : (row) => array[row];
+    value =
+      type === 'boolean'
+        ? (row) => array[row] === 1
+        : (row) => /** @type {number | bigint} */ (array[row]);
   }
   const out = /** @type {Row[string][]} */ (new Array(count));
   for (let row = 0; row < count; row++) out[row] = valid[row] === 0 ? null : value(row);
@@ -191,7 +194,7 @@ class Rows {
   /** @returns {Promise<IteratorResult<Row, undefined>>} */
   next() {
     if (this.#at < this.#rows.length) {
-      return Promise.resolve({ value: this.#rows[this.#at++], done: false });
+      return Promise.resolve({ value: /** @type {Row} */ (this.#rows[this.#at++]), done: false });
     }
     // Reads that wait for a batch take turns. The first starts the query now, so that queries
     // run in the order they are read.
@@ -199,6 +202,7 @@ class Rows {
     return this.#last;
   }
 
+  /** @returns {Promise<IteratorResult<Row, undefined>>} */
   async #take() {
     while (this.#at >= this.#rows.length) {
       // These are all read: let them go now, not once the next batch is here.
@@ -208,9 +212,10 @@ class Rows {
       this.#rows = value;
       this.#at = 0;
     }
-    return { value: this.#rows[this.#at++], done: false };
+    return { value: /** @type {Row} */ (this.#rows[this.#at++]), done: false };
   }
 
+  /** @returns {Promise<IteratorReturnResult<undefined>>} */
   async return() {
     this.#rows = [];
     await this.#batches.return();
@@ -259,7 +264,7 @@ class Query {
  * @param {(form: Form) => AsyncIterable<Answered>} run
  * @returns {QueryOf<R>}
  */
-const queryOf = (run) => /** @type {QueryOf<R>} */ (new Query(run));
+const queryOf = (run) => /** @type {QueryOf<R>} */ (/** @type {unknown} */ (new Query(run)));
 
 /**
  * A connection to `tables`, as `index.d.ts` takes them, for `places` queries at once.
@@ -270,9 +275,9 @@ const queryOf = (run) => /** @type {QueryOf<R>} */ (new Query(run));
 function opened(tables, { remote = false }, places) {
   if (typeof remote !== 'boolean') throw new TypeError('remote must be true or false.');
   const named = Object.entries(tables).map(([name, given]) => {
-    /** @type {Table} */
-    const { files, types = {} } =
-      typeof given === 'string' || Array.isArray(given) ? { files: given } : given;
+    const { files, types = {} } = /** @type {Table} */ (
+      typeof given === 'string' || Array.isArray(given) ? { files: given } : given
+    );
     return [name, [files].flat(), types];
   });
   if (named.length === 0) throw new TypeError('A query reads at least one table.');

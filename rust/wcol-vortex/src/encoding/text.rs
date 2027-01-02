@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use wcol_data::error::WcolResult;
 
-use super::{usize_of, Cache, Decoder, Room, Shape};
+use super::{usize_of, Cache, Decoder, Keep, Room, Shape};
 use crate::proto::{Message, Scalar};
 use crate::segment::{Encoding, Node};
 use crate::types::PType;
@@ -16,6 +16,9 @@ const VIEW: usize = 16;
 const INLINED: usize = 12;
 /// FSST's code before a byte that no symbol stands for, and so the most symbols there are.
 const ESCAPE: u8 = 255;
+/// Rows dropped together whose codes are passed over: of about 20 codes each, they are more than
+/// the block of 1,024 that is unpacked whole.
+const CODES_GAP: usize = 64;
 
 /// Decoded rows: row `r` is `bytes[offsets[r]..offsets[r + 1]]`.
 pub(crate) struct Text {
@@ -71,16 +74,17 @@ impl Text {
             .then(|| &self.bytes[self.offsets[row] as usize..self.offsets[row + 1] as usize])
     }
 
-    /// Appends `source`'s rows that `rows` names, NULL where `valid` says so.
+    /// Appends `source`'s rows that `rows` names, NULL where `valid` says so or `keep` drops them.
     pub fn gather(
         &mut self,
         source: &Text,
         rows: &[u64],
         valid: Option<&[u8]>,
+        keep: Keep<'_>,
         room: &Room,
     ) -> WcolResult<()> {
         for (i, &row) in rows.iter().enumerate() {
-            if valid.is_some_and(|valid| valid[i] == 0) {
+            if !keep.has(i) || valid.is_some_and(|valid| valid[i] == 0) {
                 self.push(None, room)?;
                 continue;
             }
@@ -94,17 +98,20 @@ impl Text {
     }
 }
 
-/// The sum of rows' decoded lengths.
-fn total(lengths: &[u64]) -> u64 {
-    lengths.iter().fold(0, |sum, &len| sum.saturating_add(len))
+/// The sum of the decoded lengths of the rows kept.
+fn total(lengths: &[u64], keep: Keep<'_>) -> u64 {
+    let kept = lengths.iter().enumerate().filter(|&(i, _)| keep.has(i));
+    kept.fold(0, |sum, (_, &len)| sum.saturating_add(len))
 }
 
-/// Appends rows `range` of the array `node` to `out`.
+/// Appends rows `range` of the array `node` to `out`. Those that `keep` drops are NULL, and their
+/// text is not decoded.
 pub(crate) fn text<'a>(
     decoder: Decoder<'a>,
     node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
+    keep: Keep<'_>,
     out: &mut Text,
     cache: &mut Cache<Text>,
 ) -> WcolResult<()> {
@@ -112,19 +119,17 @@ pub(crate) fn text<'a>(
         return Err(damaged("rows past an array's end"));
     }
     match node.encoding {
-        Encoding::VarBin => var_bin(decoder, node, shape, range, out),
-        Encoding::VarBinView => views(decoder, node, shape, range, out),
-        Encoding::Fsst => fsst(decoder, node, shape, range, out),
-        Encoding::OnPair => on_pair(decoder, node, shape, range, out),
+        Encoding::VarBin => var_bin(decoder, node, shape, range, keep, out),
+        Encoding::VarBinView => views(decoder, node, shape, range, keep, out),
+        Encoding::Fsst => fsst(decoder, node, shape, range, keep, out),
+        Encoding::OnPair => on_pair(decoder, node, shape, range, keep, out),
         Encoding::Constant => {
             let value = match decoder.scalar(decoder.buffer(node, 0)?)? {
                 Scalar::Bytes(bytes) => Some(bytes),
                 Scalar::Null if shape.nullable => None,
                 _ => return Err(damaged("a constant of another type than its array")),
             };
-            range
-                .into_iter()
-                .try_for_each(|_| out.push(value, decoder.room))
+            (0..range.len()).try_for_each(|i| out.push(value.filter(|_| keep.has(i)), decoder.room))
         }
         Encoding::Dict => {
             let metadata = Message(node.metadata);
@@ -158,11 +163,17 @@ pub(crate) fn text<'a>(
                 let mut values = Text::default();
                 let of = Shape { len, ..shape };
                 let child = decoder.child(node, 1)?;
-                text(decoder, child, of, 0..len, &mut values, cache)?;
+                text(decoder, child, of, 0..len, Keep::ALL, &mut values, cache)?;
                 cache.insert(node.key(), values);
             }
             let entries = &cache[&node.key()];
-            out.gather(entries, &codes.values, Some(&codes.present), decoder.room)
+            out.gather(
+                entries,
+                &codes.values,
+                Some(&codes.present),
+                keep,
+                decoder.room,
+            )
         }
         Encoding::RunEnd => {
             let (runs, rows) = decoder.runs(node, range)?;
@@ -174,10 +185,11 @@ pub(crate) fn text<'a>(
                 child,
                 Shape { len, ..shape },
                 runs,
+                Keep::ALL,
                 &mut values,
                 cache,
             )?;
-            out.gather(&values, &rows, None, decoder.room)?;
+            out.gather(&values, &rows, None, keep, decoder.room)?;
             decoder.room.give(values.bytes.len());
             Ok(())
         }
@@ -198,15 +210,16 @@ pub(crate) fn text<'a>(
                 ..shape
             };
             let child = decoder.child(node, 1)?;
-            text(decoder, child, of, patches.which, &mut values, cache)?;
+            text(decoder, child, of, patches.which, Keep::ALL, &mut values, cache)?;
             let mut next = 0;
             for row in 0..rows {
-                if patches.rows.get(next) == Some(&row) {
-                    out.push(values.row(next), decoder.room)?;
+                let value = if patches.rows.get(next) == Some(&row) {
                     next += 1;
+                    values.row(next - 1)
                 } else {
-                    out.push(fill, decoder.room)?;
-                }
+                    fill
+                };
+                out.push(value.filter(|_| keep.has(row)), decoder.room)?;
             }
             if next != patches.rows.len() {
                 return Err(damaged("patches out of order"));
@@ -223,6 +236,7 @@ fn views<'a>(
     node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
+    keep: Keep<'_>,
     out: &mut Text,
 ) -> WcolResult<()> {
     // The buffers of the long values, then the views.
@@ -240,7 +254,7 @@ fn views<'a>(
         .chunks_exact(VIEW)
         .enumerate()
     {
-        if valid.as_ref().is_some_and(|valid| valid[i] == 0) {
+        if !keep.has(i) || valid.as_ref().is_some_and(|valid| valid[i] == 0) {
             out.push(None, decoder.room)?;
             continue;
         }
@@ -289,6 +303,7 @@ fn var_bin<'a>(
     node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
+    keep: Keep<'_>,
     out: &mut Text,
 ) -> WcolResult<()> {
     let bytes = decoder.buffer(node, 0)?;
@@ -315,7 +330,7 @@ fn var_bin<'a>(
     )?;
     let valid = decoder.validity(node, 1, shape, range)?;
     for (i, place) in offsets.values.windows(2).enumerate() {
-        if valid.as_ref().is_some_and(|valid| valid[i] == 0) {
+        if !keep.has(i) || valid.as_ref().is_some_and(|valid| valid[i] == 0) {
             out.push(None, decoder.room)?;
             continue;
         }
@@ -334,6 +349,7 @@ fn fsst<'a>(
     node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
+    keep: Keep<'_>,
     out: &mut Text,
 ) -> WcolResult<()> {
     // The older form keeps the codes in a child, with two buffers here.
@@ -371,9 +387,9 @@ fn fsst<'a>(
     let offsets_ptype = PType::from_code(metadata.uint(2)?)?;
     let offsets = code_offsets(decoder, node, 1, offsets_ptype, shape, range.clone())?;
     let valid = decoder.validity(node, 2, shape, range)?;
-    out.reserve(total(&decoded.values), decoder.room)?;
+    out.reserve(total(&decoded.values, keep), decoder.room)?;
     for (i, place) in offsets.windows(2).enumerate() {
-        if valid.as_ref().is_some_and(|valid| valid[i] == 0) {
+        if !keep.has(i) || valid.as_ref().is_some_and(|valid| valid[i] == 0) {
             out.push(None, decoder.room)?;
             continue;
         }
@@ -419,6 +435,7 @@ fn on_pair<'a>(
     node: Node<'a>,
     shape: Shape,
     range: Range<usize>,
+    keep: Keep<'_>,
     out: &mut Text,
 ) -> WcolResult<()> {
     let tokens = decoder.buffer(node, 0)?;
@@ -457,61 +474,71 @@ fn on_pair<'a>(
         &mut Cache::new(),
     )?;
     let valid = decoder.validity(node, 4, shape, range)?;
-    let decoded = total(&lengths.values);
-    out.reserve(decoded, decoder.room)?;
+    out.reserve(total(&lengths.values, keep), decoder.room)?;
 
     let count = usize_of(metadata.uint(4)?)?;
-    let (from, to) = (offsets[0], offsets[offsets.len() - 1]);
-    // No token is empty, so a range has no more codes than bytes.
-    if to > count as u64 || to - from > decoded {
-        return Err(damaged("more codes than the values can hold"));
-    }
     let codes_ptype = ptype(6)?;
     if !matches!(codes_ptype, PType::U8 | PType::U16) {
         return Err(damaged("codes wider than a token's number"));
     }
-    // A value and a presence for each code while they are turned into their tokens.
-    let held = usize_of(to - from)?.saturating_mul(3);
-    decoder.room.take(held, "text")?;
-    let mut codes = super::Out::<u16>::default();
     let of = Shape {
         len: count,
         nullable: false,
     };
-    super::numbers(
-        decoder,
-        decoder.child(node, 1)?,
-        codes_ptype,
-        of,
-        usize_of(from)?..usize_of(to)?,
-        &mut codes,
-        &mut Cache::new(),
-    )?;
-    for (i, place) in offsets.windows(2).enumerate() {
-        if valid.as_ref().is_some_and(|valid| valid[i] == 0) {
+    let stream = decoder.child(node, 1)?;
+    let mut codes = super::Out::<u16>::default();
+    for run in keep.runs(lengths.values.len(), CODES_GAP) {
+        for _ in out.present.len()..run.start {
             out.push(None, decoder.room)?;
-            continue;
         }
-        let end = usize_of(lengths.values[i])
-            .ok()
-            .and_then(|len| out.bytes.len().checked_add(len))
-            .ok_or_else(|| damaged("a value too long"))?;
-        for &code in &codes.values[(place[0] - from) as usize..(place[1] - from) as usize] {
-            let code = usize::from(code);
-            if code >= dictionary {
-                return Err(damaged("a code past the tokens"));
+        let (from, to) = (offsets[run.start], offsets[run.end]);
+        // No token is empty, so rows have no more codes than bytes.
+        if to > count as u64 || to - from > total(&lengths.values[run.clone()], Keep::ALL) {
+            return Err(damaged("more codes than the values can hold"));
+        }
+        // A value and a presence for each code while they are turned into their tokens.
+        let held = usize_of(to - from)?.saturating_mul(3);
+        decoder.room.take(held, "text")?;
+        codes.clear();
+        super::numbers(
+            decoder,
+            stream,
+            codes_ptype,
+            of,
+            usize_of(from)?..usize_of(to)?,
+            &mut codes,
+            &mut Cache::new(),
+        )?;
+        for i in run {
+            if !keep.has(i) || valid.as_ref().is_some_and(|valid| valid[i] == 0) {
+                out.push(None, decoder.room)?;
+                continue;
             }
-            out.bytes
-                .extend_from_slice(&tokens[places[code] as usize..places[code + 1] as usize]);
-            if out.bytes.len() > end {
-                break;
+            let end = usize_of(lengths.values[i])
+                .ok()
+                .and_then(|len| out.bytes.len().checked_add(len))
+                .ok_or_else(|| damaged("a value too long"))?;
+            let row = (offsets[i] - from) as usize..(offsets[i + 1] - from) as usize;
+            for &code in &codes.values[row] {
+                let code = usize::from(code);
+                if code >= dictionary {
+                    return Err(damaged("a code past the tokens"));
+                }
+                out.bytes
+                    .extend_from_slice(&tokens[places[code] as usize..places[code + 1] as usize]);
+                if out.bytes.len() > end {
+                    break;
+                }
             }
+            if out.bytes.len() != end {
+                return Err(damaged("a value of another length than said"));
+            }
+            out.end(true)?;
         }
-        if out.bytes.len() != end {
-            return Err(damaged("a value of another length than said"));
-        }
-        out.end(true)?;
+        decoder.room.give(held);
     }
-    decoder.room.give(held);
+    for _ in out.present.len()..lengths.values.len() {
+        out.push(None, decoder.room)?;
+    }
     Ok(())
 }

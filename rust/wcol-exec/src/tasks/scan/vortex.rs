@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{WcolBatch, WcolColumn};
-use wcol_vortex::{Action, Column, Config, Event, Scanner};
+use wcol_parquet::{ColumnRole, Counters, Fusion};
+use wcol_predicate::Predicate;
+use wcol_vortex::{Action, Column, Config, Event, Filter, Scanner};
 
 use super::claims::{Claims, More};
 use super::program::vortex::{VortexInput, TEXT_BYTES};
@@ -42,7 +44,9 @@ struct Read {
 }
 
 impl VortexScan {
-    pub fn open(program: &ScanProgram, input: &VortexInput) -> WcolResult<Self> {
+    /// A scan of `input` whose scanner keeps the rows that pass `fusion`'s predicates, which are
+    /// on its columns by their places.
+    pub fn open(program: &ScanProgram, input: &VortexInput, fusion: Fusion) -> WcolResult<Self> {
         if program.row_id().is_some() {
             let why = "Vortex: its rows have no row ids";
             return Err(WcolError::new(ErrorClass::Refused, why));
@@ -52,12 +56,18 @@ impl VortexScan {
             memory_bytes: usize::try_from(input.memory_bytes).unwrap_or(usize::MAX),
             text_bytes: TEXT_BYTES,
         };
+        let filter = Filter {
+            predicates: fusion.specs,
+            tested_only: (fusion.roles.iter())
+                .map(|&role| role == ColumnRole::FilterOnly)
+                .collect(),
+        };
         Ok(Self {
             source: input.source,
             splits: input.splits.clone(),
             claims: Claims::open(&program.source.claim_units, input.splits.len())?,
             split: 0,
-            scanner: Scanner::new(Arc::clone(&input.file), config)?,
+            scanner: Scanner::new(Arc::clone(&input.file), config, &filter)?,
             reads: Vec::new(),
             landed: VecDeque::new(),
             next_ticket: READ_TICKETS.start,
@@ -79,6 +89,8 @@ impl VortexScan {
         usize::try_from(input.memory_bytes)
             .unwrap_or(usize::MAX)
             .saturating_add(rows.saturating_mul(ROW_BYTES))
+            // The filter's mask, and that of the batch before as it is made.
+            .saturating_add(batch_rows.div_ceil(32) * 2 * size_of::<u32>())
             .saturating_add(input.file.columns.len() * COLUMN_BYTES)
             .saturating_add(input.splits.len() * SPLIT_BYTES)
     }
@@ -90,7 +102,7 @@ impl VortexScan {
         let asked = match self.scanner.step(event) {
             Ok(Action::Read { op, offset, len }) => Some((op, offset, len)),
             Ok(Action::Wait) if self.landed.is_empty() => return Ok(Next::Reading),
-            Ok(Action::Wait) => return Ok(Next::Stepped),
+            Ok(Action::Wait | Action::Passed) => return Ok(Next::Stepped),
             Ok(Action::Batch(_)) => None,
             Ok(Action::Done) => return self.next_split(),
             Err(why) => return Err(why.of_source(source)),
@@ -113,7 +125,7 @@ impl VortexScan {
             });
         }
         Ok(match self.lent(views)? {
-            Some((batch, _)) => Next::Rows(batch, None),
+            Some((batch, selection)) => Next::Rows(batch, selection),
             None => Next::Stepped,
         })
     }
@@ -140,10 +152,28 @@ impl VortexScan {
             return Ok(None);
         };
         let columns = batch.columns();
-        views.reserve_exact(columns.len());
+        // No more than the floor counts, whichever are lent.
+        views.reserve_exact(columns.size_hint().1.unwrap_or(0));
         views.extend(columns);
+        let selection = batch.selection;
         let batch = WcolBatch::new(batch.rows, self.split as u32, views)?;
-        Ok(Some((batch, None)))
+        Ok(Some((batch, selection)))
+    }
+
+    /// Drop the rows that fail `bound` too, a predicate on a column by its place, from the next
+    /// batch on.
+    pub fn bound(&mut self, bound: Predicate) {
+        self.scanner.bound(bound);
+    }
+
+    pub fn counters(&self) -> Counters {
+        let counted = self.scanner.counters();
+        Counters {
+            rows_decoded: counted.rows_decoded,
+            batches: counted.batches,
+            batch_rows: counted.batch_rows,
+            ..Counters::default()
+        }
     }
 
     pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {

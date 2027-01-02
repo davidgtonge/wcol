@@ -1535,6 +1535,7 @@ dependencies = [
  "crc32fast",
  "fastlanes",
  "wcol-data",
+ "wcol-predicate",
 ]
 
 [[package]]

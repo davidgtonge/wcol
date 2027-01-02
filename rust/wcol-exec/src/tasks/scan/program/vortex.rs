@@ -3,7 +3,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use wcol_parquet::Budgets;
+use wcol_data::catalog::PhysicalType;
+use wcol_parquet::{Budgets, FusionPlan};
+use wcol_predicate::Predicate;
 use wcol_vortex::{Chunk, Column, Dictionary, Footer, PType, Span, Type};
 
 use super::vec_bytes;
@@ -82,6 +84,18 @@ fn text_room(column: &Column) -> usize {
     let dictionaries = column.dictionaries.iter().map(|of| of.segment.len);
     let segment = chunks.chain(dictionaries).max().unwrap_or(0) as usize;
     segment.saturating_mul(16).clamp(LEAST, MOST)
+}
+
+/// A Vortex scanner runs every predicate that a kernel tests.
+pub fn plan_fusion(specs: &[Predicate], physical: &[PhysicalType]) -> FusionPlan {
+    let mut plan = FusionPlan::default();
+    for (i, spec) in specs.iter().enumerate() {
+        match wcol_predicate::compile([spec], physical) {
+            Some(_) => plan.accepted.push(spec.clone()),
+            None => plan.residual.push(i),
+        }
+    }
+    plan
 }
 
 pub fn is_text(ty: Type) -> bool {

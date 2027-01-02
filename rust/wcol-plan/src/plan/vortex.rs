@@ -89,25 +89,17 @@ impl VortexFile {
 
 fn leaf(column: &Column) -> Leaf {
     let integer = |bits, signed| Logical::Integer { bits, signed };
-    let (physical, logical) = match column.ty {
-        Type::Bool => (PhysicalType::Boolean, Logical::None),
-        Type::Utf8 => (PhysicalType::ByteArray, Logical::String),
-        Type::Binary => (PhysicalType::ByteArray, Logical::None),
-        Type::Number(ptype) => match ptype {
-            PType::I8 => (PhysicalType::Int32, integer(8, true)),
-            PType::I16 => (PhysicalType::Int32, integer(16, true)),
-            PType::U8 => (PhysicalType::Int32, integer(8, false)),
-            PType::U16 => (PhysicalType::Int32, integer(16, false)),
-            PType::I32 => (PhysicalType::Int32, Logical::None),
-            // The scanner widens the one and refuses the other.
-            PType::U32 | PType::I64 | PType::U64 => (PhysicalType::Int64, Logical::None),
-            PType::F16 | PType::F32 => (PhysicalType::Float, Logical::None),
-            PType::F64 => (PhysicalType::Double, Logical::None),
-        },
+    let logical = match column.ty {
+        Type::Utf8 => Logical::String,
+        Type::Number(PType::I8) => integer(8, true),
+        Type::Number(PType::I16) => integer(16, true),
+        Type::Number(PType::U8) => integer(8, false),
+        Type::Number(PType::U16) => integer(16, false),
+        Type::Bool | Type::Binary | Type::Number(_) => Logical::None,
     };
     Leaf {
         name: column.name.clone(),
-        physical,
+        physical: column.ty.physical(),
         type_length: None,
         logical,
         max_def: u8::from(column.nullable),
@@ -116,7 +108,7 @@ fn leaf(column: &Column) -> Leaf {
 }
 
 fn bytes(column: &Column, rows: u64) -> u64 {
-    let width = match leaf(column).physical {
+    let width = match column.ty.physical() {
         PhysicalType::Boolean => 1,
         PhysicalType::Int64 | PhysicalType::Double => 8,
         _ => 4,

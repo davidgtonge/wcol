@@ -61,7 +61,7 @@ impl<T: Value> Out<T> {
         self.present.clear();
     }
 
-    fn fill(&mut self, value: Option<T>, rows: usize) {
+    pub fn fill(&mut self, value: Option<T>, rows: usize) {
         let len = self.values.len() + rows;
         self.values.resize(len, value.unwrap_or_default());
         self.present.resize(len, u8::from(value.is_some()));

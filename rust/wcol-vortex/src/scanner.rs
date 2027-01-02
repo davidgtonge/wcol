@@ -4,6 +4,10 @@
 //! a planned column's chunk: a column has one segment of data resident, and no value is copied
 //! to make up a batch.
 //!
+//! A batch's columns are decoded one after another where a filter tests them, each for the rows
+//! that the tests before it left, and the others last, for the rows that passed them all. Where
+//! none is left, the columns not reached are neither decoded nor read.
+//!
 //! [`Config::memory_bytes`] bounds the segments held, the dictionaries decoded, the batch and
 //! the text on the way to it. Not counted: the numbers a decoder holds on its way (run ends,
 //! offsets, patches), which are eight bytes for each row of the batch, or entry of a dictionary,
@@ -14,9 +18,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{FloatValues, IntValues, WcolColumn};
+use wcol_data::mask::{count, full_mask};
+use wcol_data::{FloatValues, IntValues, WcolBatch, WcolColumn};
+use wcol_predicate::{compile, Conjunction, Predicate};
 
-use crate::encoding::{numbers, text, Cache, Decoder, Out, Room, Shape, Text, Value};
+use crate::encoding::{numbers, text, Cache, Decoder, Keep, Out, Room, Shape, Text, Value};
 use crate::footer::Footer;
 use crate::layout::{Chunk, Column, Dictionary, Span};
 use crate::segment::{self, array_id, ArrayId, Node, Segment};
@@ -29,6 +35,26 @@ pub struct Config {
     pub memory_bytes: usize,
     /// The most text a batch holds in one column.
     pub text_bytes: usize,
+}
+
+/// The rows a scan keeps, and the columns it lends of them: by default, all.
+#[derive(Clone, Debug, Default)]
+pub struct Filter {
+    /// What all must hold of a row, each of one column, by its place among the footer's. One
+    /// that [`compile`] does not take is an error.
+    pub predicates: Vec<Predicate>,
+    /// Whether each column is read for its predicates alone, and not lent: none, if empty.
+    pub tested_only: Vec<bool>,
+}
+
+/// Work done, as the scans of Parquet count it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Rows decoded, summed over the columns: those a filter dropped before are not.
+    pub rows_decoded: u64,
+    pub batches: u64,
+    /// The rows of those batches, those dropped included.
+    pub batch_rows: u64,
 }
 
 pub enum Event {
@@ -45,27 +71,38 @@ pub enum Action<'a> {
     Wait,
     /// The next rows, lent until the next step.
     Batch(Batch<'a>),
+    /// The next rows all failed the filter, and are passed over.
+    Passed,
     /// The rows asked for are read: [`Scanner::start`] asks for more.
     Done,
 }
 
 pub struct Batch<'a> {
     pub rows: usize,
+    /// The rows the filter left, as a mask's bits, or `None` for all. What the columns have for the
+    /// others means nothing.
+    pub selection: Option<&'a [u32]>,
     columns: &'a [Planned],
 }
 
 impl<'a> Batch<'a> {
-    /// Every column, in the footer's order.
-    pub fn columns(&self) -> impl ExactSizeIterator<Item = WcolColumn<'a>> + use<'a> {
-        let (rows, columns) = (self.rows, self.columns);
-        (0..columns.len()).map(move |i| Batch { rows, columns }.column(i))
+    /// Every column lent, in the footer's order.
+    pub fn columns(&self) -> impl Iterator<Item = WcolColumn<'a>> + use<'a> {
+        let lent = self.columns.iter().filter(|planned| planned.lent);
+        lent.map(Planned::view)
     }
 
-    /// The `i`th column. Its number is its place in the file.
+    /// The `i`th of the footer's columns, one that is lent.
     pub fn column(&self, i: usize) -> WcolColumn<'a> {
-        let planned = &self.columns[i];
-        let column = planned.id;
-        match &planned.data {
+        self.columns[i].view()
+    }
+}
+
+impl Planned {
+    /// Its batch. The column's number is its place in the file.
+    fn view(&self) -> WcolColumn<'_> {
+        let column = self.id;
+        match &self.data {
             Data::Bool(typed) => WcolColumn::I64 {
                 column,
                 values: IntValues::Bools(&typed.out.values),
@@ -247,6 +284,8 @@ impl Data {
 struct Planned {
     /// The column's place in the file.
     id: u32,
+    /// Whether its values are lent, and not only tested.
+    lent: bool,
     /// Its chunk being read, and the rows of it given.
     chunk: usize,
     row: usize,
@@ -260,6 +299,22 @@ struct Planned {
     data: Data,
 }
 
+/// What is tested of one column.
+struct Test {
+    /// Its place among the planned.
+    at: usize,
+    filter: Option<Conjunction>,
+    /// The bound given last ([`Scanner::bound`]).
+    bound: Option<Conjunction>,
+}
+
+/// The batch being made.
+struct Coming {
+    rows: usize,
+    /// The columns tested of it.
+    tested: usize,
+}
+
 pub struct Scanner {
     footer: Arc<Footer>,
     ids: Vec<ArrayId>,
@@ -269,8 +324,16 @@ pub struct Scanner {
     /// The most rows the next batch holds: fewer than the config's after one that did not fit.
     batch_rows: usize,
     rows_left: u64,
+    /// In the order they are made.
+    tests: Vec<Test>,
+    /// A bound that the next batch begins with.
+    bound: Option<Predicate>,
+    coming: Option<Coming>,
+    /// The rows of the coming batch, or of that lent, that its tests left: of no use without one.
+    mask: Vec<u32>,
     /// The rows of the batch lent, if one is.
     lent: Option<usize>,
+    counters: Counters,
     /// What the budget leaves for dictionaries and text once the segments have their room.
     spare: usize,
     next_op: u64,
@@ -278,18 +341,19 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    /// A scan of all of `footer`'s columns, which reads nothing until [`Self::start`] says which
-    /// rows.
-    pub fn new(footer: Arc<Footer>, config: Config) -> WcolResult<Self> {
+    /// A scan of all of `footer`'s columns for the rows that pass `filter`, which reads nothing
+    /// until [`Self::start`] says which rows.
+    pub fn new(footer: Arc<Footer>, config: Config, filter: &Filter) -> WcolResult<Self> {
         if config.batch_rows == 0 {
             return Err(usage("a scan of batches of no rows"));
         }
         let Needs { held, largest, .. } = needs(&footer, config.batch_rows)?;
         let spare = config.memory_bytes.checked_sub(held);
         let spare = spare.ok_or_else(|| short_of(held, config.memory_bytes, largest))?;
-        let planned = |column: &Column| {
+        let planned = |(at, column): (usize, &Column)| {
             Ok(Planned {
                 id: column.id,
+                lent: filter.tested_only.get(at) != Some(&true),
                 chunk: 0,
                 row: 0,
                 segment: None,
@@ -302,14 +366,19 @@ impl Scanner {
         };
         Ok(Self {
             ids: footer.arrays.iter().map(|id| array_id(id)).collect(),
-            planned: (footer.columns.iter())
+            tests: tests(&footer, &filter.predicates)?,
+            planned: (footer.columns.iter().enumerate())
                 .map(planned)
                 .collect::<WcolResult<_>>()?,
             footer,
             batch_rows: config.batch_rows,
             config,
             rows_left: 0,
+            bound: None,
+            coming: None,
+            mask: Vec::new(),
             lent: None,
+            counters: Counters::default(),
             spare,
             next_op: 0,
             failed: None,
@@ -333,6 +402,16 @@ impl Scanner {
         Ok(())
     }
 
+    /// Drops the rows that fail `bound` too, a predicate of a column by its place among the
+    /// footer's, from the next batch begun on. It takes the place of the one given before.
+    pub fn bound(&mut self, bound: Predicate) {
+        self.bound = Some(bound);
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
     /// The buffer of the read `op`, while it is in flight. Whoever takes it to fill it elsewhere
     /// puts it back before it says [`Event::Done`].
     pub fn read_buffer(&mut self, op: u64) -> Option<&mut Vec<u8>> {
@@ -349,6 +428,7 @@ impl Scanner {
     pub fn batch(&self) -> Option<Batch<'_>> {
         self.lent.map(|rows| Batch {
             rows,
+            selection: (!self.tests.is_empty()).then_some(&self.mask),
             columns: &self.planned,
         })
     }
@@ -365,24 +445,14 @@ impl Scanner {
         if self.rows_left == 0 {
             return Ok(Action::Done);
         }
-        if let Some((op, offset, len)) = self.next_read() {
-            return Ok(Action::Read { op, offset, len });
-        }
-        let reading = |slot: &Slot| matches!(slot, Slot::Reading { .. });
-        if self
-            .planned
-            .iter()
-            .any(|p| reading(&p.slot) || reading(&p.dictionary_slot))
-        {
-            return Ok(Action::Wait);
-        }
-        match self.decode() {
-            Ok(rows) => {
+        match self.advance() {
+            Ok(Advance::Read { op, offset, len }) => Ok(Action::Read { op, offset, len }),
+            Ok(Advance::Wait) => Ok(Action::Wait),
+            Ok(Advance::Passed) => Ok(Action::Passed),
+            Ok(Advance::Lent(rows)) => {
                 self.lent = Some(rows);
-                Ok(Action::Batch(Batch {
-                    rows,
-                    columns: &self.planned,
-                }))
+                let batch = self.batch();
+                batch.map(Action::Batch).ok_or_else(|| usage("no batch"))
             }
             Err(error) => {
                 self.failed = Some(error.clone());
@@ -405,57 +475,120 @@ impl Scanner {
         }
     }
 
-    /// The next segment the coming batch needs and has not asked for.
-    fn next_read(&mut self) -> Option<(u64, u64, usize)> {
-        for (planned, column) in self.planned.iter_mut().zip(&self.footer.columns) {
-            // A column of no chunk has no rows, and this file has rows left.
-            let chunk = column.chunks.get(planned.chunk)?;
-            if planned.segment != Some(chunk.segment) {
-                planned.segment = Some(chunk.segment);
-                planned.slot = Slot::Empty;
-                planned.data.left_segment();
+    /// Brings the coming batch to its next read, or to its end: tests its columns in turn, while
+    /// rows are left, and then decodes the others.
+    fn advance(&mut self) -> WcolResult<Advance> {
+        loop {
+            let (rows, tested) = match &self.coming {
+                Some(coming) => (coming.rows, coming.tested),
+                None => self.begin()?,
+            };
+            // The column to test, or all that none tests.
+            let (columns, test) = match self.tests.get(tested) {
+                Some(test) => (test.at..test.at + 1, true),
+                None => (0..self.planned.len(), false),
+            };
+            let (mut wait, tests) = (false, &self.tests);
+            for at in columns.clone().filter(|&at| test || !is_tested(tests, at)) {
+                let planned = &mut self.planned[at];
+                if let Some(read) = planned.next_read(&self.footer.columns[at], &mut self.next_op)?
+                {
+                    return Ok(read);
+                }
+                wait |= planned.reading();
             }
-            let dictionary = chunk
-                .dictionary
-                .filter(|&of| planned.decoded != Some(of))
-                .and_then(|of| column.dictionaries.get(of as usize))
-                .map(|dictionary| dictionary.segment);
-            if dictionary.is_some() && planned.dictionary_segment != dictionary {
-                planned.dictionary_segment = dictionary;
-                planned.dictionary_slot = Slot::Empty;
+            if wait {
+                return Ok(Advance::Wait);
             }
-            let wanted = [
-                (Some(chunk.segment), &mut planned.slot),
-                (dictionary, &mut planned.dictionary_slot),
-            ];
-            for (segment, slot) in wanted {
-                let (Some(segment), Slot::Empty) = (segment, &*slot) else {
+            let mut lacked = false;
+            let mut decoded = Ok(());
+            for at in columns {
+                if decoded.is_ok() && (test || !is_tested(&self.tests, at)) {
+                    decoded = self.decode(at, rows, &mut lacked);
+                }
+            }
+            if let Err(error) = decoded {
+                if lacked && rows > 1 {
+                    // Fewer rows may fit: from the first test again.
+                    self.batch_rows = rows / 2;
+                    self.coming = None;
                     continue;
-                };
-                let op = self.next_op;
-                self.next_op += 1;
-                let len = segment.len as usize;
-                *slot = Slot::Reading {
-                    op,
-                    buffer: vec![0; len],
-                };
-                return Some((op, segment.offset, len));
+                }
+                return Err(error);
             }
+            if !test {
+                self.pass(rows);
+                self.counters.batches += 1;
+                self.counters.batch_rows += rows as u64;
+                return Ok(Advance::Lent(rows));
+            }
+            self.test(tested, rows)?;
+            if count(&self.mask) == 0 {
+                self.pass(rows);
+                return Ok(Advance::Passed);
+            }
+            self.coming = Some(Coming {
+                rows,
+                tested: tested + 1,
+            });
         }
-        None
     }
 
-    /// Decodes the next batch, of as many rows as fit. Returns them.
-    fn decode(&mut self) -> WcolResult<usize> {
-        let rows = loop {
-            let rows = self.rows_ahead()?;
-            let mut lacked = false;
-            match self.decode_rows(rows, &mut lacked) {
-                Ok(()) => break rows,
-                Err(_) if lacked && rows > 1 => self.batch_rows = rows / 2,
-                Err(error) => return Err(error),
-            }
-        };
+    /// Begins a batch, of every row ahead. Returns its rows, and that none of its columns is tested.
+    fn begin(&mut self) -> WcolResult<(usize, usize)> {
+        if let Some(bound) = self.bound.take() {
+            self.take_bound(&bound)?;
+        }
+        for planned in &mut self.planned {
+            planned.data.release_batch();
+        }
+        let rows = self.rows_ahead()?;
+        if !self.tests.is_empty() {
+            self.mask = full_mask(rows);
+        }
+        self.coming = Some(Coming { rows, tested: 0 });
+        Ok((rows, 0))
+    }
+
+    /// Tests `bound` with its column's filter, if it has one. Else before text is decoded.
+    fn take_bound(&mut self, bound: &Predicate) -> WcolResult<()> {
+        for Test { at, filter, .. } in tests(&self.footer, std::slice::from_ref(bound))? {
+            self.tests.retain_mut(|test| {
+                test.bound = None;
+                test.filter.is_some() || test.at == at
+            });
+            let place = self.tests.iter().position(|test| test.at == at);
+            let place = place.unwrap_or_else(|| {
+                let text = |test: &Test| matches!(self.planned[test.at].data, Data::Text(_));
+                let place = self.tests.iter().position(text);
+                let place = place.unwrap_or(self.tests.len());
+                let (filter, bound) = (None, None);
+                self.tests.insert(place, Test { at, filter, bound });
+                place
+            });
+            self.tests[place].bound = filter;
+        }
+        Ok(())
+    }
+
+    /// Makes the test `tested` of its column, decoded, on the rows that those before it left.
+    fn test(&mut self, tested: usize, rows: usize) -> WcolResult<()> {
+        let Test { at, filter, bound } = &mut self.tests[tested];
+        let planned = &mut self.planned[*at];
+        let column = [planned.view()];
+        let batch = WcolBatch::new(rows, 0, &column)?;
+        for test in [bound, filter].into_iter().flatten() {
+            test.retain(&batch, &mut self.mask)?;
+        }
+        if !planned.lent {
+            planned.data.release_batch();
+        }
+        Ok(())
+    }
+
+    /// Moves on past the `rows` rows of the batch made.
+    fn pass(&mut self, rows: usize) {
+        self.coming = None;
         for (planned, column) in self.planned.iter_mut().zip(&self.footer.columns) {
             planned.row += rows;
             if planned.row as u64 == column.chunks[planned.chunk].rows {
@@ -466,7 +599,6 @@ impl Scanner {
             }
         }
         self.rows_left -= rows as u64;
-        Ok(rows)
     }
 
     /// The rows to the nearest of: the most a batch holds, the last asked for, and the end of a
@@ -482,40 +614,121 @@ impl Scanner {
         Ok(rows as usize)
     }
 
-    /// Decodes each column's next `rows` rows into its batch. `lacked` says that they failed for
-    /// want of room.
-    fn decode_rows(&mut self, rows: usize, lacked: &mut bool) -> WcolResult<()> {
-        for planned in &mut self.planned {
-            planned.data.release_batch();
+    /// Decodes the rows left of column `at`'s next `rows` into its batch. `lacked` says that it
+    /// failed for want of room.
+    fn decode(&mut self, at: usize, rows: usize, lacked: &mut bool) -> WcolResult<()> {
+        let column = &self.footer.columns[at];
+        let chunk = column.chunks[self.planned[at].chunk];
+        let ids = &self.ids;
+        let named = |e: WcolError| e.context(format_args!("column {}", column.name));
+        if let Some(of) = chunk.dictionary {
+            if self.planned[at].decoded != Some(of) {
+                self.planned[at].data.release_dictionary();
+                self.planned[at].decoded = None;
+                let room = room(self.spare, &self.planned);
+                let decoded = decode_dictionary(&mut self.planned[at], column, of, ids, &room);
+                *lacked = room.lacked();
+                decoded.map_err(named)?;
+            }
         }
-        for (at, column) in self.footer.columns.iter().enumerate() {
-            let chunk = column.chunks[self.planned[at].chunk];
-            let ids = &self.ids;
-            let named = |e: WcolError| e.context(format_args!("column {}", column.name));
-            if let Some(of) = chunk.dictionary {
-                if self.planned[at].decoded != Some(of) {
-                    self.planned[at].data.release_dictionary();
-                    self.planned[at].decoded = None;
-                    let room = room(self.spare, &self.planned);
-                    let decoded = decode_dictionary(&mut self.planned[at], column, of, ids, &room);
-                    *lacked = room.lacked();
-                    decoded.map_err(named)?;
-                }
-            }
-            let room = room(self.spare, &self.planned);
-            let planned = &mut self.planned[at];
-            let decoded = decode_column(planned, column, chunk, rows, ids, &room);
-            *lacked = room.lacked();
-            decoded.map_err(named)?;
-            if planned.data.text_bytes() > self.config.text_bytes {
-                *lacked = true;
-                let most = self.config.text_bytes;
-                return Err(named(refused(format_args!(
-                    "a text of more than {most} bytes"
-                ))));
-            }
+        let all = self.tests.is_empty() || count(&self.mask) == rows as u64;
+        let keep = Keep((!all).then_some(&self.mask));
+        let room = room(self.spare, &self.planned);
+        let planned = &mut self.planned[at];
+        let decoded = decode_column(planned, column, chunk, rows, keep, ids, &room);
+        *lacked = room.lacked();
+        self.counters.rows_decoded += decoded.map_err(named)?;
+        if planned.data.text_bytes() > self.config.text_bytes {
+            *lacked = true;
+            let most = self.config.text_bytes;
+            return Err(named(refused(format_args!(
+                "a text of more than {most} bytes"
+            ))));
         }
         Ok(())
+    }
+}
+
+/// What the scan comes to next.
+enum Advance {
+    Read { op: u64, offset: u64, len: usize },
+    Wait,
+    Passed,
+    Lent(usize),
+}
+
+fn is_tested(tests: &[Test], at: usize) -> bool {
+    tests.iter().any(|test| test.at == at)
+}
+
+/// The tests that `predicates` ask of `footer`'s columns, those that cost least first.
+fn tests(footer: &Footer, predicates: &[Predicate]) -> WcolResult<Vec<Test>> {
+    let types: Vec<_> = (footer.columns.iter())
+        .map(|column| column.ty.physical())
+        .collect();
+    let mut filters = compile(predicates, &types)
+        .ok_or_else(|| usage("a predicate that a scan of Vortex does not test"))?;
+    let mut tests = Vec::new();
+    while let Some(first) = filters.first() {
+        let at = first.column as usize;
+        let (mut of, rest): (Vec<_>, _) = filters.into_iter().partition(|f| f.column as usize == at);
+        of.iter_mut().for_each(|filter| filter.column = footer.columns[at].id);
+        tests.push(Test {
+            at,
+            filter: Some(Conjunction::new(of)),
+            bound: None,
+        });
+        filters = rest;
+    }
+    Ok(tests)
+}
+
+impl Planned {
+    fn reading(&self) -> bool {
+        let reading = |slot: &Slot| matches!(slot, Slot::Reading { .. });
+        reading(&self.slot) || reading(&self.dictionary_slot)
+    }
+
+    /// The next segment its rows need and it has not asked for.
+    fn next_read(&mut self, column: &Column, next_op: &mut u64) -> WcolResult<Option<Advance>> {
+        let chunk = (column.chunks.get(self.chunk))
+            .ok_or_else(|| damaged("a column ends before the file"))?;
+        if self.segment != Some(chunk.segment) {
+            self.segment = Some(chunk.segment);
+            self.slot = Slot::Empty;
+            self.data.left_segment();
+        }
+        let dictionary = chunk
+            .dictionary
+            .filter(|&of| self.decoded != Some(of))
+            .and_then(|of| column.dictionaries.get(of as usize))
+            .map(|dictionary| dictionary.segment);
+        if dictionary.is_some() && self.dictionary_segment != dictionary {
+            self.dictionary_segment = dictionary;
+            self.dictionary_slot = Slot::Empty;
+        }
+        let wanted = [
+            (Some(chunk.segment), &mut self.slot),
+            (dictionary, &mut self.dictionary_slot),
+        ];
+        for (segment, slot) in wanted {
+            let (Some(segment), Slot::Empty) = (segment, &*slot) else {
+                continue;
+            };
+            let op = *next_op;
+            *next_op += 1;
+            let len = segment.len as usize;
+            *slot = Slot::Reading {
+                op,
+                buffer: vec![0; len],
+            };
+            return Ok(Some(Advance::Read {
+                op,
+                offset: segment.offset,
+                len,
+            }));
+        }
+        Ok(None)
     }
 }
 
@@ -621,16 +834,22 @@ fn parsed(slot: &mut Slot) -> WcolResult<&Segment> {
     }
 }
 
-/// Decodes the `rows` rows of `chunk` from `planned`'s place into its batch.
+/// Dropped rows between two runs of kept ones that numbers are not decoded for: fewer are in a block
+/// of 1,024 that is unpacked whole for its others.
+const ROWS_GAP: usize = 1024;
+
+/// Decodes the rows that `keep` keeps of the `rows` rows of `chunk` from `planned`'s place into its
+/// batch. Returns how many it decoded.
 fn decode_column(
     planned: &mut Planned,
     column: &Column,
     chunk: Chunk,
     rows: usize,
+    keep: Keep<'_>,
     ids: &[ArrayId],
     room: &Room,
-) -> WcolResult<()> {
-    let range = planned.row..planned.row + rows;
+) -> WcolResult<u64> {
+    let first = planned.row;
     let len = usize::try_from(chunk.rows).map_err(|_| refused("a chunk of so many rows"))?;
     let shape = Shape {
         len,
@@ -638,38 +857,32 @@ fn decode_column(
     };
     let decoder = Decoder::new(parsed(&mut planned.slot)?, ids, room);
     let root = decoder.root()?;
+    let array = Array {
+        decoder,
+        root,
+        shape,
+        first,
+        rows,
+        keep,
+    };
 
     let Some(of) = chunk.dictionary else {
         return match &mut planned.data {
-            Data::Bool(typed) => typed.decode(decoder, root, shape, range),
-            Data::I32(typed) => typed.decode(decoder, root, shape, range),
-            Data::I64(typed) => typed.decode(decoder, root, shape, range),
-            Data::F32(typed) => typed.decode(decoder, root, shape, range),
-            Data::F64(typed) => typed.decode(decoder, root, shape, range),
-            Data::Text(strings) => {
-                strings.out.clear();
-                text(
-                    decoder,
-                    root,
-                    shape,
-                    range,
-                    &mut strings.out,
-                    &mut strings.cache,
-                )
+            Data::Bool(typed) => typed.decode(array),
+            Data::I32(typed) => typed.decode(array),
+            Data::I64(typed) => typed.decode(array),
+            Data::F32(typed) => typed.decode(array),
+            Data::F64(typed) => typed.decode(array),
+            Data::Text(Strings { out, cache, .. }) => {
+                out.clear();
+                text(decoder, root, shape, first..first + rows, keep, out, cache)?;
+                Ok(keep.0.map_or(rows as u64, count))
             }
         };
     };
     let mut codes = Out::<u64>::default();
     let ptype = dictionary_of(column, of)?.codes;
-    numbers(
-        decoder,
-        root,
-        ptype,
-        shape,
-        range,
-        &mut codes,
-        &mut Cache::new(),
-    )?;
+    let decoded = array.numbers(ptype, &mut codes, &mut Cache::new())?;
     match &mut planned.data {
         Data::Bool(typed) => typed.gather(&codes),
         Data::I32(typed) => typed.gather(&codes),
@@ -679,31 +892,48 @@ fn decode_column(
         Data::Text(strings) => {
             strings.out.clear();
             let valid = Some(&codes.present[..]);
-            strings
-                .out
-                .gather(&strings.dictionary, &codes.values, valid, room)
+            let entries = &strings.dictionary;
+            (strings.out).gather(entries, &codes.values, valid, keep, room)
         }
+    }?;
+    Ok(decoded)
+}
+
+/// The rows of a batch in the array of their chunk.
+#[derive(Clone, Copy)]
+struct Array<'a> {
+    decoder: Decoder<'a>,
+    root: Node<'a>,
+    shape: Shape,
+    first: usize,
+    rows: usize,
+    keep: Keep<'a>,
+}
+
+impl Array<'_> {
+    /// Decodes the rows kept as `ptype`, and NULL for the runs dropped. Returns how many it decoded.
+    fn numbers<T: Value>(
+        self,
+        ptype: PType,
+        out: &mut Out<T>,
+        cache: &mut Cache<Out<T>>,
+    ) -> WcolResult<u64> {
+        let mut decoded = 0;
+        for run in self.keep.runs(self.rows, ROWS_GAP) {
+            out.fill(None, run.start - out.values.len());
+            decoded += run.len() as u64;
+            let run = self.first + run.start..self.first + run.end;
+            numbers(self.decoder, self.root, ptype, self.shape, run, out, cache)?;
+        }
+        out.fill(None, self.rows - out.values.len());
+        Ok(decoded)
     }
 }
 
 impl<T: Value> Numbers<T> {
-    fn decode<'a>(
-        &mut self,
-        decoder: Decoder<'a>,
-        node: Node<'a>,
-        shape: Shape,
-        range: std::ops::Range<usize>,
-    ) -> WcolResult<()> {
+    fn decode(&mut self, array: Array<'_>) -> WcolResult<u64> {
         self.out.clear();
-        numbers(
-            decoder,
-            node,
-            self.ptype,
-            shape,
-            range,
-            &mut self.out,
-            &mut self.cache,
-        )
+        array.numbers(self.ptype, &mut self.out, &mut self.cache)
     }
 
     fn gather(&mut self, codes: &Out<u64>) -> WcolResult<()> {
@@ -764,6 +994,7 @@ fn decode_dictionary(
             root,
             shape,
             0..len,
+            Keep::ALL,
             &mut strings.dictionary,
             &mut Cache::new(),
         ),

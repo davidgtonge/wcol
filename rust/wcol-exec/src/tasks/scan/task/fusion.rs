@@ -75,7 +75,7 @@ pub(super) fn split_fusion(
     let physical: Vec<PhysicalType> = (planned.iter())
         .map(|&catalog_id| program.catalog[catalog_id as usize].physical)
         .collect();
-    let plan = wcol_parquet::plan_fusion(&specs, &physical);
+    let plan = program.source.input.plan_fusion(&specs, &physical);
     let mut fused_slots = vec![false; planned.len()];
     let mut residual_slots = vec![false; planned.len()];
     for &i in &plan.residual {

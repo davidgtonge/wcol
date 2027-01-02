@@ -31,8 +31,8 @@ use crate::tasks::scan::program::scanner::{
 };
 use crate::tasks::scan::program::told::Told;
 use wcol_aggregate::combine::Route;
-use wcol_data::catalog::CatalogColumn;
-use wcol_parquet::Budgets;
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
+use wcol_parquet::{Budgets, FusionPlan};
 use wcol_predicate::{Bits, Literal, Predicate};
 
 /// What one scan reads, and the units of work it may claim.
@@ -113,9 +113,23 @@ impl ScanInput {
         }
     }
 
-    /// The columns whose predicates a scanner may run as it decodes: none but Parquet's.
+    /// The columns whose predicates a scanner may run as it decodes: Parquet's and Vortex's.
     pub fn scanned_columns(&self) -> Vec<u32> {
-        chunk_columns(self.row_groups())
+        match self {
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => vortex.columns(),
+            _ => chunk_columns(self.row_groups()),
+        }
+    }
+
+    /// Which of `specs`, predicates on its scanned columns by their places, whose types are
+    /// `physical`, its scanner runs.
+    pub fn plan_fusion(&self, specs: &[Predicate], physical: &[PhysicalType]) -> FusionPlan {
+        match self {
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => vortex::plan_fusion(specs, physical),
+            _ => wcol_parquet::plan_fusion(specs, physical),
+        }
     }
 
     /// Its Parquet row groups: none of any other format.

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::mask::is_set;
 
 use crate::damaged;
 use crate::proto::{scalar, Message, Scalar};
@@ -26,6 +27,52 @@ pub(crate) use text::{text, Text};
 pub(crate) struct Shape {
     pub len: usize,
     pub nullable: bool,
+}
+
+/// Which rows of a range a filter left, by the bits of a mask ([`wcol_data::mask`]), or all.
+#[derive(Clone, Copy)]
+pub(crate) struct Keep<'a>(pub Option<&'a [u32]>);
+
+impl<'a> Keep<'a> {
+    pub const ALL: Self = Self(None);
+
+    pub fn has(self, row: usize) -> bool {
+        self.0.is_none_or(|mask| is_set(mask, row))
+    }
+
+    /// The kept of `rows` rows, in runs: those between two have at least `gap` dropped. One that
+    /// holds dropped rows too costs less than another run.
+    pub fn runs(self, rows: usize, gap: usize) -> impl Iterator<Item = Range<usize>> + use<'a> {
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let start = self.next_kept(next, rows)?;
+            let mut end = start;
+            while let Some(row) = self.next_kept(end, rows) {
+                if row - end >= gap {
+                    break;
+                }
+                end = self.0.map_or(rows, |_| row + 1);
+            }
+            next = end;
+            Some(start..end)
+        })
+    }
+
+    /// The first row kept from `from` on.
+    fn next_kept(self, from: usize, rows: usize) -> Option<usize> {
+        let Some(mask) = self.0 else {
+            return (from < rows).then_some(from);
+        };
+        let mut at = from;
+        while at < rows {
+            let left = mask[at / 32] >> (at % 32);
+            if left != 0 {
+                return Some(at + left.trailing_zeros() as usize).filter(|&row| row < rows);
+            }
+            at = (at / 32 + 1) * 32;
+        }
+        None
+    }
 }
 
 /// The dictionaries decoded of one segment's arrays, by [`Node::key`].
@@ -272,4 +319,24 @@ struct Patches {
 
 fn usize_of(value: u64) -> WcolResult<usize> {
     usize::try_from(value).map_err(|_| damaged("a length past this machine's"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_rows_come_in_runs_with_gaps_of_dropped_ones_between() {
+        let runs = |mask: &[u32], rows, gap| Keep(Some(mask)).runs(rows, gap).collect::<Vec<_>>();
+        assert_eq!(Keep::ALL.runs(70, 1).collect::<Vec<_>>(), [0..70]);
+        assert_eq!(Keep::ALL.runs(0, 1).count(), 0);
+        assert!(runs(&[0, 0], 64, 1).is_empty());
+        let mask = [1 << 3 | 1 << 5 | 1 << 31, 1, 0, 1 << 2];
+        assert_eq!(runs(&mask, 100, 1), [3..4, 5..6, 31..33, 98..99]);
+        assert_eq!(runs(&mask, 100, 2), [3..6, 31..33, 98..99]);
+        assert_eq!(runs(&mask, 100, 25), [3..6, 31..33, 98..99]);
+        assert_eq!(runs(&mask, 100, 26), [3..33, 98..99]);
+        assert_eq!(runs(&mask, 98, 100), [3..33]);
+        assert_eq!(runs(&mask, 100, 100), [3..99]);
+    }
 }

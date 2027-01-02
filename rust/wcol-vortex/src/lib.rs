@@ -23,7 +23,7 @@ mod types;
 
 pub use footer::{open, Footer, Opening};
 pub use layout::{Chunk, Column, Dictionary, Span};
-pub use scanner::{Action, Batch, Config, Event, Scanner};
+pub use scanner::{Action, Batch, Config, Counters, Event, Filter, Scanner};
 pub use types::{PType, Type};
 
 use wcol_data::error::{ErrorClass, WcolError};

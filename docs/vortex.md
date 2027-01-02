@@ -48,15 +48,16 @@ more for each scan.
 
 ## What is read
 
-Files as the default writer of Vortex gives them for numbers, booleans and text, NULLs included, of
-the frozen edition `core2026.08.1`. Tested with files of `vortex-data` 0.99.0.
+Files as the default writer of Vortex gives them for whole numbers, booleans and text, NULLs included,
+of the frozen edition `core2026.08.1`. **Most columns of floating-point numbers are not read yet:** the
+writer puts nearly all of them in `vortex.alp` or `vortex.alprd`. Tested with files of `vortex-data` 0.99.0.
 
 | The file's type | In a query |
 |---|---|
 | `bool` | BOOLEAN |
 | `i8` to `i32`, `u8`, `u16` | INTEGER |
 | `i64`, `u32` | BIGINT |
-| `f32`, `f64` | FLOAT, DOUBLE |
+| `f32`, `f64`, where they are not in `vortex.alp` or `vortex.alprd` | FLOAT, DOUBLE |
 | `utf8` | VARCHAR |
 | `binary` | BLOB |
 
@@ -69,9 +70,9 @@ Each with a message that names it:
 
 - A file with a column of another type, such as a date, a time, a decimal, `u64`, a list or a struct,
   even if the query does not use the column.
-- A column in a layout or an encoding that is not read, such as the `vortex.pco` and `vortex.zstd` of
-  the compact writer, and the `vortex.alp` of floating-point numbers with few decimals, such as
-  prices. The query is refused when it reads that column.
+- A column in a layout or an encoding that is not read: `vortex.alp` and `vortex.alprd`, in which the
+  default writer puts floating-point numbers, and the compact writer's `vortex.pco` and
+  `vortex.zstd`. The query is refused when it reads that column.
 - Several files as one table, and a file in S3 or at a URL.
 - A text value longer than 2 MiB.
 

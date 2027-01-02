@@ -30,9 +30,12 @@ const integer = (/** @type {Uint32Array} */ words) =>
 /** The columns of an Arrow `table`, `null` where a value is NULL. Dates, timestamps and decimals are
  * the integers they are stored as: the package would give the first two in milliseconds. */
 export const arrowColumns = (table) =>
-  table.schema.fields.map(({ name, type }, at) => {
+  table.schema.fields.map(({ name }, at) => {
+    const column = table.getChildAt(at);
+    // The schema's field has the last type of its name, if several columns share that.
+    const { type } = column;
     const stored = DataType.isDate(type) || DataType.isTimestamp(type);
-    const values = table.getChildAt(at).data.flatMap((data) => {
+    const values = column.data.flatMap((data) => {
       const vector = new Vector([data]);
       return Array.from({ length: data.length }, (_, row) => {
         if (!data.getValid(row)) return null;

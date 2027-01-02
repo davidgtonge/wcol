@@ -35,9 +35,9 @@ const into = (inbox) => (/** @type {Event} */ ...event) => {
 
 /**
  * Wait until what `listen` is given is called. The process stays up while this waits, and an
- * abort ends the wait at once.
+ * abort ends the wait at once, calling what `listen` gave, if anything, to forget it.
  * @param {AbortSignal | undefined} signal
- * @param {(wake: () => void) => void} listen
+ * @param {(wake: () => void) => (() => void) | undefined} listen
  * @returns {Promise<void>}
  */
 const wait = (signal, listen) =>
@@ -48,9 +48,12 @@ const wait = (signal, listen) =>
       signal?.removeEventListener('abort', aborted);
       how();
     };
-    const aborted = () => settle(() => reject(signal?.reason));
+    const aborted = () => {
+      forget?.();
+      settle(() => reject(signal?.reason));
+    };
     signal?.addEventListener('abort', aborted);
-    listen(() => settle(resolve));
+    const forget = listen(() => settle(resolve));
   });
 
 /**
@@ -73,10 +76,10 @@ class Places {
   /** How many are taken. */
   #taken = 0;
   /**
-   * The queries that wait for one, in order, and those of them that were aborted since.
-   * @type {{ signal: AbortSignal | undefined, wake: () => void }[]}
+   * What wakes each query that waits for one, in order.
+   * @type {Set<() => void>}
    */
-  #waiting = [];
+  #waiting = new Set();
   /** Called once none is taken: `empty` waits for it. */
   #idle = () => {};
 
@@ -93,14 +96,18 @@ class Places {
       this.#taken++;
       return;
     }
-    await wait(signal, (wake) => this.#waiting.push({ signal, wake }));
+    await wait(signal, (wake) => {
+      this.#waiting.add(wake);
+      return () => this.#waiting.delete(wake);
+    });
   }
 
-  /** Give one back, to the first who still waits. */
+  /** Give one back, to the first who waits. */
   leave() {
-    for (let next = this.#waiting.shift(); next; next = this.#waiting.shift()) {
-      if (next.signal?.aborted) continue;
-      next.wake();
+    const [next] = this.#waiting;
+    if (next) {
+      this.#waiting.delete(next);
+      next();
       return;
     }
     this.#taken--;

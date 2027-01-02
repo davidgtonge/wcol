@@ -137,7 +137,8 @@ while it runs alone:
 | `threads`, not given | The cores, which they share | One for each core |
 
 - **With a small `memory`, a query may be refused** that runs without `concurrency`, as its part is
-  too small for it. With more, it may write to temporary files sooner, and take longer.
+  too small for it. With less than 1 MiB for each, every query is. With more, it may write to
+  temporary files sooner, and take longer.
 - **With fewer `threads` than queries at once,** each still has one, so more than you gave run.
 
 `query()` is for one query. Nothing limits how many of them run at once, each with memory of its own.

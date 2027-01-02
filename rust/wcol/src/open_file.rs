@@ -108,15 +108,8 @@ impl OpenFile {
                        Rust, by `wcol::remote::Stores`, with the feature `remote`";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
-        let failed = |err| path_failed(path, err);
-        // Asked first: Unix opens a folder as a file, and Windows says of one that access is denied.
-        if path.is_dir() {
-            return Err(failed(ErrorKind::IsADirectory.into()));
-        }
-        let file = File::open(path).map_err(failed)?;
         // Before it is read: a file written to in between is then not current.
-        let version = file.metadata().and_then(|file| FileVersion::of(&file));
-        let version = version.map_err(failed)?;
+        let (file, version) = open_version(path)?;
         let read = table_file(path, &file).map_err(|why| why.context(path.display()))?;
         Ok(Self {
             read: if uncut { read.uncut() } else { read },
@@ -127,6 +120,30 @@ impl OpenFile {
             },
         })
     }
+
+    /// The file at `path`, of which a query reads nothing, as `read`.
+    #[cfg(feature = "delta")]
+    pub fn unread(path: PathBuf, read: TableFile) -> WcolResult<Self> {
+        let (file, version) = open_version(&path)?;
+        let from = Place::Here {
+            path,
+            file,
+            version,
+        };
+        Ok(Self { read, from })
+    }
+}
+
+/// The file at `path`, open, and its version then.
+fn open_version(path: &Path) -> WcolResult<(File, FileVersion)> {
+    let failed = |err| path_failed(path, err);
+    // Asked first: Unix opens a folder as a file, and Windows says of one that access is denied.
+    if path.is_dir() {
+        return Err(failed(ErrorKind::IsADirectory.into()));
+    }
+    let file = File::open(path).map_err(failed)?;
+    let version = file.metadata().and_then(|file| FileVersion::of(&file));
+    Ok((file, version.map_err(failed)?))
 }
 
 /// Why nothing was opened or made at `path`, which the user named: their mistake if `err` is of

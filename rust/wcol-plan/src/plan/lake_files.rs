@@ -1,10 +1,11 @@
-//! An Iceberg table's data files as one table. Each file has the columns its writer knew, under
-//! the names and in the order they had then; the table's schema names them by field id. Here
-//! each file's footer becomes one of the table's schema, so that everything after plans files
-//! that agree, as a table of plain Parquet files does.
+//! The data files of an Iceberg or Delta table as one table. Each file has the columns its writer
+//! knew, under the names and in the order they had then; the table's schema names them by field id.
+//! Here each file's footer becomes one of the table's schema, without the rows the table deleted, so
+//! that everything after plans files that agree, as a table of plain Parquet files does.
 
 use crate::plan::refusal::bad_input;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{Logical, TimeUnit};
@@ -12,6 +13,30 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{Column, ColumnType};
 use wcol_parquet::footer::{self, Leaf};
 use wcol_parquet::footer_plan::{Chunk, Plan, SplitHint};
+
+use crate::plan::TableFile;
+
+/// The data files whose footers are `footers`, each with the leaves of a table of `columns`
+/// ([`as_table`]) and without its rows of `deleted`, which has each file's, or is empty.
+pub fn data_files(
+    columns: &[Column],
+    footers: &[&Plan],
+    partitioned: &[Vec<i32>],
+    deleted: &[Vec<u64>],
+) -> WcolResult<Vec<TableFile>> {
+    let deleted = deleted.iter().map(Vec::as_slice);
+    as_table(columns, footers, partitioned)?
+        .into_iter()
+        .zip(deleted.chain(std::iter::repeat(&[][..])))
+        .map(|(file, rows)| Ok(TableFile::Parquet(Arc::new(with_deleted(file, rows)?))))
+        .collect()
+}
+
+/// The footers of `files`, a table's data files.
+pub fn footers(files: &[TableFile]) -> WcolResult<Vec<&Plan>> {
+    let footers: Option<Vec<_>> = files.iter().map(TableFile::footer).collect();
+    footers.ok_or_else(|| refused("a data file that is not Parquet".into()))
+}
 
 /// `files`' footers, each with the leaves of a table of `columns`, in order: its own chunks
 /// where it has the column, by field id, and [`footer::Chunk::ABSENT`] where it was written
@@ -49,7 +74,7 @@ pub fn as_table(
 }
 
 /// `file` with its rows `rows`, by index, ascending, deleted.
-pub fn with_deleted(file: Plan, rows: &[u64]) -> WcolResult<Plan> {
+fn with_deleted(file: Plan, rows: &[u64]) -> WcolResult<Plan> {
     let mut rest = rows;
     let mut first = 0u64;
     let mut deleted = Vec::with_capacity(file.row_groups.len());
@@ -63,7 +88,7 @@ pub fn with_deleted(file: Plan, rows: &[u64]) -> WcolResult<Plan> {
     }
     if !rest.is_empty() {
         return Err(bad_input(
-            "an Iceberg table deletes rows its data file does not have",
+            "a table deletes rows its data file does not have",
         ));
     }
     let deleted = if rows.is_empty() { Vec::new() } else { deleted };
@@ -295,10 +320,10 @@ fn absent(leaf: u32, row_group: u32, rows: u64) -> Chunk {
     }
 }
 
-fn refused(what: String) -> WcolError {
+pub fn refused(what: String) -> WcolError {
     WcolError::new(
         ErrorClass::Refused,
-        format!("WCOL cannot read this Iceberg table: {what}"),
+        format!("WCOL cannot read this table: {what}"),
     )
 }
 

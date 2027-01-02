@@ -233,8 +233,8 @@ impl Engine {
             max_nodes: scans,
             batch_rows: query::BATCH_ROWS,
             job: Job {
+                idempotency_key: None,
                 request: JobRequest::Json {
-                    idempotency_key: None,
                     sources,
                     sql: sql.text.into(),
                     row_cap: limits.row_cap,

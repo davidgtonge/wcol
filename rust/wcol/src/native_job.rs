@@ -239,8 +239,8 @@ impl<'a> NativeTable<'a> {
 /// planned to fit. It is of no time yet ([`clock`]).
 pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: PlannerHints) -> Job {
     Job {
+        idempotency_key: None,
         request: JobRequest::Json {
-            idempotency_key: None,
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: sql.into(),
             row_cap,

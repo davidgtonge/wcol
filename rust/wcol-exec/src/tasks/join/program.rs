@@ -3,11 +3,12 @@
 //! the joined rows: the columns computed over them, its filter and its output stage, a scan's
 //! ([`ScanOutput`]).
 
-use crate::program::codec::{decode_predicate, encode_predicate, push_u32};
+use crate::program::codec::{decode_predicate, encode_predicate, push_bytes, push_list, push_u32};
 use crate::program::compute::{decode_computed, encode_computed, Computed};
 use crate::program::cursor::Cursor;
 use crate::program::error::{Malformed, ProgramKind, WireError};
 use crate::program::stream_program::{decode_catalog, encode_catalog, plan_header, OP_JOIN};
+use crate::program::tagged;
 use crate::tasks::scan::program::{
     computed_bytes, decode_output, encode_output, output_bytes, predicates_bytes, sets, vec_bytes,
     ScanOutput,
@@ -39,14 +40,14 @@ pub enum JoinKind {
     Anti,
 }
 
-pub(super) const KINDS: [JoinKind; 6] = [
-    JoinKind::Inner,
-    JoinKind::Full,
-    JoinKind::Outer(Side::Build),
-    JoinKind::Outer(Side::Probe),
-    JoinKind::Semi,
-    JoinKind::Anti,
-];
+tagged!(push_kind, read_kind: JoinKind, "kind of join" {
+    0 => JoinKind::Inner,
+    1 => JoinKind::Full,
+    2 => JoinKind::Outer(Side::Build),
+    3 => JoinKind::Outer(Side::Probe),
+    4 => JoinKind::Semi,
+    5 => JoinKind::Anti,
+});
 
 /// What a join has of each of its sides.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,54 +186,30 @@ impl JoinKind {
     }
 }
 
-/// The place of `kind` in [`KINDS`].
-fn kind_tag(kind: JoinKind) -> u8 {
-    match kind {
-        JoinKind::Inner => 0,
-        JoinKind::Full => 1,
-        JoinKind::Outer(Side::Build) => 2,
-        JoinKind::Outer(Side::Probe) => 3,
-        JoinKind::Semi => 4,
-        JoinKind::Anti => 5,
-    }
-}
-
 pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
     let mut body = Vec::new();
-    body.push(kind_tag(program.kind));
+    push_kind(&mut body, program.kind);
     push_u32(&mut body, program.build_ports);
     push_u32(&mut body, program.probe_ports);
     for side in [&program.sides.build, &program.sides.probe] {
-        push_u32(&mut body, side.len() as u32);
-        for renamed in side {
-            push_u32(&mut body, renamed.from);
-            push_u32(&mut body, renamed.to);
-        }
+        push_list(&mut body, side, |renamed, out| {
+            push_u32(out, renamed.from);
+            push_u32(out, renamed.to);
+        });
     }
-    push_u32(&mut body, program.keys.len() as u32);
-    for pair in &program.keys {
-        push_u32(&mut body, pair.build);
-        push_u32(&mut body, pair.probe);
-        body.push(u8::from(pair.null_safe));
-    }
-    push_u32(&mut body, program.residual.len() as u32);
-    for predicate in &program.residual {
-        encode_predicate(predicate, &mut body);
-    }
-    push_u32(&mut body, program.computed.len() as u32);
-    for computed in &program.computed {
-        encode_computed(computed, &mut body);
-    }
-    push_u32(&mut body, program.filter.len() as u32);
-    for predicate in &program.filter {
-        encode_predicate(predicate, &mut body);
-    }
+    push_list(&mut body, &program.keys, |pair, out| {
+        push_u32(out, pair.build);
+        push_u32(out, pair.probe);
+        out.push(u8::from(pair.null_safe));
+    });
+    push_list(&mut body, &program.residual, encode_predicate);
+    push_list(&mut body, &program.computed, encode_computed);
+    push_list(&mut body, &program.filter, encode_predicate);
     encode_output(&program.output, &mut body);
     let mut out = plan_header(OP_JOIN, JOIN_WIRE_VERSION);
     out.extend_from_slice(&program.batch_rows.to_le_bytes());
     encode_catalog(&mut out, &program.catalog);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
+    push_bytes(&mut out, &body);
     out
 }
 
@@ -247,7 +224,7 @@ fn read_program(cur: &mut Cursor<'_>) -> Result<JoinProgram, Malformed> {
     let catalog = decode_catalog(cur)?;
     let mut body = Cursor::new(cur.bytes()?);
     cur.end()?;
-    let kind = body.tag(&KINDS, "kind of join")?;
+    let kind = read_kind(&mut body)?;
     let build_ports = body.u32()?;
     let probe_ports = body.u32()?;
     let renamed = |cur: &mut Cursor<'_>| {

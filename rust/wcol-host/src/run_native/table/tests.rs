@@ -142,6 +142,7 @@ impl Clone for Table<(), (), ()> {
             queued: self.queued,
             completions: self.completions.clone(),
             pending: self.pending.iter().map(flag).collect(),
+            waits: self.waits.clone(),
             claims: self.claims.clone(),
             pool: self.pool.clone(),
             unfinished: self.unfinished,
@@ -165,7 +166,7 @@ impl Model {
         let pool = Pool::new(budget(shape.budget), floors).unwrap();
         Self {
             shape,
-            table: Table::new(vec![QUEUED; shape.tasks], Claims::new(&[]), pool),
+            table: Table::new(vec![QUEUED; shape.tasks], None, Claims::new(&[]), pool),
             tasks: vec![Task::default(); shape.tasks],
             over: None,
             trace: Vec::new(),
@@ -642,7 +643,7 @@ fn each_scan_that_waits_its_turn_opens_in_the_end() {
     for seed in 0..200 {
         let pool = Pool::new(budget(100), floors.clone()).unwrap();
         let mut table: Table<(), (), ()> =
-            Table::new(vec![QUEUED; floors.len()], Claims::new(&[]), pool);
+            Table::new(vec![QUEUED; floors.len()], None, Claims::new(&[]), pool);
         let mut pick = SplitMix(seed);
         let (mut running, mut opened, mut turned_away) = (VecDeque::new(), Vec::new(), 0);
         while table.unfinished() > 0 {
@@ -671,6 +672,43 @@ fn each_scan_that_waits_its_turn_opens_in_the_end() {
     assert_eq!(passed_over.iter().max(), Some(&SMALL), "{passed_over:?}");
 }
 
+/// A task that waits for others opens once each of them has ended, and not before, whichever is
+/// picked first; any other opens as if none waited.
+#[test]
+fn a_task_that_waits_for_others_opens_once_they_have_ended() {
+    const TASKS: usize = 6;
+    let waits = Waits {
+        ends: 0..2,
+        tasks: 2..5,
+    };
+    for seed in 0..200 {
+        let pool = Pool::new(budget(u64::MAX), vec![Floor::default(); TASKS]).unwrap();
+        let (slots, claims) = (vec![QUEUED; TASKS], Claims::new(&[]));
+        let mut table: Table<(), (), ()> = Table::new(slots, Some(waits.clone()), claims, pool);
+        let mut pick = SplitMix(seed);
+        let (mut running, mut ended) = (Vec::new(), HashSet::new());
+        while table.unfinished() > 0 {
+            let ready = table.ready().len() as u64;
+            let next = pick.below(ready + running.len() as u64) as usize;
+            if let Some(ends) = next.checked_sub(ready as usize) {
+                let at = running.swap_remove(ends);
+                table.passed(at, (), Ran::Finished).unwrap();
+                table.ended(at, freed(), drop).unwrap();
+                ended.insert(at);
+                continue;
+            }
+            let at = table.ready()[next];
+            let may_open = !waits.tasks.contains(&at) || ended.contains(&0) && ended.contains(&1);
+            let has_opened = table.start(ReadyPlace(next)).unwrap().is_some();
+            assert_eq!(has_opened, may_open, "task {at} after {ended:?}");
+            if has_opened {
+                running.push(at);
+            }
+        }
+        assert_eq!(ended.len(), TASKS, "seed {seed}");
+    }
+}
+
 /// A completion that lands waits for a task that will apply it, and wakes it, so that none is
 /// blocked with one waiting. A read that lands, or fails, for a finished task comes back; any other
 /// completion for one, or one for a task not opened yet, which has asked for nothing, is a
@@ -679,7 +717,7 @@ fn each_scan_that_waits_its_turn_opens_in_the_end() {
 fn a_completion_waits_only_for_a_task_that_will_apply_it() {
     let states = lives();
     let pool = Pool::new(budget(u64::MAX), vec![Floor::default(); states.len()]).unwrap();
-    let mut table = Table::new(states.into(), Claims::new(&[]), pool);
+    let mut table = Table::new(states.into(), None, Claims::new(&[]), pool);
     for (at, from) in states.into_iter().enumerate() {
         let asks = matches!(from, Life::Parked { .. } | Life::Running { .. });
         let finished = matches!(from, Life::Ending | Life::Ended(()));

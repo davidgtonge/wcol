@@ -15,7 +15,9 @@ impl<'a> Parser<'a> {
             return Ok(Vec::new());
         }
         self.expect(TokKind::LParen)?;
+        let at = self.cur.start;
         let keys = self.parse_expr_list()?;
+        self.check_keys(at, &keys)?;
         self.expect(TokKind::RParen)?;
         Ok(keys)
     }

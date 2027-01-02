@@ -26,9 +26,9 @@ use crate::plan::result::{
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, check_names, name_unnested, parse_of, plan_lowered, set_clock,
-    unnest, Column, Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem,
-    Sql, TableShape, Written,
+    arrange, bind, break_ties_at_limit, check_names, name_unnested, parse_of, plan_lowered,
+    set_clock, set_params, unnest, Column, Dialect, Names, NumberKind, Numbers, OutputItem,
+    PlanError, Query, SelectItem, Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use std::borrow::Cow;
@@ -305,10 +305,12 @@ pub(crate) fn parse_arranged<'s>(
     names: &'s Names,
     graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_of(sql.text, sql.home, tables, names)?;
+    let params = bind(sql, names)?;
+    let mut written = parse_of(sql.text, sql.home, tables, params, names)?;
     check_names(sql.text)?;
     // Trino names a column without an alias by its place.
     let named = (sql.dialect == Dialect::DuckDb).then_some(names);
+    set_params(&mut written, named);
     set_clock(&mut written, tables, sql.now, named).map_err(sql_error)?;
     name_unnested(&mut written, names);
     match sql.dialect {
@@ -615,6 +617,7 @@ mod tests {
                 dialect: Dialect::Trino,
                 home: &[],
                 now: crate::plan::job::JobTime::of_micros(1_798_478_022_194_122),
+                params: None,
             };
             let names = Names::default();
             parse_arranged(sql, &[], &names, None)

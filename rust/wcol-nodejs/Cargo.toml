@@ -15,7 +15,7 @@ workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-wcol = { path = "../wcol", features = ["native"] }
+wcol = { path = "../wcol", features = ["native", "remote"] }
 wcol-host = { path = "../wcol-host" }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }

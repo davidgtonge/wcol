@@ -56,8 +56,9 @@ pub type Named = (String, Vec<PathBuf>, BTreeMap<String, String>);
 pub enum Files {
     /// On this machine.
     Here,
-    /// Here, or in S3 too: for a program that says so, as whoever names its files then reads with
-    /// its credentials.
+    /// Here, or where its [`Stores`](crate::remote::Stores) read too, in S3 and perhaps at URLs: for
+    /// a program that says so, as whoever names its files then reads with its credentials, from its
+    /// network.
     #[cfg(feature = "remote")]
     HereOrS3(crate::remote::Stores),
 }
@@ -77,8 +78,8 @@ impl Files {
 }
 
 /// Tables that queries read one after the other, their files open in between. A query opens them
-/// on its own thread, unless one before it did and their files are still the same. Those in S3 are
-/// opened for each query: to ask whether they are the same would be as many requests.
+/// on its own thread, unless one before it did and their files are still the same. Those elsewhere
+/// are opened for each query: to ask whether they are the same would be as many requests.
 pub struct Connection {
     named: Vec<Named>,
     files: Files,
@@ -94,9 +95,10 @@ impl Connection {
         }
     }
 
-    /// Its tables as they are now, a file in S3 waited for `until` then.
+    /// Its tables as they are now, a file elsewhere waited for `until` then.
     fn tables(&self, until: &Until) -> WcolResult<Arc<Tables>> {
-        // Not held as files are opened: S3 may take long to answer, and `close` waits for no one.
+        // Not held as files are opened: a server may take long to answer, and `close` waits for
+        // no one.
         let open = || self.open.lock().unwrap_or_else(PoisonError::into_inner);
         // Let go first, so that a failure leaves nothing of the old files.
         let kept = open().take().filter(|tables| tables.current());
@@ -114,7 +116,7 @@ impl Connection {
     /// `sql` as a query of its tables as they are now, and the threads it runs on: `asked` of
     /// them, or one for each core. `memory` is what the package found for it, which is looked at
     /// once the tables are open, so that a table that cannot be read is said first. What the query
-    /// reads of a file in S3 is waited for `until` then.
+    /// reads of a file elsewhere is waited for `until` then.
     pub fn query(
         &self,
         sql: String,

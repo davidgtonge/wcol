@@ -27,6 +27,11 @@ pub struct Chunk {
     pub null_count: Option<u64>,
 }
 
+/// What every row of a file has of a leaf the file lacks, by leaf: its bytes as PLAIN stores them, a
+/// byte array's without their length. None of a value its table has and cannot tell, which no query
+/// may read.
+pub type Constants = Arc<[(u32, Option<Box<[u8]>>)]>;
+
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub rows: u64,
@@ -38,6 +43,9 @@ pub struct Plan {
     /// The rows of each row group its table has deleted, by index, ascending; empty when it has
     /// deleted none of the file's. A footer knows of none.
     pub deleted: Vec<Arc<[u32]>>,
+    /// Of leaves whose chunks are all [`footer::Chunk::ABSENT`]: one that is not here is NULL. A
+    /// footer knows of none.
+    pub constants: Constants,
     /// In the footer's order: by row group, then by leaf.
     pub chunks: Vec<Chunk>,
     /// Each leaf's. Kept per leaf rather than per chunk, as only the leaf's are read: a footer
@@ -88,6 +96,7 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterError>
         field_ids: footer.field_ids,
         row_groups: footer.row_groups,
         deleted: Vec::new(),
+        constants: Constants::default(),
         chunks: footer.chunks,
         split_hints,
     })
@@ -383,6 +392,7 @@ mod tests {
             field_ids: vec![None],
             row_groups: groups.iter().map(|group| group.0).collect(),
             deleted: Vec::new(),
+            constants: Constants::default(),
             chunks: (0..).zip(groups).map(chunk).collect(),
             split_hints: vec![SplitHint::Unknown],
         }

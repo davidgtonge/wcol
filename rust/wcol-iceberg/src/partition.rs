@@ -29,6 +29,31 @@ pub fn range_bytes(ranges: &Ranges) -> u64 {
     (ranges.capacity() * size_of::<(i32, Bounds)>() + texts.sum::<usize>()) as u64
 }
 
+/// What a file's partition says of the one value that the file's rows have of a column.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Constant {
+    Null,
+    /// Of a column stored as integers, or of booleans: 0 or 1.
+    Int(i64),
+    Float(f64),
+    /// Of a column of texts or bytes.
+    Bytes(Vec<u8>),
+    /// That there is one, but not in a way that tells which.
+    Untold,
+}
+
+/// Constants of columns, by field id.
+pub type Constants = Vec<(i32, Constant)>;
+
+/// What `constants` take.
+pub fn constant_bytes(constants: &Constants) -> u64 {
+    let texts = constants.iter().map(|(_, constant)| match constant {
+        Constant::Bytes(bytes) => bytes.capacity(),
+        Constant::Null | Constant::Int(_) | Constant::Float(_) | Constant::Untold => 0,
+    });
+    (constants.capacity() * size_of::<(i32, Constant)>() + texts.sum::<usize>()) as u64
+}
+
 /// A partition spec: how a table's files were partitioned when they were written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Spec {
@@ -147,13 +172,19 @@ impl Spec {
 
     /// The columns whose one value in a file `partition`, the file's, holds: NULLs aside, which a
     /// field that `partition` lacks may not be.
-    pub(crate) fn columns_held(&self, partition: &Record<'_>) -> Vec<i32> {
-        (self.fields.iter())
-            .filter(|field| !partition.is_null(field.id))
-            .filter_map(|field| field.of)
-            .filter(|of| of.transform == Transform::Identity)
-            .map(|of| of.column)
-            .collect()
+    pub(crate) fn constants(&self, partition: &Record<'_>) -> Constants {
+        let held = (self.fields.iter()).filter(|field| !partition.is_null(field.id));
+        let identity = held.filter_map(|field| {
+            let of = (field.of).filter(|of| of.transform == Transform::Identity)?;
+            let constant = match partition.get(field.id) {
+                Some(Value::Long(value)) => Constant::Int(*value),
+                Some(Value::Boolean(value)) => Constant::Int(i64::from(*value)),
+                Some(Value::Bytes(bytes)) => Constant::Bytes(bytes.to_vec()),
+                _ => Constant::Untold,
+            };
+            Some((of.column, constant))
+        });
+        identity.collect()
     }
 
     /// The bounds that `partition`, a file's, gives each of `ranged`'s columns.

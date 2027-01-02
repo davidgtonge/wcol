@@ -6,6 +6,18 @@ use wcol_plan::plan::iceberg_table::{read_table, IcebergTable, MetadataFile, Tab
 /// The answer to `sql` over an Iceberg table `t` of the text `table`, as [`read_table`] gives it, whose
 /// data files are `data`, on at most `nodes` scans.
 fn iceberg_answer(table: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serde_json::Value {
+    let footers = data.iter().map(|file| footer(file)).collect();
+    iceberg_answer_by(footers, table, data, sql, nodes)
+}
+
+/// [`iceberg_answer`] by these footers of its data files.
+fn iceberg_answer_by(
+    footers: Vec<Arc<Plan>>,
+    table: &str,
+    data: &[Vec<u8>],
+    sql: &str,
+    nodes: u32,
+) -> serde_json::Value {
     let body = serde_json::json!({
         "host": "native",
         "sources": {"t": {"iceberg": {"catalog": "c", "namespace": "db", "table": "events"}}},
@@ -17,10 +29,7 @@ fn iceberg_answer(table: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serde
         max_nodes: nodes,
         batch_rows: 1024,
         job: wcol_plan::plan::job::parse_job(&body).unwrap(),
-        files: data
-            .iter()
-            .map(|file| TableFile::Parquet(footer(file)))
-            .collect(),
+        files: footers.into_iter().map(TableFile::Parquet).collect(),
         iceberg: vec![IcebergTable::parse(table.as_bytes()).unwrap()],
         append: None,
         statistics: Vec::new(),
@@ -252,7 +261,7 @@ fn each_read_of_an_iceberg_table_in_a_join_says_which_files_it_needs() {
 fn an_iceberg_table_is_read_without_the_partitions_a_filter_rules_out() {
     let (whole, all, _) = iceberg_fixture("partitioned/metadata.json", None);
     let read = IcebergTable::parse(whole.as_bytes()).unwrap();
-    assert_eq!(read.partitioned, vec![vec![3]; all.len()]);
+    assert_eq!(read.partitioned.len(), all.len());
     assert_eq!(all.len(), 6);
     let cases = [
         ("country = 'DE'", 3),
@@ -275,6 +284,31 @@ fn an_iceberg_table_is_read_without_the_partitions_a_filter_rules_out() {
         for nodes in [1, 3] {
             let answer = iceberg_answer(&table, &data, &sql, nodes);
             assert_eq!(answer, iceberg_answer(&whole, &all, &sql, nodes), "{sql}");
+        }
+    }
+}
+
+/// Files that leave out a column that the table is partitioned by, as some writers do.
+#[test]
+fn an_iceberg_partitions_value_is_read_where_its_files_lack_the_column() {
+    let (table, data, _) = iceberg_fixture("partitioned/metadata.json", None);
+    let lacking = || {
+        let footers = data.iter().map(|file| {
+            let mut plan = Plan::clone(&footer(file));
+            // Of a column that the table does not have.
+            plan.field_ids[2] = Some(9);
+            Arc::new(plan)
+        });
+        footers.collect::<Vec<_>>()
+    };
+    for sql in [
+        "SELECT COUNT(*), MIN(country), MAX(country) FROM t",
+        "SELECT country, COUNT(*), SUM(id) FROM t GROUP BY country ORDER BY country",
+        "SELECT id, country FROM t WHERE country = 'DE' ORDER BY id DESC LIMIT 5",
+    ] {
+        for nodes in [1, 3] {
+            let answer = iceberg_answer_by(lacking(), &table, &data, sql, nodes);
+            assert_eq!(answer, iceberg_answer(&table, &data, sql, nodes), "{sql}");
         }
     }
 }

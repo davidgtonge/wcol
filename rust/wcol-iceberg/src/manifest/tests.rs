@@ -2,6 +2,7 @@
 //! sequence numbers, files to refuse, and damage.
 
 use super::*;
+use crate::partition::Constant;
 use serde_json::json;
 
 fn long(out: &mut Vec<u8>, value: i64) {
@@ -351,9 +352,9 @@ fn a_partition_field_that_is_not_there_is_not_taken_for_null() {
         .unwrap();
         files.data.remove(0).partitioned
     };
-    assert_eq!(held(1000, Some(3)), [7]);
+    assert_eq!(held(1000, Some(3)), [(7, Constant::Int(3))]);
     assert!(held(1000, None).is_empty());
-    assert_eq!(held(1001, Some(3)), [7]);
+    assert_eq!(held(1001, Some(3)), [(7, Constant::Untold)]);
 }
 
 /// Numbered 0 its deletes would apply to no file, and the rows they delete would stay.

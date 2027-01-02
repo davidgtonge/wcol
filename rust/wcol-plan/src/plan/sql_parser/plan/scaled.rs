@@ -36,9 +36,11 @@ pub(super) fn units(scale: u8) -> Result<i64, PlanError> {
 /// an integer or a number with a point, or arithmetic of them; not one with an exponent, a
 /// DOUBLE. What a subquery gave is held as it was computed.
 pub(in crate::plan::sql_parser) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
-    if !is_written(expr) {
-        return None;
-    }
+    is_written(expr).then(|| digits(expr)).flatten()
+}
+
+/// The units of number `expr` and their scale, a double's as few as tell it from the next.
+pub(in crate::plan::sql_parser) fn digits(expr: &Expr<'_>) -> Option<(i64, u8)> {
     let exact = exact_number(expr)?;
     let scale = u8::try_from(exact.frac).ok().filter(|&s| s <= MAX_SCALE)?;
     Some((i64::try_from(exact.digits).ok()?, scale))

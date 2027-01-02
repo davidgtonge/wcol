@@ -54,6 +54,42 @@ for await (const { rows, columns } of query(tables, sql).columns()) {
 
 Leave the loop early, with `break` or an error, and the query stops.
 
+## Parameters
+
+Give the values of a query beside its SQL. Never write into the SQL what came from a user.
+
+```js
+const sql = 'SELECT * FROM hits WHERE Title = ? AND CounterID > ? LIMIT 10';
+const rows = await query(tables, sql, { params: [title, 60] }).all();
+```
+
+A value takes the place of a literal once the SQL has been read, so no text in it is ever SQL. The
+same works with `db.query`. You can write parameters in three ways, one for each query:
+
+- `?`, in order, with an array;
+- `$1`, `$2` and on, with an array, where one may be used many times;
+- `$title`, with an object: `{ params: { title } }`.
+
+| Value | In SQL |
+| --- | --- |
+| a `number` that is a safe integer, a `bigint` of 64 bits | INTEGER, or BIGINT where it needs to be |
+| any other finite `number` | DOUBLE |
+| `string` | text |
+| `boolean` | BOOLEAN |
+| `Date`, of the years 1 to 9999 | TIMESTAMP, in UTC |
+| `null` | NULL |
+
+- **Anything else throws** a `TypeError` at once: `undefined`, `NaN`, an array, an object.
+- **Every parameter needs a value, and every value a parameter.** Otherwise the query fails with
+  `WCOL_BAD_INPUT`.
+- **Lists.** Write one parameter for each value: `` `id IN (${ids.map(() => '?')})` ``.
+- **Dates.** `DATE ?` is not SQL. Write `CAST(? AS DATE)`, or compare the column with text:
+  `EventDate = ?` with `'2013-07-15'`.
+- **NULL.** `x = ?` with `null` finds no rows, as `x = NULL` does. `x IS NOT DISTINCT FROM ?` finds
+  those where `x` is NULL.
+- **A parameter is not a name.** It cannot stand for a table or a column, nor be a whole key of
+  `GROUP BY` or `ORDER BY`. If a user picks the column, look it up in a list of your own.
+
 ## A connection
 
 `connect` keeps the files open for many queries, which run one at a time:
@@ -91,6 +127,30 @@ a connection behind HTTP, and
 [`examples/clickbench.js`](https://github.com/davidgtonge/wcol/blob/main/nodejs/examples/clickbench.js)
 sends it the 43 queries of ClickBench all at once. The server has no login: it is for your own
 machine.
+
+## Files in S3 and at URLs
+
+A name in S3 or at a URL is refused, unless you pass `remote: true` to `query` or `connect`:
+
+```js
+const tables = { hits: 's3://my-bucket/hits.parquet' };
+await query(tables, 'SELECT COUNT(*) AS n FROM hits', { remote: true }).all();
+```
+
+- **Only for names that your program chooses.** With `remote: true`, whoever chooses a file's name has
+  your program send requests: from its network, where it may reach servers that they cannot, and to
+  S3 with its credentials. So leave it off where the names of files come from your users.
+- **What it reads.** Parquet files, `s3://bucket/path/file.parquet` and `https://host/path/file.parquet`,
+  and only the parts of each that a query needs. Name each file, as `*` is not expanded, and copy a
+  CSV file to your machine first.
+- **Credentials.** They come from where the AWS tools have them: environment variables, the shared
+  files, or a container's role. A public bucket needs none. To read from R2 or MinIO, set
+  `AWS_ENDPOINT_URL_S3`. The `wcol` command does the same, and its documentation has
+  [the whole list](https://github.com/davidgtonge/wcol/blob/main/docs/command.md#files-in-s3-and-at-urls).
+- **Requests.** A query makes one for each file, to open it, and more for the columns it reads. A
+  connection opens these files again for each query, so that it sees a new version. S3 charges for
+  requests, and for bytes that leave its region. A server that says nothing fails the query after a
+  minute, and a `signal` ends it sooner.
 
 ## Values
 
@@ -146,8 +206,8 @@ query(tables, sql, {
 A query that fails throws a `WcolError` with a `code`:
 
 - `WCOL_REFUSED`: WCOL does not support this SQL, or cannot run it in this much memory.
-- `WCOL_BAD_INPUT`: a file or column that is not there, a file that is not valid Parquet or CSV, or text that is not SQL, such as a string that never ends.
-- `WCOL_RETRYABLE`: the machine failed, such as a full disk, or a file was written to meanwhile.
+- `WCOL_BAD_INPUT`: a file or column that is not there, a file in S3 that you may not read, a file that is not valid Parquet or CSV, or text that is not SQL, such as a string that never ends.
+- `WCOL_RETRYABLE`: the machine failed, such as a full disk, a server did not answer, or a file was written to meanwhile.
 - `WCOL_CLOSED`: the connection was closed before the query was read.
 - `WCOL_BUG`: a fault in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues).
 
@@ -163,10 +223,6 @@ Node.js 22.12 or later, on:
 On x64 the CPU needs AVX2: Intel since 2013, AMD since 2015. Electron does not work, as it does not
 let an add-on share its memory.
 
-`query` and `connect` read files on local disk. They refuse a name in S3 or at a URL: a server that
-takes names from its users would let them send requests from its network, with its credentials. The
-`wcol` command in this package
-[reads both](https://github.com/davidgtonge/wcol/blob/main/docs/command.md#files-in-s3-and-at-urls).
 WCOL does not read from a `Buffer`, and it does not return Arrow yet.
 
 ## Licence

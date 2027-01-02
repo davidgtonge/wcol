@@ -60,7 +60,7 @@ pub(super) use output::{output_name, unfiltered};
 pub(super) use pattern::whole_text;
 #[cfg(feature = "iceberg")]
 pub use read_filters::read_filters;
-pub(super) use scaled::literal as decimal_literal;
+pub(super) use scaled::{digits, literal as decimal_literal};
 #[cfg(feature = "native")]
 pub(super) use {function::expression, scaled::result_scale};
 

@@ -247,6 +247,9 @@ pub struct ExecutionGraph {
     pub root_task_id: u32,
     /// Where an export's files go ([`attach_output_plan`]).
     pub output: Option<OutputPlan>,
+    /// Of a join that drops its probe side's rows of no match, where testing for them pays. A host
+    /// may leave it out: the join drops them too.
+    pub sent_keys: Option<SentKeys>,
 }
 
 impl ExecutionGraph {
@@ -257,6 +260,7 @@ impl ExecutionGraph {
             edges,
             root_task_id,
             output: None,
+            sent_keys: None,
         }
     }
 
@@ -410,6 +414,7 @@ pub fn parquet_export_shard_task_ids(graph: &ExecutionGraph) -> Vec<u32> {
 mod builders;
 mod hash_graph;
 mod hash_layout;
+mod sent_keys;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -417,4 +422,5 @@ mod wire;
 pub use builders::row_root_program;
 pub(crate) use builders::*;
 pub(crate) use hash_graph::*;
+pub use sent_keys::SentKeys;
 pub use wire::*;

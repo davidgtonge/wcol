@@ -1,7 +1,7 @@
 //! Expressions: operators by precedence, literals, aggregates, windows, CASE and calls.
 
 use super::super::lower::same_name;
-use super::super::plan::{decimal_literal, interval_unit};
+use super::super::plan::{decimal_literal, digits, interval_unit};
 use super::super::walk::size;
 use super::*;
 use wcol_predicate::CmpOp;
@@ -106,6 +106,7 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Str(string_value(t.lex)))
             }
+            TokKind::Param if self.at_param() => self.parse_param().map(Expr::Param),
             TokKind::KwNull => {
                 self.bump()?;
                 Ok(Expr::Null)
@@ -355,7 +356,10 @@ impl<'a> Parser<'a> {
 
     fn parse_fraction(&mut self) -> PResult<Fraction> {
         let at = self.cur.start;
-        let fraction = decimal_literal(&self.parse_expr_bp(0)?);
+        let fraction = match self.parse_expr_bp(0)? {
+            Expr::Param(param) => digits(&param.value.expr()),
+            written => decimal_literal(&written),
+        };
         (fraction.filter(|&(units, scale)| (0..=10i64.pow(scale.into())).contains(&units)))
             .map(|(units, scale)| Fraction { units, scale })
             .ok_or(ParseError::unsupported(
@@ -488,7 +492,7 @@ impl<'a> Parser<'a> {
         }
         let rows = match self.eat_ident_word("UNBOUNDED")? {
             true => None,
-            false => Some(self.parse_u64()?),
+            false => Some(self.parse_rows()?),
         };
         Ok(match (rows, self.eat_ident_word("PRECEDING")?) {
             (None, true) => FrameBound::UnboundedPreceding,

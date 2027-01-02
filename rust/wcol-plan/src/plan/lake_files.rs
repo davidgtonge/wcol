@@ -10,9 +10,9 @@ use std::sync::Arc;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_iceberg::{Column, ColumnType};
+use wcol_iceberg::{Column, ColumnType, Constant, Constants};
 use wcol_parquet::footer::{self, Leaf};
-use wcol_parquet::footer_plan::{Chunk, Plan, SplitHint};
+use wcol_parquet::footer_plan::{Bounds, Chunk, Plan, SplitHint};
 
 use crate::plan::TableFile;
 
@@ -21,7 +21,7 @@ use crate::plan::TableFile;
 pub fn data_files(
     columns: &[Column],
     footers: &[&Plan],
-    partitioned: &[Vec<i32>],
+    partitioned: &[Constants],
     deleted: &[Vec<u64>],
 ) -> WcolResult<Vec<TableFile>> {
     let deleted = deleted.iter().map(Vec::as_slice);
@@ -39,38 +39,63 @@ pub fn footers(files: &[TableFile]) -> WcolResult<Vec<&Plan>> {
 }
 
 /// `files`' footers, each with the leaves of a table of `columns`, in order: its own chunks
-/// where it has the column, by field id, and [`footer::Chunk::ABSENT`] where it was written
-/// before the column was added. `partitioned` has the columns, by field id, whose value in each
-/// file its partition holds; it may be empty.
+/// where it has the column, by field id, and [`footer::Chunk::ABSENT`] where its partition has the
+/// column's value, which then stands for any the file has, or it was written before the column was
+/// added. `partitioned` has what each file's partition says; it may be empty.
 pub fn as_table(
     columns: &[Column],
     files: &[&Plan],
-    partitioned: &[Vec<i32>],
+    partitioned: &[Constants],
 ) -> WcolResult<Vec<Plan>> {
-    let places = files
+    let partitioned = partitioned.iter().map(Vec::as_slice);
+    let files = (files
         .iter()
-        .map(|file| places(file))
-        .collect::<WcolResult<Vec<_>>>()?;
-    for column in columns {
-        let left_out = |(places, partitioned): (&BTreeMap<i32, usize>, &Vec<i32>)| {
-            partitioned.contains(&column.id) && !places.contains_key(&column.id)
-        };
-        if places.iter().zip(partitioned).any(left_out) {
-            return Err(refused(format!(
-                "column {}, whose value a data file leaves to its partition",
-                column.name
-            )));
-        }
-    }
+        .zip(partitioned.chain(std::iter::repeat(&[][..]))))
+    .map(|(file, constants)| DataFile::of(columns, file, constants))
+    .collect::<WcolResult<Vec<_>>>()?;
     let leaves = columns
         .iter()
-        .map(|column| table_leaf(column, files, &places))
+        .map(|column| table_leaf(column, &files))
         .collect::<WcolResult<Vec<_>>>()?;
-    Ok(files
-        .iter()
-        .zip(&places)
-        .map(|(file, places)| file_as_table(columns, &leaves, file, places))
+    Ok((files.iter())
+        .map(|file| file_as_table(columns, &leaves, file))
         .collect())
+}
+
+/// A data file, and where it has each column from, by field id.
+struct DataFile<'a> {
+    footer: &'a Plan,
+    /// Its leaf, of one that it has and whose value its partition does not tell.
+    places: BTreeMap<i32, usize>,
+    /// What its partition says of those that it has no leaf of.
+    constants: BTreeMap<i32, &'a Constant>,
+}
+
+impl<'a> DataFile<'a> {
+    /// Of a table of `columns`, whose partition says `partitioned`.
+    fn of(
+        columns: &[Column],
+        footer: &'a Plan,
+        partitioned: &'a [(i32, Constant)],
+    ) -> WcolResult<Self> {
+        let mut places = places(footer)?;
+        let mut constants = BTreeMap::new();
+        for (id, constant) in partitioned {
+            let column = columns.iter().find(|column| column.id == *id);
+            let told = column.is_some_and(|column| stored(constant, &unwritten(column)).is_some());
+            if told || *constant == Constant::Null {
+                places.remove(id);
+            }
+            if !places.contains_key(id) {
+                constants.insert(*id, constant);
+            }
+        }
+        Ok(Self {
+            footer,
+            places,
+            constants,
+        })
+    }
 }
 
 /// `file` with its rows `rows`, by index, ascending, deleted.
@@ -103,6 +128,7 @@ pub fn without_rows(columns: &[Column]) -> Plan {
         field_ids: columns.iter().map(|column| Some(column.id)).collect(),
         row_groups: Vec::new(),
         deleted: Vec::new(),
+        constants: Default::default(),
         chunks: Vec::new(),
         split_hints: Vec::new(),
     }
@@ -120,23 +146,19 @@ fn places(file: &Plan) -> WcolResult<BTreeMap<i32, usize>> {
 }
 
 /// The leaf every file has for `column`, once those that have it agree.
-fn table_leaf(
-    column: &Column,
-    files: &[&Plan],
-    places: &[BTreeMap<i32, usize>],
-) -> WcolResult<Leaf> {
+fn table_leaf(column: &Column, files: &[DataFile<'_>]) -> WcolResult<Leaf> {
     let name = &column.name;
     if column.column_type == ColumnType::Other {
         return Ok(nested(name));
     }
     let mut held: Option<Leaf> = None;
     let mut absent = false;
-    for (file, places) in files.iter().zip(places) {
-        let Some(&at) = places.get(&column.id) else {
-            absent = true;
+    for file in files {
+        let Some(&at) = file.places.get(&column.id) else {
+            absent |= matches!(file.constants.get(&column.id), None | Some(Constant::Null));
             continue;
         };
-        let leaf = typed_leaf(column, &file.leaves[at])?;
+        let leaf = typed_leaf(column, &file.footer.leaves[at])?;
         if held.get_or_insert_with(|| leaf.clone()) != &leaf {
             return Err(refused(format!(
                 "column {name}, which its data files store in different ways"
@@ -269,30 +291,40 @@ fn nested(name: &str) -> Leaf {
     }
 }
 
-fn file_as_table(
-    columns: &[Column],
-    leaves: &[Leaf],
-    file: &Plan,
-    places: &BTreeMap<i32, usize>,
-) -> Plan {
-    let from: Vec<Option<usize>> = columns
-        .iter()
-        .zip(leaves)
-        .map(|(column, leaf)| places.get(&column.id).copied().filter(|_| leaf.is_flat()))
+fn file_as_table(columns: &[Column], leaves: &[Leaf], file: &DataFile<'_>) -> Plan {
+    let from: Vec<Origin<'_>> = (columns.iter().zip(leaves))
+        .map(|(column, leaf)| Origin::of(column, leaf, file))
         .collect();
-    let split_hint =
-        |&at: &Option<usize>| at.map_or(SplitHint::Unknown, |at| file.split_hints[at].clone());
+    let file = file.footer;
+    let split_hint = |from: &Origin<'_>| match from {
+        Origin::File(at) => file.split_hints[*at].clone(),
+        Origin::Partition(constant, Some(_)) => hint_of(constant),
+        Origin::Partition(_, None) | Origin::Nowhere => SplitHint::Unknown,
+    };
+    let constant = |(leaf, from): (u32, &Origin<'_>)| match from {
+        Origin::Partition(_, value) => Some((leaf, value.clone())),
+        Origin::File(_) | Origin::Nowhere => None,
+    };
     // A footer has a chunk of each leaf in each row group, in order.
     let chunks = (0u32..)
         .zip(&file.row_groups)
         .zip(file.chunks.chunks(file.leaves.len()))
         .flat_map(|((row_group, &rows), chunks)| {
-            (0u32..).zip(&from).map(move |(leaf, &at)| match at {
-                Some(at) => Chunk {
+            (0u32..).zip(&from).map(move |(leaf, from)| match from {
+                Origin::File(at) => Chunk {
                     leaf,
-                    ..chunks[at].clone()
+                    ..chunks[*at].clone()
                 },
-                None => absent(leaf, row_group, rows),
+                Origin::Partition(constant, value) => Chunk {
+                    int_range: match (constant, value) {
+                        (Constant::Int(value), Some(_)) if rows > 0 => Some((*value, *value)),
+                        _ => None,
+                    },
+                    distinct_count: value.as_ref().map(|_| 1),
+                    null_count: value.as_ref().map(|_| 0),
+                    ..absent(leaf, row_group, rows)
+                },
+                Origin::Nowhere => absent(leaf, row_group, rows),
             })
         })
         .collect();
@@ -302,8 +334,66 @@ fn file_as_table(
         field_ids: columns.iter().map(|column| Some(column.id)).collect(),
         row_groups: file.row_groups.clone(),
         deleted: file.deleted.clone(),
+        constants: (0..).zip(&from).filter_map(constant).collect(),
         chunks,
         split_hints: from.iter().map(split_hint).collect(),
+    }
+}
+
+/// Where the rows of a data file have a column of its table's from.
+enum Origin<'a> {
+    /// The file's own leaf, by its place.
+    File(usize),
+    /// Its partition, which says this: a value, and as the column's leaf stores it, or none if it
+    /// cannot be told.
+    Partition(&'a Constant, Option<Box<[u8]>>),
+    /// They are NULL.
+    Nowhere,
+}
+
+impl<'a> Origin<'a> {
+    fn of(column: &Column, leaf: &Leaf, file: &DataFile<'a>) -> Self {
+        if !leaf.is_flat() {
+            return Self::Nowhere;
+        }
+        match (file.places.get(&column.id), file.constants.get(&column.id)) {
+            (Some(&at), _) => Self::File(at),
+            (None, Some(constant)) if **constant != Constant::Null => {
+                Self::Partition(constant, stored(constant, leaf))
+            }
+            (None, _) => Self::Nowhere,
+        }
+    }
+}
+
+/// `constant` as `leaf` stores a value, PLAIN, a byte array without its length. None of one that is
+/// not told, or is not of the leaf's type.
+fn stored(constant: &Constant, leaf: &Leaf) -> Option<Box<[u8]>> {
+    match (constant, leaf.physical) {
+        (Constant::Int(value), PhysicalType::Boolean) => Some([u8::from(*value != 0)].into()),
+        (Constant::Int(value), PhysicalType::Int32) => {
+            Some(i32::try_from(*value).ok()?.to_le_bytes().into())
+        }
+        (Constant::Int(value), PhysicalType::Int64) => Some(value.to_le_bytes().into()),
+        (Constant::Float(value), PhysicalType::Float) => Some((*value as f32).to_le_bytes().into()),
+        (Constant::Float(value), PhysicalType::Double) => Some(value.to_le_bytes().into()),
+        (Constant::Bytes(bytes), PhysicalType::ByteArray) => Some(bytes.as_slice().into()),
+        _ => None,
+    }
+}
+
+/// Where to split a sort by a leaf that has `constant` in all of a file's rows.
+fn hint_of(constant: &Constant) -> SplitHint {
+    match constant {
+        Constant::Float(value) if !value.is_nan() => SplitHint::Float(Bounds {
+            min: Some(*value),
+            max: Some(*value),
+        }),
+        Constant::Bytes(bytes) if !bytes.is_empty() => SplitHint::Bytes(Bounds {
+            min: Some(bytes.clone()),
+            max: Some(bytes.clone()),
+        }),
+        _ => SplitHint::Unknown,
     }
 }
 

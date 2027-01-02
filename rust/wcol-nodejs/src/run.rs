@@ -6,17 +6,18 @@
 //! - `"failed"`, a code and a message, or `"ended"`: last. A query that its reader stopped fails as
 //!   one cancelled, which nobody is left to read.
 
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde::Deserialize;
 use wcol::package::{code, part_of_memory, Connection, PANICKED};
 use wcol::query::{Batch, Column};
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::stop::Until;
 use wcol_host::run_native::NativeError;
 
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};
+use crate::params::{values, Param};
 use crate::values::{column, describe, Form};
 
 /// What `index.js` asks of a connection.
@@ -24,6 +25,8 @@ use crate::values::{column, describe, Form};
 #[serde(deny_unknown_fields)]
 pub struct Request {
     sql: String,
+    /// What its parameters stand for, by their names: a `?`'s or `$1`'s is its number.
+    params: BTreeMap<String, Param>,
     /// Threads that run it: a core each, if not said.
     threads: Option<usize>,
     memory: Memory,
@@ -64,9 +67,11 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
         Memory::Bytes(bytes) => Ok(bytes),
         Memory::Part(of) => part_of_memory(of),
     };
-    let asked = connection.query(request.sql, request.threads, memory, &Until::Never);
-    let (query, threads) = asked?;
-    query.rows(threads, gate.stopped(), |columns| {
+    let until = gate.until();
+    let asked = connection.query(request.sql, request.threads, memory, &until);
+    let (mut query, threads) = asked?;
+    query.params = Some(values(request.params)?);
+    query.rows(threads, until.flag(), |columns| {
         to.call(vec!["columns".into(), Js::Text(describe(&columns))]);
         Ok(move |batch: Batch| {
             if !gate.pass() {
@@ -110,14 +115,16 @@ mod tests {
 
     #[test]
     fn a_request_is_what_index_js_sends() {
-        let asked = r#"{"sql":"SELECT 1","threads":2,"memory":{"bytes":4096},"form":"rows"}"#;
+        let asked =
+            r#"{"sql":"SELECT 1","params":{},"threads":2,"memory":{"bytes":4096},"form":"rows"}"#;
         let asked = request(asked).unwrap();
         assert_eq!((asked.sql.as_str(), asked.threads), ("SELECT 1", Some(2)));
         assert!(matches!(asked.memory, Memory::Bytes(4096)));
         assert_eq!(asked.form, Form::Rows);
 
         // `JSON.stringify` leaves out `threads` that is undefined.
-        let asked = request(r#"{"sql":"","memory":{"part":4},"form":"columns"}"#).unwrap();
+        let asked =
+            request(r#"{"sql":"","params":{},"memory":{"part":4},"form":"columns"}"#).unwrap();
         assert_eq!(asked.threads, None);
         assert!(matches!(asked.memory, Memory::Part(4)));
         assert_eq!(asked.form, Form::Columns);
@@ -125,21 +132,21 @@ mod tests {
 
     #[test]
     fn a_request_of_anything_else_is_refused() {
-        let unknown = r#"{"sql":"","memory":{"part":4},"form":"rows","limit":1}"#;
+        let unknown = r#"{"sql":"","params":{},"memory":{"part":4},"form":"rows","limit":1}"#;
         assert!(request(unknown)
             .err()
             .unwrap()
             .contains("unknown field `limit`"));
-        let form = r#"{"sql":"","memory":{"part":4},"form":"arrow"}"#;
+        let form = r#"{"sql":"","params":{},"memory":{"part":4},"form":"arrow"}"#;
         assert!(request(form)
             .err()
             .unwrap()
             .contains("unknown variant `arrow`"));
-        let memory = r#"{"sql":"","memory":4096,"form":"rows"}"#;
+        let memory = r#"{"sql":"","params":{},"memory":4096,"form":"rows"}"#;
         assert!(request(memory).is_err());
-        let negative = r#"{"sql":"","memory":{"bytes":-1},"form":"rows"}"#;
+        let negative = r#"{"sql":"","params":{},"memory":{"bytes":-1},"form":"rows"}"#;
         assert!(request(negative).is_err());
-        assert!(request(r#"{"memory":{"part":4},"form":"rows"}"#).is_err());
+        assert!(request(r#"{"params":{},"memory":{"part":4},"form":"rows"}"#).is_err());
     }
 
     #[test]

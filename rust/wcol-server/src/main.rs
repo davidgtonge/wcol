@@ -314,6 +314,7 @@ fn run() -> Result<(), String> {
                 dialect: args.dialect,
                 home: &[],
                 now: clock(),
+                params: None,
             };
             one(&engine, &tables, sql, args.limits, args.time)
         }

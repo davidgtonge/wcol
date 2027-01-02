@@ -109,21 +109,30 @@ fn elements(
     out: &mut [u8],
 ) -> Result<(usize, Snappy), Malformed> {
     let (mut rest, mut pos) = (input, *written);
-    let mut stretch = SHORT;
+    let (mut stretch, mut was_apart) = (SHORT, false);
     let stage = loop {
-        let before = rest.len();
-        (rest, pos) = numbers(rest, pos, out);
-        let near = rest.len().min(stretch + SLOP);
-        if let Some((&tag, after)) = rest[..near].split_first() {
-            let (left, end) = quick(usize::from(tag), after, pos, out);
-            (rest, pos) = (&rest[near - left..], end);
+        // Long texts that repeat little are mostly of elements that `quick` leaves, one after the
+        // other or with one that it takes between them, which is no number.
+        if !is_apart(rest) {
+            let before = rest.len();
+            if !was_apart {
+                (rest, pos) = numbers(rest, pos, out);
+            }
+            let near = rest.len().min(stretch + SLOP);
+            if let Some((&tag, after)) = rest[..near].split_first() {
+                let (left, end) = quick(usize::from(tag), after, pos, out);
+                (rest, pos) = (&rest[near - left..], end);
+            }
+            // Where the stretch ended within a number, the next round finds the one after it.
+            if !is_apart(rest) {
+                (rest, pos) = numbers(rest, pos, out);
+            }
+            stretch = match before - rest.len() > stretch + SLOP {
+                true => SHORT,
+                false => (2 * stretch).min(LONG),
+            };
         }
-        // Where the stretch ended within a number, the next round finds the one after it.
-        (rest, pos) = numbers(rest, pos, out);
-        stretch = match before - rest.len() > stretch + SLOP {
-            true => SHORT,
-            false => (2 * stretch).min(LONG),
-        };
+        was_apart = is_apart(rest);
         // The element it stopped at, exactly. A tag and the four bytes after it, read at once,
         // whatever the element needs of them; the last few bytes of a piece are left to the
         // stages.
@@ -268,6 +277,14 @@ const FAST: [u32; 256] = {
     }
     fast
 };
+
+/// Whether `rest` starts with an element that [`quick`] leaves wherever it is: a literal whose
+/// length follows its tag, or a four-byte copy.
+#[inline(always)]
+fn is_apart(rest: &[u8]) -> bool {
+    rest.first()
+        .is_some_and(|tag| matches!((tag & 3, tag >> 2), (3, _) | (0, 60..)))
+}
 
 /// The bytes after an element's tag: a long literal's length less one in 1 to 4, a copy's
 /// offset in 1, 2 or 4.

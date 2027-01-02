@@ -70,7 +70,7 @@ function classifySymbol(name) {
   for (const module of ["tasks", "kernels", "program", "transport", "ffi"]) {
     if (name.startsWith(`wcol_exec::${module}::`)) return `exec: ${module}`;
   }
-  for (const crate of ["wcol_exec", "wcol_data", "wcol_parquet", "wcol_predicate", "wcol_aggregate", "wcol_plan"]) {
+  for (const crate of ["wcol_exec", "wcol_data", "wcol_parquet", "wcol_snappy", "wcol_predicate", "wcol_aggregate", "wcol_plan"]) {
     if (name.startsWith(`${crate}::`)) return crate.replace("_", "-");
   }
   if (name.startsWith("wcs_") || name.startsWith("wcol_")) return "ffi export body";

@@ -14,7 +14,7 @@ use crate::napi::{Callback, Js, Numbers};
 use crate::run::stopped;
 
 /// Run `query` on `threads`, telling `to` its answer as far as `gate` lets it: a `"batch"` for
-/// each, its one argument the stream's next bytes. The first has the schema too, and one more, of
+/// each, its one value the stream's next bytes. The first has the schema too, and one more, of
 /// no rows, ends the stream. A batch is let go once it is written.
 pub fn stream(query: Query, threads: Threads, gate: &Gate, to: &Callback) -> WcolResult<()> {
     let batches = wcol_arrow::record_batches(query, threads, gate.stopped())?;
@@ -42,7 +42,8 @@ fn tell(rows: usize, bytes: Vec<u8>, gate: &Gate, to: &Callback) -> WcolResult<(
         return Err(stopped());
     }
     let bytes = Js::Numbers(Numbers::U8(bytes));
-    to.call(vec!["batch".into(), Js::Number(rows as f64), bytes]);
+    gate.put(vec![Js::Number(rows as f64), bytes]);
+    to.call(vec!["batch".into()]);
     Ok(())
 }
 

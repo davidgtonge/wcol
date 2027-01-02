@@ -431,6 +431,32 @@ fn zones_that_cannot_pass_are_not_decoded() {
     }
 }
 
+/// The bounds of dates, times and decimals are of the numbers they are stored as.
+#[test]
+fn zones_of_dates_times_and_decimals_are_passed_over() {
+    let file = fixture("spans");
+    let rows = footer(&file, 1 << 16).expect("a footer").rows;
+    for (column, least, empty) in [
+        ("day", 500, 0),
+        ("time", 20_000_000_000, 0),
+        ("at", 100_000_000_000_000, 0),
+        // The second zone has no value, and so no bounds.
+        ("whole", 100_000_000_000_000_000, 8192),
+        ("price", 500, 0),
+        ("amount", 100_000_000_000_000, 0),
+    ] {
+        let listed = columns(&file);
+        let at = listed.iter().position(|of| of.name == column);
+        let run = Run {
+            filter: by(vec![int(0, CmpOp::GtEq, least)]),
+            ..Run::default()
+        };
+        let (kept, _, counters) = read(&file, &[at.expect("a column")], &run);
+        assert_eq!(kept.len() as u64, rows - 2 * 8192, "{column}");
+        assert_eq!(counters.rows_decoded, rows - 2 * 8192 + empty, "{column}");
+    }
+}
+
 /// Two zones of 1,024 rows `b`, whose least is the empty text. What the second's greatest holds is
 /// empty too, and it is NULL: itself, as a struct, or the text within it.
 #[test]

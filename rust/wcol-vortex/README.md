@@ -7,8 +7,8 @@ the Vortex library. It does no I/O: it says which bytes it needs, and its caller
 is in it. Programs use [`wcol`](https://github.com/davidgtonge/wcol/tree/main/rust/wcol), whose
 feature `vortex` turns it on.
 
-It reads what Vortex's default writer gives for a table of numbers, booleans and text, of the frozen
-edition `core2026.08.1`. Any other layout, array or type is refused by its ID.
+It reads what Vortex's default writer gives for a table of numbers, booleans, text, dates, times
+and decimals, of the frozen edition `core2026.08.1`. Any other layout, array or type is refused by its ID.
 [docs/vortex.md](https://github.com/davidgtonge/wcol/blob/main/docs/vortex.md) says what that means
 for a query, and [the design
 note](https://github.com/davidgtonge/wcol/blob/main/docs/diary/decisions/vortex-scanner.md) why it is

@@ -57,6 +57,15 @@ fn floats_read_as_duckdb_reads_them() {
     together("floats");
 }
 
+/// Dates, times, timestamps and decimals read as the integers they are stored as.
+#[test]
+fn dates_times_and_decimals_read_as_duckdb_reads_them() {
+    alone("dates");
+    together("dates");
+    alone("spans");
+    together("spans");
+}
+
 #[test]
 fn text_and_binary_read_as_duckdb_reads_them() {
     alone("strings");
@@ -108,7 +117,9 @@ fn a_column_may_be_left_out() {
 /// Scans share a file by its rows, which may be cut within any column's chunks.
 #[test]
 fn rows_read_in_parts_are_those_read_at_once() {
-    for name in ["small", "long", "numbers", "strings", "fsst", "floats"] {
+    for name in [
+        "small", "long", "numbers", "strings", "fsst", "floats", "dates",
+    ] {
         let (file, expected) = fixture(name);
         let rows = footer(&file, 1 << 16).expect("a footer").rows;
         let columns: Vec<usize> = (0..expected.len()).collect();

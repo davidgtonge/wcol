@@ -192,6 +192,8 @@ impl Field<'_> {
             }
             Shape::Any => {
                 slots[0].next();
+                // Its leaf may be in a list or a map, whose other entries are of the same row.
+                while slots[0].next_if(|slot| slot.repetition > 0).is_some() {}
                 (json!({}), 1)
             }
             Shape::List | Shape::Map => (self.entries(slots, room)?, self.names.len()),

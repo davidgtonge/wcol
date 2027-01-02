@@ -416,6 +416,44 @@ fn an_action_that_is_not_understood_is_not_passed_over() {
     assert_eq!(flat, [json!({"add": {}})]);
 }
 
+/// The only leaf read of such an action has as many entries in a row as its list or map does.
+#[test]
+fn an_action_that_is_not_understood_is_seen_in_its_own_row_whatever_it_holds() {
+    let add = || group("add", Maybe, vec![text("path", Maybe)]);
+    let (some, one) = (["a", "b", "c"], ["a"]);
+    let map_of = |keys: &[&str]| {
+        let keys: Vec<_> = keys.iter().map(|&key| (key, Some("v"))).collect();
+        entries(&keys)
+    };
+    for (tags, some, one) in [
+        (
+            list("tags", Maybe, Maybe),
+            elements_of(&some),
+            elements_of(&one),
+        ),
+        (map("tags", Maybe), map_of(&some), map_of(&one)),
+    ] {
+        let rows = [
+            json!({"new": {"tags": some}}),
+            json!({"add": {"path": "a"}}),
+            json!({"new": {"tags": one}}),
+            json!({"add": {"path": "b"}}),
+            json!({}),
+            json!({"new": {"tags": null}}),
+        ];
+        let columns = vec![group("new", Maybe, vec![tags]), add()];
+        // A list that is not there is NULL, and the action that lacks it is there.
+        let expected = [
+            json!({"new": {}}),
+            json!({"add": {"path": "a"}}),
+            json!({"new": {}}),
+            json!({"add": {"path": "b"}}),
+            json!({"new": {}}),
+        ];
+        assert_eq!(read(&[&parquet(columns, &[&rows])]).unwrap(), expected);
+    }
+}
+
 #[test]
 fn a_column_of_another_type_is_refused() {
     let in_add = |node: Node| vec![group("add", Maybe, vec![node])];

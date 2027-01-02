@@ -72,7 +72,7 @@ function trackedWasm() {
 }
 
 /** A job context over in-memory storage; `afterTransaction` sees the rows once each transaction ends. */
-function memoryContext(wasm: GraphJobContext["wasm"] = objectWasm(createCoordinatorWasm), afterTransaction: (rows: Map<string, unknown>) => void = () => undefined): GraphJobContext {
+function memoryContext(wasm = objectWasm(createCoordinatorWasm), afterTransaction: (rows: Map<string, unknown>) => void = () => undefined): GraphJobContext {
   const rows = new Map<string, unknown>();
   const store = {
     async get(key: string) {

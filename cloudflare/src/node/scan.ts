@@ -1,5 +1,4 @@
 /** Hash scans: read sources, partition rows, and push each partition to its reducer. */
-import { isolateWasm } from "../wasm.ts";
 import { claimingReadAt } from "../../../src/runtime/host/claim-read.ts";
 import { coloOnce, isolateId } from "../colo.ts";
 import { sha256Hex } from "../digest.ts";
@@ -160,9 +159,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       // Edge bytes buffered in this scan's pipes: its host bytes outside Wasm.
       pipePeakBytes: edges.pool.peakUsed,
       isolatePeak: isolatePeak.peak(),
-      isolateWasm: isolateWasm(),
     };
-    options.wasm.ended();
     // Off the critical path: the colo lookup is one fetch per isolate.
     void coloOnce().then((colo) => console.log(JSON.stringify({ ...fields, colo, isolate: isolateId() })));
     await write(

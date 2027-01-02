@@ -1,6 +1,4 @@
 /** The R2 records a node task leaves for the coordinator: errors, progress, timing, traces. */
-import { isolateId } from "../colo.ts";
-import { isolateWasm } from "../wasm.ts";
 import { type R2Env } from "../r2.ts";
 import { type IsolateProgress, type TaskParams, type TaskTimingRecord } from "./types.ts";
 import { messageOf } from "../../../src/runtime/error-class.ts";
@@ -32,7 +30,7 @@ export async function recordTaskError(
 ): Promise<void> {
   const message = messageOf(error);
   const stack = error instanceof Error ? error.stack : undefined;
-  console.error(JSON.stringify({ event: "runTask_failed", jobId, attempt, taskId, slot, phase, message, isolate: isolateId(), isolateWasm: isolateWasm() }));
+  console.error(JSON.stringify({ event: "runTask_failed", jobId, attempt, taskId, slot, phase, message }));
   await env.OUTPUT.put(
     taskErrorObjectKey(jobId, attempt, taskId),
     JSON.stringify({ taskId, slot, phase, message, stack, at: Date.now() }),

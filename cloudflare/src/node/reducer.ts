@@ -128,16 +128,13 @@ export async function prepareTaskOnNode(options: PrepareTaskOnNodeOptions): Prom
       const { output } = params;
       if (output.kind === "body") {
         await runReducer(async (_port, chunk) => write(chunk));
-        options.wasm.ended();
         return;
       }
       if (output.kind === "edges") {
         await runIntoEdges(env, params, holder, output, runTask);
-        options.wasm.ended();
         return;
       }
       const objects = await exportReducerOutput(env, () => options.wasm.load(), params.taskId, output, runReducer);
-      options.wasm.ended();
       await write(new TextEncoder().encode(JSON.stringify({ objects } satisfies UploadReceipt)));
     } catch (error) {
       hooks?.onFailure?.(error);

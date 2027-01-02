@@ -23,49 +23,13 @@ export function installCoordinatorWasm(loader: WasmLoader): void {
 }
 
 /**
- * What this isolate has done with node Wasm: instances made, taken again, and collected once
- * dropped. Those made and not collected are memory it still has, whoever holds them.
- */
-const nodeWasm = { made: 0, reused: 0, collected: 0 };
-const collected = new FinalizationRegistry<void>(() => {
-  nodeWasm.collected += 1;
-});
-
-export const isolateWasm = (): Readonly<typeof nodeWasm> => ({ ...nodeWasm });
-
-/**
  * A new node Wasm instance. Module scope is shared by every Durable Object the runtime puts
  * in one isolate, so each execution on a node holds its own (`HeldNode`), never here:
  * two objects sharing one instance would share its linear memory and engine globals.
  */
-export async function createNodeWasm(): Promise<WcolStreamWasm> {
+export function createNodeWasm(): Promise<WcolStreamWasm> {
   if (!nodeLoader) throw new WcolError("bug", "node wasm is not installed in this worker");
-  const wasm = await nodeLoader();
-  nodeWasm.made += 1;
-  collected.register(wasm.memory);
-  return wasm;
-}
-
-/** An instance whose memory has grown past this is not kept: it never shrinks, and the isolate has 128 MB. */
-const KEPT_WASM_BYTES = 64 * 1024 * 1024;
-
-/**
- * The instance that no execution holds, for the next one in this isolate, whichever object that
- * is on. A dropped instance's memory stays the isolate's until it is collected, and isolates that
- * ran one scan after another ran out. One at most: a second would take the room of a task's.
- */
-let kept: WcolStreamWasm | null = null;
-
-export async function takeNodeWasm(): Promise<WcolStreamWasm> {
-  const wasm = kept;
-  if (!wasm) return createNodeWasm();
-  kept = null;
-  nodeWasm.reused += 1;
-  return wasm;
-}
-
-export function keepNodeWasm(wasm: WcolStreamWasm): void {
-  if (wasm.memory.buffer.byteLength <= KEPT_WASM_BYTES) kept ??= wasm;
+  return nodeLoader();
 }
 
 /** A new coordinator Wasm instance; as with `createNodeWasm`, each object holds its own (`ObjectWasm`). */
@@ -74,27 +38,15 @@ export function createCoordinatorWasm(): Promise<WcolStreamWasm> {
   return coordinatorLoader();
 }
 
-/** One object's Wasm instance: made on first use, used by that object only, given up by `reset`. */
-export type ObjectWasm = {
-  load(): Promise<WcolStreamWasm>;
-  /** All that ran on the instance has ended well, so another may use it after this object. */
-  ended(): void;
-  reset(): void;
-};
+/** One object's Wasm instance: made on first use, used by that object only, dropped by `reset`. */
+export type ObjectWasm = { load(): Promise<WcolStreamWasm>; reset(): void };
 
-/** `keep` takes an instance that ended well; any other is dropped. */
-export function objectWasm(create: () => Promise<WcolStreamWasm>, keep: (wasm: WcolStreamWasm) => void = () => undefined): ObjectWasm {
+export function objectWasm(create: () => Promise<WcolStreamWasm>): ObjectWasm {
   let instance: Promise<WcolStreamWasm> | null = null;
-  let reusable = false;
   return {
     load: () => (instance ??= create()),
-    ended: () => {
-      reusable = true;
-    },
     reset: () => {
-      if (reusable) void instance?.then(keep);
       instance = null;
-      reusable = false;
     },
   };
 }

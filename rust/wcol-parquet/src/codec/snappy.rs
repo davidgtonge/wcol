@@ -103,73 +103,42 @@ pub(super) fn snappy(
 /// Decompress the whole elements at the start of `input`, and what it holds of a literal after
 /// them, straight from `input`: the bytes used, and the stage they end in. The common case,
 /// kept free of the stages, which take the last few bytes of a piece.
-// Out of line, once a piece, so that the scanner's step it would be inlined into cannot take
-// its registers: on x86-64, a ZSTD arm in `feed` put `pos` on the stack, at 0.37 instructions
-// more per decompressed byte.
-#[inline(never)]
 fn elements(
     input: &[u8],
     written: &mut usize,
     out: &mut [u8],
 ) -> Result<(usize, Snappy), Malformed> {
     let (mut rest, mut pos) = (input, *written);
-    // With `SLOP` bytes of input after the tag and of page after `pos`, a literal the tag
-    // holds, or a copy that does not overlap what it writes, however near, moves as a piece of
-    // 32 bytes, and a second for an element longer than 32, from the input or the page before
-    // `pos`. Each piece is read whole before it is written: what it reads past the element's
-    // source it writes past its end (see `SLOP`). Neither which source, nor where the next tag
-    // is, takes a branch: hits' string pages switch between literal and copy at about three
-    // elements in five, which no predictor learns. A literal's offset, from the table, is its
-    // pieces' length, so its unchosen source is in the page too; the next tag's place comes
-    // from the tag alone, not the table, to keep the chain from tag to tag short. A piece of 64
-    // for every element is faster on arm64, but slower on x86-64, where it is four 16-byte
-    // loads and four stores.
-    while rest.len() > SLOP {
-        if out[pos..].len() < SLOP {
-            break;
-        }
-        let tag = rest[0];
-        let t = usize::from(tag);
-        let form = FAST[t] as usize;
-        let word = u32::from_le_bytes([rest[1], rest[2], rest[3], rest[4]]);
-        let offset = form >> 8 | (word & MASKS[t & 3]) as usize;
-        let len = form & 0xff;
-        let literal = tag & 3 == 0;
-        if offset >= len && offset <= pos {
-            let from = pos - offset;
-            piece(out, pos, literal, &rest[1..], from);
-            if len > 32 {
-                piece(out, pos + 32, literal, &rest[33..], from + 32);
+    let (mut stretch, mut was_apart) = (SHORT, false);
+    let stage = loop {
+        // Long texts that repeat little are mostly of elements that `quick` leaves, one after the
+        // other or with one that it takes between them, which is no number.
+        if !is_apart(rest) {
+            let before = rest.len();
+            if !was_apart {
+                (rest, pos) = numbers(rest, pos, out);
             }
-        } else if literal || offset == 0 {
-            // Exactly: a literal whose length follows its tag, or near the page's start; a
-            // four-byte copy, whose offset the fast loop does not take; or a copy of offset 0.
-            let n = extra(tag);
-            let len = match element(tag, word & mask(n), pos, out)? {
-                Element::Literal(len) => {
-                    let Some(bytes) = rest.get(1 + n..1 + n + len) else {
-                        break;
-                    };
-                    out[pos..pos + len].copy_from_slice(bytes);
-                    rest = &rest[len..];
-                    len
-                }
-                Element::Copied(len) => len,
+            let near = rest.len().min(stretch + SLOP);
+            if let Some((&tag, after)) = rest[..near].split_first() {
+                let (left, end) = quick(usize::from(tag), after, pos, out);
+                (rest, pos) = (&rest[near - left..], end);
+            }
+            // Where the stretch ended within a number, the next round finds the one after it.
+            if !is_apart(rest) {
+                (rest, pos) = numbers(rest, pos, out);
+            }
+            stretch = match before - rest.len() > stretch + SLOP {
+                true => SHORT,
+                false => (2 * stretch).min(LONG),
             };
-            (pos, rest) = (pos + len, &rest[1 + n..]);
-            continue;
-        } else if offset > pos {
-            return Err(Malformed::Snappy);
-        } else {
-            copy_back(out, pos, offset, len);
         }
-        let skip = select_unpredictable(literal, (t >> 2) + 2, (t & 3) + 1);
-        (pos, rest) = (pos + len, &rest[skip..]);
-    }
-    // Nearer either end, exactly. A tag and the four bytes after it, read at once, whatever
-    // the element needs of them; the last few bytes of a piece are left to the stages.
-    let mut next = Snappy::Tag;
-    while let &[tag, b1, b2, b3, b4, ..] = rest {
+        was_apart = is_apart(rest);
+        // The element it stopped at, exactly. A tag and the four bytes after it, read at once,
+        // whatever the element needs of them; the last few bytes of a piece are left to the
+        // stages.
+        let &[tag, b1, b2, b3, b4, ..] = rest else {
+            break Snappy::Tag;
+        };
         let n = extra(tag);
         let value = u32::from_le_bytes([b1, b2, b3, b4]) & mask(n);
         rest = &rest[1 + n..];
@@ -179,16 +148,110 @@ fn elements(
                 out[pos..pos + n].copy_from_slice(&rest[..n]);
                 (pos, rest) = (pos + n, &rest[n..]);
                 if n < len {
-                    next = Snappy::Literal { left: len - n };
-                    break;
+                    break Snappy::Literal { left: len - n };
                 }
             }
             Element::Copied(len) => pos += len,
         }
-    }
+    };
     *written = pos;
-    Ok((input.len() - rest.len(), next))
+    Ok((input.len() - rest.len(), stage))
 }
+
+/// Decompress elements in whole pieces, from `tag` and the bytes after it, `rest`, to `pos` in
+/// the page on: the bytes left, from the tag of the element it stops at, and where the page is
+/// written to. It stops near the end of either, and at an element to take exactly: a literal
+/// whose length follows its tag, or near the page's start; a four-byte copy; a corrupt copy.
+// Out of line, so that the code it would be inlined into cannot take its registers, and given
+// only what its loop uses: x86-64 has just enough, and `pos` on the stack cost it 0.37
+// instructions more per decompressed byte; the next tag there would hold up every element.
+#[inline(never)]
+fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (usize, usize) {
+    // With `SLOP` bytes of input after the tag and of page after `pos`, a literal the tag
+    // holds, or a copy that does not overlap what it writes, however near, moves as a piece of
+    // 32 bytes, and a second for an element longer than 32, from the input or the page before
+    // `pos`. Each piece is read whole before it is written: what it reads past the element's
+    // source it writes past its end (see `SLOP`). Neither which source, nor where the next tag
+    // is, takes a branch: hits' string pages switch between literal and copy at about three
+    // elements in five, which no predictor learns. A literal's offset, from the table, is its
+    // pieces' length, so its unchosen source is in the page too. A piece of 64 for every
+    // element is faster on arm64, but slower on x86-64, where it is four 16-byte loads and four
+    // stores.
+    //
+    // Short elements wait for the chain from tag to tag, so it is kept short: the next tag's
+    // place comes from this tag alone, not the table, and `rest` starts past the tag, so that
+    // the place is an offset to load from, with no sum to wait for. The next tag is read before
+    // the element moves, so that a branch mispredicted there does not hold it up.
+    while let Some(next) = rest.first_chunk::<SLOP>() {
+        if out[pos..].len() < SLOP {
+            break;
+        }
+        let form = FAST[tag] as usize;
+        let word = u32::from_le_bytes([next[0], next[1], next[2], next[3]]);
+        let offset = form >> 8 | (word & MASKS[tag & 3]) as usize;
+        let len = form & 0xff;
+        let literal = tag & 3 == 0;
+        let skip = select_unpredictable(literal, (tag >> 2) + 1, tag & 3);
+        let next_tag = usize::from(next[skip]);
+        if offset >= len && offset <= pos {
+            let from = pos - offset;
+            piece(out, pos, literal, next, from);
+            if len > 32 {
+                piece(out, pos + 32, literal, &next[32..], from + 32);
+            }
+        } else if literal || offset == 0 || offset > pos {
+            break;
+        } else {
+            copy_back(out, pos, offset, len);
+        }
+        (tag, rest, pos) = (next_tag, &rest[skip + 1..], pos + len);
+    }
+    (rest.len() + 1, pos)
+}
+
+/// Decompress a run of numbers from the tag that `rest` starts with, to `pos` in the page on:
+/// what is left, and where the page is written to. A number is that of `offset` bytes before it
+/// but for its low bytes, as most are in a column in no order: a literal of 1 to 4 bytes, then a
+/// copy of the others, 8 bytes in all at most, from at least 8 back.
+///
+/// It takes the two elements in one step of the chain from tag to tag, as the word that holds
+/// the literal's tag holds the copy's too; and it writes them as one word, which is what the
+/// next number like it reads. But it finds each number by a branch, which string pages would
+/// mispredict, so it is only tried between stretches of [`quick`].
+// Out of line, as `quick`.
+#[inline(never)]
+fn numbers<'a>(mut rest: &'a [u8], mut pos: usize, out: &mut [u8]) -> (&'a [u8], usize) {
+    while let (Some(&head), true) = (rest.first_chunk::<8>(), out.len() - pos >= 8) {
+        let word = u64::from_le_bytes(head);
+        let tag = (word & 0xff) as usize;
+        // Past the literal: its tag is four times its length less one, so twice it is that in
+        // bits. The shift takes only the low 6 bits of `word` doubled, which saves masking it.
+        let after = (word >> 16).wrapping_shr((word as u32) << 1);
+        let copy = (after & 0xff) as usize;
+        let form = usize::from(TAGS[copy]);
+        // 0 if it is not a copy, or is a four-byte one.
+        let offset = form & 0x700 | (after >> 8) as usize & MASKS[copy & 3] as usize;
+        let len = (tag >> 2) + 1 + (form & 0xff);
+        if tag & 0xf3 != 0 || len > 8 || !(8..=pos).contains(&offset) {
+            break;
+        }
+        let Some(&earlier) = out[pos - offset..].first_chunk::<8>() else {
+            break;
+        };
+        let low = u64::MAX >> (56 - 2 * tag);
+        let number = word >> 8 & low | u64::from_le_bytes(earlier) & !low;
+        out[pos..][..8].copy_from_slice(&number.to_le_bytes());
+        // Two offsets, as the first is known sooner.
+        (rest, pos) = (&rest[(tag >> 2) + 3..][copy & 3..], pos + len);
+    }
+    (rest, pos)
+}
+
+/// How much of the input [`quick`] takes before [`numbers`] is tried again: little after a run of
+/// numbers, which a few other elements may only interrupt, and twice as much after each try that
+/// finds none, up to so much that text pays nothing for them.
+const SHORT: usize = 16;
+const LONG: usize = 4096;
 
 /// The bytes of the word after a tag that the fast loop takes as its offset: one or two for
 /// a copy; none for a literal, and for a four-byte copy, which then fails the fast loop's test.
@@ -214,6 +277,14 @@ const FAST: [u32; 256] = {
     }
     fast
 };
+
+/// Whether `rest` starts with an element that [`quick`] leaves wherever it is: a literal whose
+/// length follows its tag, or a four-byte copy.
+#[inline(always)]
+fn is_apart(rest: &[u8]) -> bool {
+    rest.first()
+        .is_some_and(|tag| matches!((tag & 3, tag >> 2), (3, _) | (0, 60..)))
+}
 
 /// The bytes after an element's tag: a long literal's length less one in 1 to 4, a copy's
 /// offset in 1, 2 or 4.
@@ -257,8 +328,6 @@ fn mask(n: usize) -> u32 {
 }
 
 /// One element, from its tag and `value`, the little-endian integer its `extra` bytes hold.
-// Inlined into the element loop: out of line, the hits subset's Snappy pages take 17% longer.
-#[inline(always)]
 fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Element, Malformed> {
     let room = out.len() - written;
     let form = usize::from(TAGS[usize::from(tag)]);
@@ -281,12 +350,13 @@ fn element(tag: u8, value: u32, written: usize, out: &mut [u8]) -> Result<Elemen
 }
 
 /// Bytes of input after an element's tag, and of the page from where it starts, that let
-/// [`elements`] move it in whole pieces, past its end: a literal the tag holds, or a copy that
-/// does not overlap what it writes, in one or two pieces of 32 bytes, and a copy that does in
-/// pieces of 16 or 8, or its pattern doubled, which write fewer than 16 bytes past it. Pieces
-/// of a fixed size are copies the compiler inlines, where a copy of the element's own length is
-/// a call to `memmove`. The bytes past an element's end are bytes of the page no element has
-/// written yet: the elements after it write them, and nothing reads a page before it is whole.
+/// [`quick`] move it in whole pieces, past its end: a literal the tag holds, or a copy that
+/// does not overlap what it writes, in one or two pieces of 32 bytes, and a copy that does as
+/// 64 bytes of its value over and over, or in pieces of 16 or 8, or its pattern doubled, which
+/// write fewer than 16 bytes past it. Pieces of a fixed size are copies the compiler inlines,
+/// where a copy of the element's own length is a call to `memmove`. The bytes past an element's
+/// end are bytes of the page no element has written yet: the elements after it write them, and
+/// nothing reads a page before it is whole.
 const SLOP: usize = 80;
 
 /// Pieces of an overlapping copy: of 16 or 8 bytes from at least that far back.
@@ -304,18 +374,33 @@ fn piece(out: &mut [u8], to: usize, literal: bool, input: &[u8], from: usize) {
 }
 
 /// Copy `len` bytes, at most 64, from `offset` back in `out` to `pos`, `offset` less than
-/// `len`, so that the copy overlaps what it writes and repeats the last `offset` bytes: in
-/// pieces of 16 or 8 from at least that far back, or from nearer, its pattern doubled first,
-/// within [`SLOP`] bytes of the page from `pos`.
+/// `len`, so that the copy overlaps what it writes and repeats the last `offset` bytes: a value
+/// of 1, 2, 4 or 8 bytes written over and over; or in pieces of 16 or 8 from at least that far
+/// back; or from nearer, its pattern doubled first. Within [`SLOP`] bytes of the page from `pos`.
 #[inline(always)]
 fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
     let from = pos - offset;
-    if offset >= PIECE {
-        forward::<PIECE>(out, pos, from, len);
-    } else if offset >= PIECE / 2 {
-        forward::<{ PIECE / 2 }>(out, pos, from, len);
-    } else {
-        expand(out, pos, from, len);
+    match offset {
+        1 => repeat::<1>(out, pos),
+        2 => repeat::<2>(out, pos),
+        4 => repeat::<4>(out, pos),
+        8 => repeat::<8>(out, pos),
+        PIECE.. => forward::<PIECE>(out, pos, from, len),
+        9.. => forward::<{ PIECE / 2 }>(out, pos, from, len),
+        _ => expand(out, pos, from, len),
+    }
+}
+
+/// The `N` bytes before `pos` in `out`, over and over in the 64 from it: what a column of
+/// numbers in runs is made of. Whatever the copy's length, it takes no branch, and it waits for
+/// nothing it has just written.
+#[inline(always)]
+fn repeat<const N: usize>(out: &mut [u8], pos: usize) {
+    let (before, after) = out.split_at_mut(pos);
+    if let Some(value) = before.last_chunk::<N>() {
+        for bytes in after[..64].chunks_exact_mut(N) {
+            bytes.copy_from_slice(value);
+        }
     }
 }
 

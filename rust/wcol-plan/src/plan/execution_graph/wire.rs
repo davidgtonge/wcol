@@ -3,6 +3,7 @@
 
 use super::*;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_exec::program::codec::{push_bytes, push_list, push_str, push_u32_list};
 use wcol_exec::program::stream_program::{
     plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_SCAN,
 };
@@ -53,20 +54,15 @@ impl TaskKind {
     }
 }
 
-/// A count or a byte length, as the wire's `u32`. It cannot truncate: each one is at most the
-/// length of the wire it is written into, and a wire reaches a host only through
+/// Its counts and byte lengths are `u32`s, which cannot truncate: each one is at most the length
+/// of the wire it is written into, and a wire reaches a host only through
 /// `host_ffi::set_plan_output`, which refuses one over 4 GiB.
-fn push_len(out: &mut Vec<u8>, len: usize) {
-    out.extend_from_slice(&(len as u32).to_le_bytes());
-}
-
 pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec<u8>> {
     match plan {
         ExecutionPlan::Footer(rows) => {
             let mut out = Vec::with_capacity(5 + rows.len());
             out.push(WIRE_TAG_FOOTER_ROWS);
-            push_len(&mut out, rows.len());
-            out.extend_from_slice(rows);
+            push_bytes(&mut out, rows);
             Ok(out)
         }
         ExecutionPlan::Graph(graph) => {
@@ -79,35 +75,28 @@ pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec
                 sent_keys: _,
             } = graph;
             let mut out = vec![WIRE_TAG_EXECUTION_GRAPH];
-            push_len(&mut out, tasks.len());
-            for task in tasks {
+            push_list(&mut out, tasks, |task, out| {
                 out.extend_from_slice(&task.id.to_le_bytes());
                 out.extend_from_slice(&task.slot.wire().to_le_bytes());
                 out.push(TaskKind::of(&task.program).wire_byte());
                 out.extend_from_slice(&task.request_count.to_le_bytes());
                 out.extend_from_slice(&task.fetched_bytes.to_le_bytes());
-                let program = task.program.encode();
-                push_len(&mut out, program.len());
-                out.extend_from_slice(&program);
+                push_bytes(out, &task.program.encode());
                 // Run-time work: group (u32::MAX for none), then the task's own unit ids.
                 match &task.work {
                     None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
                     Some(work) => {
                         out.extend_from_slice(&work.group.packed().to_le_bytes());
-                        push_len(&mut out, work.own_units.len());
-                        for unit in &work.own_units {
-                            out.extend_from_slice(&unit.to_le_bytes());
-                        }
+                        push_u32_list(out, &work.own_units);
                     }
                 }
-            }
-            push_len(&mut out, edges.len());
-            for edge in edges {
+            });
+            push_list(&mut out, edges, |edge, out| {
                 out.extend_from_slice(&edge.from.to_le_bytes());
                 out.extend_from_slice(&edge.to.to_le_bytes());
                 out.push(edge.transport.wire_byte());
                 out.extend_from_slice(&edge.stream.wire().to_le_bytes());
-            }
+            });
             out.extend_from_slice(&root_task_id.to_le_bytes());
             out.push(match graph.root_output()? {
                 RootOutputKind::Rows => 0,
@@ -134,11 +123,6 @@ pub fn decode_task_program(program: &[u8]) -> WcolResult<TaskProgram> {
     }
 }
 
-fn push_wire_str(out: &mut Vec<u8>, text: &str) {
-    push_len(out, text.len());
-    out.extend_from_slice(text.as_bytes());
-}
-
 /// `output`, then the shards `joined` into its one file, if any are.
 pub(super) fn encode_output_trailer(
     out: &mut Vec<u8>,
@@ -153,17 +137,14 @@ pub(super) fn encode_output_trailer(
             crate::plan::output_plan::OutputLayout::Hive => 2,
         });
         let (bucket, prefix) = plan.destination.prefix()?;
-        push_wire_str(out, bucket);
-        push_wire_str(out, prefix);
+        push_str(out, bucket);
+        push_str(out, prefix);
     } else {
         out.push(0);
     }
     out.push(u8::from(!joined.is_empty()));
     if !joined.is_empty() {
-        push_len(out, joined.len());
-        for id in joined {
-            out.extend_from_slice(&id.to_le_bytes());
-        }
+        push_u32_list(out, joined);
     }
     Ok(())
 }

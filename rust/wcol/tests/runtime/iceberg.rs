@@ -4,8 +4,10 @@
 #[path = "../common/jobs.rs"]
 mod jobs;
 
+use std::sync::Arc;
+
 use compact_parquet_thrift::encode::{
-    scratch_len, write_file, ChunkPlace, Column, ColumnValues, UNCOMPRESSED,
+    scratch_len, write_file, ChunkPlace, Codec, Column, ColumnValues,
 };
 use jobs::{footer, hits_subset_path};
 use serde_json::{json, Value};
@@ -51,7 +53,7 @@ fn answer(tables: &[(&str, &JobTable)], sql: &str, nodes: u32) -> Value {
             JobTable::NoFiles => None,
         })
         .collect();
-    let no_files = || IcebergTable::parse(NO_FILES.as_bytes()).unwrap();
+    let no_files = || Arc::new(IcebergTable::parse(NO_FILES.as_bytes()).unwrap());
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows: 1024,
@@ -78,7 +80,7 @@ fn ids_from(first: i64) -> JobTable {
     let column = Column {
         name: "id",
         rows: ids.len(),
-        codec: UNCOMPRESSED,
+        codec: Codec::Uncompressed,
         present: None,
         values: ColumnValues::I64(&ids),
     };
@@ -90,7 +92,6 @@ fn ids_from(first: i64) -> JobTable {
         &[column],
         &mut [ChunkPlace::default()],
         &mut scratch,
-        &mut [0; 256],
     )
     .unwrap();
     file.truncate(len);

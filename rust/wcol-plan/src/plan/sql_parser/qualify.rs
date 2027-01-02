@@ -5,13 +5,15 @@
 //! sides and a subquery's outer columns by those names.
 
 use super::lower::same_name;
+use super::over_groups::ungrouped_ordinals;
 use super::plan::output_name;
-use super::quantiles::has_quantile;
+use super::quantiles::{aggregates, has_quantile};
+use super::split::is_alias;
 use super::unnest::nests;
 use super::walk::{children, exprs, visit_mut};
 use super::{
     is_with_schema, own_name, Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem,
-    Source, Stem, TableShape, Written,
+    SetOpKind, Source, Stem, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -151,6 +153,10 @@ fn qualify_in<'a: 't, 't>(
     // A name an alias has is the alias's in ORDER BY and HAVING, and in GROUP BY and QUALIFY where
     // no table has it.
     let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
+    // An alias given twice names its last item, which the query's reader knows by another name
+    // ([`told_apart`]): it is spelled out over one table too, where it is no column's.
+    let twice = (1..aliases.len()).any(|at| has(&aliases[..at], aliases[at]));
+    let is_column = |name| !joined && scope.sides.iter().any(|side| side.has(name));
     if joined {
         for item in &mut query.select {
             let column = matches!(
@@ -187,7 +193,15 @@ fn qualify_in<'a: 't, 't>(
             let of_name = |(_, item): &(i64, &SelectItem<'a>)| {
                 item.alias.is_some_and(|alias| same_name(alias, *name))
             };
-            if let Some((at, item)) = (1..).zip(&query.select).find(of_name) {
+            let mut named = (1..).zip(&query.select).filter(of_name);
+            // Of two, the last that is no aggregate. Of one set either gives the same groups, and
+            // more queries are planned by the first.
+            let item = if sets {
+                named.max_by_key(|(_, item)| !aggregates(&item.expr, |_| true))
+            } else {
+                named.next()
+            };
+            if let Some((at, item)) = item {
                 *expr = match item.expr {
                     // Of one set, a whole number would be a position.
                     Expr::Int(_) if !sets => Expr::Int(at),
@@ -198,20 +212,33 @@ fn qualify_in<'a: 't, 't>(
     }
     if let Some(expr) = &mut query.qualify {
         naming.name(expr, &aliases, false)?;
-    }
-    if let Some(having) = &mut query.having {
-        naming.name(having, &aliases, true)?;
-        if joined {
-            spell_aliases(having, &query.select, &query.group_by);
+        if twice {
+            spell_aliases(expr, &query.select, &[], &is_column);
         }
     }
+    let keys = ungrouped_ordinals(query);
+    if let Some(having) = &mut query.having {
+        naming.name(having, &aliases, true)?;
+        if joined || twice {
+            spell_aliases(having, &query.select, &keys, &|_| false);
+        }
+    }
+    // A UNION ALL of two columns of one name keeps its `*`, which has no places to order by.
+    let set_op = match &query.from.source {
+        Source::SetOp(set_op) if set_op.op != SetOpKind::UnionAll => scope.sides.first(),
+        _ => None,
+    };
     for OrderItem { expr, .. } in &mut query.order_by {
+        if let Some(place) = place_of(expr, &query.select, set_op) {
+            *expr = Expr::Int(place);
+            continue;
+        }
         match selected(expr, &query.select).filter(|_| joined) {
             Some(column) => *expr = column.clone(),
             // Within a key, a name is a column's before it is an alias's.
-            None if joined && !matches!(expr, Expr::Ident(_)) => {
+            None if (joined || twice) && !matches!(expr, Expr::Ident(_)) => {
                 naming.name(expr, &aliases, false)?;
-                spell_aliases(expr, &query.select, &[]);
+                spell_aliases(expr, &query.select, &[], &is_column);
             }
             None => naming.name(expr, &aliases, true)?,
         }
@@ -219,25 +246,60 @@ fn qualify_in<'a: 't, 't>(
     Ok(scope.sides)
 }
 
-/// Each name in `expr`, a clause's of a JOIN after its groups, that [`Naming::name`] left to an
-/// alias of `select`, spelled out as that item, or as the one of `keys` that is a column of the
-/// name: the JOIN's rewrites could not tell it from a column. One whose item holds a query stays,
-/// for that to run once.
-fn spell_aliases<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Expr<'a>]) {
+/// Each name in `expr`, a clause's after its groups, that is an alias of `select` and no column's,
+/// spelled out as the last item of that alias, or as the one of `keys` that is a column of the
+/// name: a JOIN's rewrites could not tell it from a column. An item that holds a query stays, for
+/// that to run once, but where a second has its alias.
+fn spell_aliases<'a>(
+    expr: &mut Expr<'a>,
+    select: &[SelectItem<'a>],
+    keys: &[Expr<'a>],
+    is_column: &dyn Fn(Ident<'a>) -> bool,
+) {
     visit_mut(expr, &mut |expr| {
         if let Expr::Ident(name) = *expr {
-            let is_key = |key: &&Expr<'a>| matches!(key, Expr::Qualified { column, .. } if same_name(*column, name));
+            let is_key = |key: &&Expr<'a>| matches!(key, Expr::Ident(column) | Expr::Qualified { column, .. } if same_name(*column, name));
             let of_name =
                 |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, name));
-            let item = select.iter().find(of_name).map(|item| &item.expr);
-            let spelled = keys.iter().find(is_key).or(item);
-            if let Some(spelled) = spelled.filter(|expr| !holds_query(expr)) {
+            let mut named = select.iter().filter(of_name);
+            let last = named.next_back().map(|item| &item.expr);
+            let once = named.next().is_none();
+            let spelled = keys.iter().find(is_key).or(last);
+            let spelled = spelled.filter(|expr| !(once && holds_query(expr)));
+            if let Some(spelled) = spelled.filter(|_| !is_column(name)) {
                 *expr = spelled.clone();
             }
             return false;
         }
         !matches!(expr, Expr::Agg { .. })
     });
+}
+
+/// The place among the results of the one that `expr`, an ORDER BY key, names: of the last item of
+/// `select` with that alias, or of the first column of that name of `set_op`, which its query reads.
+/// A rewrite may give other items that alias, their own names ([`super::unnest::keep_names`]), but
+/// none moves an item. `None` after a `*` whose columns are not known.
+fn place_of(
+    expr: &Expr<'_>,
+    select: &[SelectItem<'_>],
+    set_op: Option<&Side<'_, '_>>,
+) -> Option<i64> {
+    let Expr::Ident(name) = *expr else {
+        return None;
+    };
+    let at = match set_op {
+        Some(Side { columns, .. }) => {
+            let columns = columns.as_deref()?;
+            columns.iter().position(|own| same_name(*own, name))?
+        }
+        None => {
+            let is_it = |item: &SelectItem<'_>| is_alias(expr, std::slice::from_ref(item));
+            let at = select.iter().rposition(is_it)?;
+            let has_star = select[..at].iter().any(|item| item.expr.is_star());
+            (!has_star).then_some(at)?
+        }
+    };
+    Some(at as i64 + 1)
 }
 
 /// The column that name `expr`, an ORDER BY key, is where one item of `select` alone has it, and as
@@ -256,15 +318,17 @@ fn selected<'s, 'a>(expr: &Expr<'a>, select: &'s [SelectItem<'a>]) -> Option<&'s
 
 /// Spells out each `t.*` of `query`, which reads `scope`, as the columns of `t`, and each `*` as
 /// those of every side, where the query's rewrites or its other clauses need to know them: of a
-/// JOIN or a VALUES, in a query with a subquery, or whose SELECT items it groups by or counts; and
-/// each that excludes some. Of one table, `t.*` is else the `*` it is. A star of a JOIN of a side
-/// whose columns are not known stays.
+/// JOIN or a VALUES, in a query with a subquery, or whose SELECT items it groups by or counts, as
+/// for an alias in ORDER BY ([`place_of`]); and each that excludes some. Of one table, `t.*` is
+/// else the `*` it is. A star of a JOIN of a side whose columns are not known stays.
 fn spell_out<'a: 't, 't>(
     query: &mut Written<'a>,
     scope: &Scope<'_, 'a, 't>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
-    let counted = |item: &OrderItem<'a>| matches!(item.expr, Expr::Int(_));
+    let counted = |item: &OrderItem<'a>| {
+        matches!(item.expr, Expr::Int(_)) || is_alias(&item.expr, &query.select)
+    };
     // Their reader may rename them.
     let written = matches!(&query.from.source, Source::Nested { query, .. }
         if matches!(query.from.source, Source::Made(_)));

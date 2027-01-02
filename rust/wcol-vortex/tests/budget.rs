@@ -116,3 +116,39 @@ fn the_values_of_runs_and_the_batch_of_them_share_the_budget() {
         vec![segment],
     ));
 }
+
+/// Four rows of eight codes of `vortex.onpair`, each row `abc`: 12 bytes of text, and three
+/// bytes a code while the codes become their tokens.
+#[test]
+fn onpairs_codes_count_against_the_budget_while_they_are_held() {
+    let metadata = make::message(&[(3, 2), (4, 8)]);
+    let root = make::node(
+        make::ONPAIR,
+        metadata,
+        vec![numbers(1), numbers(2), numbers(3), numbers(4)],
+        &[0],
+    );
+    let codes = [0, 1, 0, 1, 0, 1, 0, 1];
+    let segment = make::segment(
+        root,
+        &[b"abc", &[0, 2, 3], &codes, &[0, 2, 4, 6, 8], &[3; 4]],
+    );
+    let len = segment.len();
+    let file = File::of(make::utf8(), 4, make::flat(4, 0), vec![segment]).bytes();
+    let read = |spare: usize| {
+        let run = Run {
+            batch_rows: 4,
+            memory_bytes: len + 5 * 4 + spare,
+            ..Run::default()
+        };
+        scan(&file, &[0], &run)
+            .map(|read| read[0].rows)
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(read(12 + 3 * 8), Ok(4));
+    let short = read(12 + 3 * 8 - 1);
+    assert!(
+        short.as_ref().is_err_and(|error| error.contains("budget")),
+        "{short:?}"
+    );
+}

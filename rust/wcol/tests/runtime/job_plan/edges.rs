@@ -112,19 +112,18 @@ fn many_reducers_carry_their_widest_group() {
 /// One row group of a PLAIN string column `s`.
 fn strings_fixture(values: &[&[u8]]) -> Vec<u8> {
     use compact_parquet_thrift::encode::{
-        scratch_len, write_file, ChunkPlace, Column, ColumnValues, UNCOMPRESSED,
+        scratch_len, write_file, ChunkPlace, Codec, Column, ColumnValues,
     };
     let bytes: usize = values.iter().map(|value| value.len() + 4).sum();
     let column = Column {
         name: "s",
         rows: values.len(),
-        codec: UNCOMPRESSED,
+        codec: Codec::Uncompressed,
         present: None,
         values: ColumnValues::Bytes(values),
     };
     let mut places = [ChunkPlace::default()];
     let mut scratch = vec![0u8; scratch_len(values.len(), bytes).unwrap()];
-    let mut table = vec![0u32; 256];
     let mut file = vec![0u8; 2 * bytes + (1 << 20)];
     let n = write_file(
         &mut file,
@@ -132,7 +131,6 @@ fn strings_fixture(values: &[&[u8]]) -> Vec<u8> {
         std::slice::from_ref(&column),
         &mut places,
         &mut scratch,
-        &mut table,
     )
     .unwrap();
     file.truncate(n);
@@ -217,8 +215,8 @@ fn a_group_key_a_frame_holds_arrives_whole_and_a_longer_one_fails() {
 /// its levels alone, with no bit width before its ids, as DuckDB reads it too.
 fn text_groups_fixture(groups: &[Option<[&[u8]; 2]>]) -> Vec<u8> {
     use compact_parquet_thrift::encode::{
-        write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues,
-        RowGroupFooter, UNCOMPRESSED,
+        write_footer, write_magic, write_row_group, ChunkPlace, Codec, Column, ColumnValues,
+        RowGroupFooter,
     };
     let columns: Vec<Column<'_>> = groups
         .iter()
@@ -230,27 +228,20 @@ fn text_groups_fixture(groups: &[Option<[&[u8]; 2]>]) -> Vec<u8> {
             Column {
                 name: "s",
                 rows: 2,
-                codec: UNCOMPRESSED,
+                codec: Codec::Uncompressed,
                 present: Some(present),
                 values: ColumnValues::DictBytes { dictionary, ids },
             }
         })
         .collect();
     let mut file = vec![0u8; 1 << 16];
-    let (mut scratch, mut table) = (vec![0u8; 1 << 12], vec![0u32; 256]);
+    let mut scratch = vec![0u8; 1 << 12];
     let mut places = vec![[ChunkPlace::default()]; groups.len()];
     let mut at = write_magic(&mut file).unwrap();
     for (column, [place]) in columns.iter().zip(&mut places) {
         let columns = std::slice::from_ref(column);
         let out = &mut file[at..];
-        let n = write_row_group(
-            out,
-            2,
-            columns,
-            std::slice::from_mut(place),
-            &mut scratch,
-            &mut table,
-        );
+        let n = write_row_group(out, 2, columns, std::slice::from_mut(place), &mut scratch);
         place.offset += at as u64;
         place.data_page_offset += at as u64;
         place.dictionary_page_offset = place.dictionary_page_offset.map(|o| o + at as u64);

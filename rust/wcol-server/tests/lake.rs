@@ -12,9 +12,10 @@ use warehouse::{client, expected, table, warehouse};
 use warehouse::{Served, TOKEN};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_data::stop::Until;
-use wcol_plan::plan::job::{Dialect, Sql};
-use wcol_server::engine::{Engine, Limits};
-use wcol_server::tables::{Table, Version};
+use wcol_plan::plan::job::{Dialect, JobTime, Sql};
+use wcol_server::query::{Limits, Opened};
+use wcol_tables::engine::Engine;
+use wcol_tables::tables::{Table, Version};
 
 const BUDGET: u64 = 1 << 30;
 
@@ -30,9 +31,8 @@ fn answer_on(lake: &Engine, tables: &[Table], sql: Sql, workers: usize) -> WcolR
         .iter()
         .map(|table| lake.locate(table, None, &Until::Never)))
     .collect::<WcolResult<Vec<_>>>()?;
-    let answer = lake
-        .plan(&tables, sql, limits, &Until::Never)?
-        .run(workers)??;
+    let query = Opened::new(lake, &tables, sql, limits, &Until::Never)?;
+    let answer = query.plan()?.run(workers, &Until::Never)??;
     Ok(serde_json::from_str(&answer.json).unwrap())
 }
 
@@ -134,6 +134,22 @@ fn reads_only_files_the_filter_may_pass() {
     }
 }
 
+/// A table of three days, from 1 March 2026: the day that its files are picked by is the day that its
+/// rows are, whatever the clock says by then.
+#[test]
+fn files_and_rows_are_picked_by_one_reading_of_the_clock() {
+    let served = Arc::new(warehouse());
+    for (day, count) in [(20_513, 300), (20_515, 100), (20_516, 0)] {
+        let sql = Sql {
+            now: JobTime::of_micros(day * 86_400_000_000),
+            ..Sql::from("SELECT COUNT(*) FROM t WHERE at >= CURRENT_DATE")
+        };
+        let lake = client(&served, TOKEN);
+        let answer = answer_on(&lake, &[table("t", "visits")], sql, 2).unwrap();
+        assert_eq!(answer["rows"], json!([[count]]), "{day}");
+    }
+}
+
 /// Once connected, a query on data that nobody has read opens no connection.
 #[test]
 fn a_query_finds_its_connections_open() {
@@ -147,7 +163,7 @@ fn a_query_finds_its_connections_open() {
     let Version::Snapshot(snapshot) = engine.locate(&events, None, &Until::Never).unwrap() else {
         panic!("an Iceberg table of files");
     };
-    engine.remote.as_ref().unwrap().connect(&snapshot).unwrap();
+    engine.lake().unwrap().connect(&snapshot).unwrap();
     let open = served.connections.load(Ordering::Relaxed);
     assert!(open > 64, "{open}");
     rows_on(&engine, &[events], "SELECT * FROM t", 4).unwrap();
@@ -163,13 +179,13 @@ fn a_second_query_asks_s3_for_nothing() {
     let lake = engine.lake().unwrap();
     let sql = "SELECT COUNT(*), SUM(id) FROM t WHERE id > (SELECT AVG(id) FROM t)";
     let first = rows_on(&engine, &[table("t", "trimmed")], sql, 4).unwrap();
-    let asked = lake.s3.usage().requests;
+    let asked = lake.s3().usage().requests;
     assert!(asked > 0);
     assert_eq!(
         rows_on(&engine, &[table("t", "trimmed")], sql, 4).unwrap(),
         first
     );
-    assert_eq!(lake.s3.usage().requests, asked);
+    assert_eq!(lake.s3().usage().requests, asked);
     assert!(engine.remote.as_ref().unwrap().blocks.usage().hits > 0);
 
     let count =

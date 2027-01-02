@@ -7,7 +7,7 @@ the crate has no `unsafe`, no dependencies and no `std`.
 
 ```toml
 [dependencies]
-wcol-snappy = "0.3"
+wcol-snappy = "0.4"
 ```
 
 - **`compress`** makes a block of bytes, with a table of yours to work in. `max_compressed_len` says
@@ -57,8 +57,7 @@ assert_eq!(&out, text);
   bound it before you allocate as much. No sound block decompresses to more than 64 bytes for
   every 3 of its own.
 
-It is part of [WCOL](https://wcol.dev), a SQL query engine, whose Parquet reader decompresses with
-it.
+It is part of [WCOL](https://wcol.dev), a SQL query engine, whose Parquet reader and writer use it.
 
 ## Tests
 

@@ -14,13 +14,12 @@ wcol = { path = "../wcol", default-features = false, features = ["iceberg", "rem
 wcol-athena = { path = "../wcol-athena" }
 wcol-cache = { path = "../wcol-cache" }
 wcol-data = { path = "../wcol-data" }
-wcol-exec = { path = "../wcol-exec" }
 wcol-host = { path = "../wcol-host" }
 wcol-http = { path = "../wcol-http" }
 wcol-lake = { path = "../wcol-lake" }
-wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-remote = { path = "../wcol-remote" }
 wcol-request = { path = "../wcol-request" }
+wcol-tables = { path = "../wcol-tables", features = ["iceberg"] }
 wcol-plan = { path = "../wcol-plan", features = ["trino", "iceberg"] }
 mimalloc = "3.7.3"
 serde_json = { version = "1", features = ["raw_value"] }

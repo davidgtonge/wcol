@@ -15,7 +15,9 @@ export async function reads(signal: AbortSignal): Promise<number> {
   const given = { params: [1, 2n, 'x', null, true, new Date()] } as const;
   for await (const row of connect(tables).query('SELECT ?', given)) if (row.x) return 1;
   query(tables, 'SELECT $a', { params: { a: 1 } });
-  connect({ hits: 's3://bucket/a.parquet' }, { remote: true, threads: 2 });
+  connect({ hits: 's3://bucket/a.parquet' }, { remote: true, threads: 2, concurrency: 4 });
+  // @ts-expect-error: it is a connection's.
+  query(tables, 'SELECT 1', { concurrency: 4 });
   // @ts-expect-error: a list is not a value.
   query(tables, 'SELECT ?', { params: [[1]] });
 
@@ -24,6 +26,7 @@ export async function reads(signal: AbortSignal): Promise<number> {
 
   let total = Number(sum);
   for await (const batch of query({ hits: 'a.parquet' }, 'SELECT 1').columns()) total += added(batch);
+  for await (const piece of query(tables, 'SELECT 1').arrow()) total += piece.byteLength;
   return total;
 }
 

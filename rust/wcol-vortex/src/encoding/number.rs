@@ -202,6 +202,12 @@ pub(crate) fn numbers<'a, T: Value>(
             out.gather(&values, &rows, None)?;
         }
         Encoding::Dict => {
+            // Each step of a search decodes one number, and of a dictionary would decode every
+            // entry. A writer searches run ends and patch indices, which ascend and repeat
+            // nothing.
+            if decoder.searching() {
+                return Err(refused("a dictionary within a search"));
+            }
             let metadata = Message(node.metadata);
             let len = usize_of(metadata.uint(1)?)?;
             let codes_ptype = PType::from_code(metadata.uint(2)?)?;

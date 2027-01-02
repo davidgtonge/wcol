@@ -38,10 +38,11 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-adbc": ["wcol", "wcol-arrow", "wcol-data", "wcol-plan"],
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
-  "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
+  "wcol-nodejs": ["wcol", "wcol-arrow", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
   "wcol-python": ["wcol", "wcol-arrow", "wcol-data", "wcol-host"],
   "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host", "wcol-http"],
-  "wcol-server": ["wcol", "wcol-athena", "wcol-cache", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote", "wcol-request"],
+  "wcol-tables": ["wcol", "wcol-cache", "wcol-data", "wcol-exec", "wcol-host", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-server": ["wcol", "wcol-athena", "wcol-cache", "wcol-data", "wcol-host", "wcol-http", "wcol-lake", "wcol-plan", "wcol-remote", "wcol-request", "wcol-tables"],
 };
 
 /** The modules of `wcol-aggregate` that compute, on buffers alone (its AGENTS.md). */

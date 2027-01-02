@@ -95,6 +95,9 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   for two groupings that spill and a sort of text. The server is outside the container, and nothing
   reads its counters. How many requests and bytes a query takes is held by
   `rust/wcol/tests/runtime/remote.rs`, which the `rust` job runs, and the Windows one.
+- **The command's size.** The `wcol` command for x86-64 may be 8,900,000 bytes, about 3% over
+  what it is. Raise the limit in `native.yml` in the PR that needs it, and say there what the bytes
+  are for.
 - **What fails.** Any answer that differs, any refusal (every ClickBench query is supported), a
   failed run or a crash. Each configuration runs as a step of its own, after the last even when
   that fails, so one run shows them all.
@@ -127,13 +130,13 @@ The `@wcol/node` npm package (`nodejs/`) and its add-on for each platform. `add-
 Linux against glibc 2.28, the oldest that Node.js 22 runs on, and keeps them as artifacts. Then
 its tests run (`npm run test:nodejs` on your machine):
 
-- every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows and in
-  typed arrays, each value against the `wcol` command's JSON;
+- every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows, in
+  typed arrays and as Arrow that `apache-arrow` reads, each value against the `wcol` command's JSON;
 - what a query holds: its threads, files and memory when it is unread, read slowly, left early,
   aborted, or forgotten;
 - files in S3 and at URLs, from a server that the tests start themselves;
-- a connection's queue, and files that change under it. The example server gets ClickBench's 43
-  queries at once, and no two may run at the same time.
+- a connection's queue, for one query at a time and for several, and files that change under it. The
+  example server gets ClickBench's 43 queries at once, and no two may run at the same time.
 
 On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in JavaScript each
 way, and `nodejs/test/connection-cost.js` what a connection saves a query. `install` runs the

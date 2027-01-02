@@ -10,7 +10,7 @@ for the `wcol` command.
 
 ```toml
 [dependencies]
-wcol-engine = { version = "0.3", default-features = false, features = ["zstd"] }
+wcol-engine = { version = "0.4", default-features = false, features = ["zstd"] }
 ```
 
 It needs Rust 1.94.
@@ -126,8 +126,8 @@ However you ask:
 
   Of an `ArrowError::ExternalError(why)`, `why.downcast_ref::<wcol::WcolError>()` is the error.
 
-Python has [a package](python.md) of its own, and a program that uses DataFusion
-[a crate](datafusion.md).
+Python has [a package](python.md) of its own, a program that uses DataFusion [a crate](datafusion.md),
+and Node.js [a package](../nodejs/README.md#as-arrow) that gives an answer as Arrow's IPC stream.
 
 ## Query your own record batches
 

@@ -36,10 +36,10 @@ crc32fast = { version = "1.5", optional = true }
 # context, which never allocates, and a stable output buffer, which needs no window. No legacy
 # formats: a static context cannot decode them.
 zstd-sys = { version = "2.2", default-features = false, features = ["experimental"], optional = true }
-# Page headers and the footer: an allocation-free Thrift Compact reader.
-compact-parquet-thrift = "0.4.4"
+# Page headers and the footer: an allocation-free Thrift Compact reader. And the encoder of pages.
+compact-parquet-thrift = "0.5.0"
 wcol-predicate = { path = "../wcol-predicate" }
-# Snappy pages.
+# Snappy pages, read and written.
 wcol-snappy = { path = "../wcol-snappy" }
 # Hashes the byte arrays of a dictionary the encoder builds.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

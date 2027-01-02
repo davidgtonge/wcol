@@ -626,7 +626,8 @@ fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
 
 /// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..} | {"iceberg":..}]}` for the host, in
 /// the tables' order: where a catalog names a table, its data files are the sources there.
-pub(crate) fn job_sources_json(request: &JobRequest) -> WcolResult<String> {
+pub(crate) fn job_sources_json(job: &Job) -> WcolResult<String> {
+    let request = &job.request;
     let kind = match request {
         JobRequest::Json { .. } => "json",
         JobRequest::Parquet { .. } => "parquet",
@@ -671,8 +672,8 @@ pub(crate) fn job_sources_json(request: &JobRequest) -> WcolResult<String> {
             "table": name.table,
         });
     }
-    if let Some(key) = request.idempotency_key() {
-        value["idempotencyKey"] = serde_json::Value::from(key);
+    if let Some(key) = &job.idempotency_key {
+        value["idempotencyKey"] = serde_json::Value::from(key.as_str());
     }
     Ok(value.to_string())
 }
@@ -690,7 +691,7 @@ pub struct PlanRequest {
     pub statistics: Vec<Option<Arc<ParquetMetadataCatalog>>>,
     /// The job's Iceberg tables, in the order it names them: their data files are among those
     /// objects, where the job names the table.
-    pub iceberg: Vec<IcebergTable>,
+    pub iceberg: Vec<Arc<IcebergTable>>,
     /// The Iceberg table the job appends to, if it does.
     pub append: Option<AppendTarget>,
     /// The planned bytes a scan is worth, in place of the planner's own.

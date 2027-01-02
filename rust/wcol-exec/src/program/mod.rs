@@ -12,7 +12,9 @@ pub mod native;
 pub mod result_columns;
 pub mod row_id;
 pub mod stream_program;
+mod tagged;
 pub mod types;
 
 pub use cursor::Cursor;
+pub(crate) use tagged::tagged;
 pub use types::{ClaimUnit, NodeId};

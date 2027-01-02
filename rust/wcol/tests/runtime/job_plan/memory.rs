@@ -334,13 +334,13 @@ fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
 /// ask for no more than half a floor where two scans fit, which is what `Pool::left_by` allows for.
 #[test]
 fn a_larger_budget_refuses_no_export_that_ran() {
-    use compact_parquet_thrift::encode::{Column, ColumnValues, SNAPPY};
+    use compact_parquet_thrift::encode::{Column, ColumnValues};
     let text = [b'x'; 3 << 10];
     let texts = [text.as_slice(); 1024];
     let column = Column {
         name: "s",
         rows: texts.len(),
-        codec: SNAPPY,
+        codec: crate::snappy::CODEC,
         present: None,
         values: ColumnValues::Bytes(&texts),
     };
@@ -693,14 +693,14 @@ fn run_native_reads_long_spill_runs_back() {
 /// `i64`s, `3i` each, its page `8 * rows` bytes, and each entry's id once, shuffled.
 fn dictionary_fixture(rows: usize) -> Vec<u8> {
     use compact_parquet_thrift::encode::{
-        scratch_len, write_file, ChunkPlace, Column, ColumnValues, UNCOMPRESSED,
+        scratch_len, write_file, ChunkPlace, Codec, Column, ColumnValues,
     };
     let dictionary: Vec<i64> = (0..rows as i64).map(|i| 3 * i).collect();
     let ids: Vec<u32> = (0..rows).map(|i| ((i * 7_919) % rows) as u32).collect();
     let column = Column {
         name: "v",
         rows,
-        codec: UNCOMPRESSED,
+        codec: Codec::Uncompressed,
         present: None,
         values: ColumnValues::DictI64 {
             dictionary: &dictionary,
@@ -709,7 +709,6 @@ fn dictionary_fixture(rows: usize) -> Vec<u8> {
     };
     let mut places = [ChunkPlace::default()];
     let mut scratch = vec![0u8; scratch_len(rows, rows * 8).unwrap()];
-    let mut table = vec![0u32; 256];
     let mut file = vec![0u8; rows * 16 + (1 << 20)];
     let n = write_file(
         &mut file,
@@ -717,7 +716,6 @@ fn dictionary_fixture(rows: usize) -> Vec<u8> {
         std::slice::from_ref(&column),
         &mut places,
         &mut scratch,
-        &mut table,
     )
     .unwrap();
     file.truncate(n);

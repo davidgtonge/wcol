@@ -31,6 +31,8 @@ pub enum Js {
     Text(String),
     /// An `ArrayBuffer` over these numbers where they are.
     Numbers(Numbers),
+    /// An array.
+    List(Vec<Js>),
     /// What JavaScript can only give back ([`Call::held`]), dropped once it is garbage.
     Held(Box<dyn Any + Send>),
 }
@@ -302,9 +304,15 @@ unsafe extern "C" fn deliver(
 /// `call`'s result, `what` of which it writes to where it is told.
 fn given<T>(what: &str, call: impl FnOnce(*mut T) -> sys::napi_status) -> Result<T, String> {
     let mut result = MaybeUninit::uninit();
-    match call(result.as_mut_ptr()) {
-        // SAFETY: Node-API writes the result of a call that it says is done.
-        sys::Status::napi_ok => Ok(unsafe { result.assume_init() }),
+    done(what, call(result.as_mut_ptr()))?;
+    // SAFETY: Node-API writes the result of a call that it says is done.
+    Ok(unsafe { result.assume_init() })
+}
+
+/// Whether a call that was to give `what` did, by its `status`.
+fn done(what: &str, status: sys::napi_status) -> Result<(), String> {
+    match status {
+        sys::Status::napi_ok => Ok(()),
         status => Err(format!("Node-API did not give {what}: status {status}")),
     }
 }
@@ -319,6 +327,7 @@ unsafe fn js(env: napi_env, value: Js) -> Result<napi_value, String> {
             Js::Number(value) => given("a number", |to| sys::napi_create_double(env, value, to)),
             Js::Text(value) => text(env, value),
             Js::Numbers(values) => numbers(env, values),
+            Js::List(values) => list(env, values),
             Js::Held(held) => external(env, held),
         }
     }
@@ -354,6 +363,26 @@ unsafe fn numbers(env: napi_env, values: Numbers) -> Result<napi_value, String> 
             sys::napi_create_external_arraybuffer(env, at, bytes, Some(free), values.cast(), to)
         })
         .inspect_err(|_| drop(Box::from_raw(values)))
+    }
+}
+
+/// # Safety
+/// As [`js`].
+unsafe fn list(env: napi_env, values: Vec<Js>) -> Result<napi_value, String> {
+    // SAFETY: the caller's.
+    unsafe {
+        let length = values.len();
+        let array = given("an array", |to| {
+            sys::napi_create_array_with_length(env, length, to)
+        })?;
+        for (at, value) in (0..).zip(values) {
+            let value = js(env, value)?;
+            done(
+                "an array's value",
+                sys::napi_set_element(env, array, at, value),
+            )?;
+        }
+        Ok(array)
     }
 }
 

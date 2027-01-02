@@ -321,13 +321,13 @@ fn files_written_before_a_column_was_added_read_it_as_null() {
 
 /// Row groups of an INT32 `x`, each its values and whether its footer has their statistics.
 fn numbers_file(groups: &[(&[i32], Stats)]) -> Vec<u8> {
-    use compact_parquet_thrift::encode::{Column, ColumnValues, UNCOMPRESSED};
+    use compact_parquet_thrift::encode::{Codec, Column, ColumnValues};
     let columns: Vec<_> = (groups.iter())
         .map(|(values, _)| {
             [Column {
                 name: "x",
                 rows: values.len(),
-                codec: UNCOMPRESSED,
+                codec: Codec::Uncompressed,
                 present: None,
                 values: ColumnValues::I32(values),
             }]

@@ -449,7 +449,8 @@ dependencies = [
 [[package]]
 name = "compact-parquet-thrift"
 version = "0.5.0"
-source = "git+https://github.com/davidgtonge/compact-parquet-thrift?rev=9f24e9ad8523cf11c1659f37d5db826c4039fd28#9f24e9ad8523cf11c1659f37d5db826c4039fd28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8dd81d7bd5852de688b3d03088ffcac7708fd071db1b275bcc6b93e8c78f2b04"
 
 [[package]]
 name = "const-random"

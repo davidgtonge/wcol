@@ -222,6 +222,8 @@ fn changed_rows<T: PartialEq>(
 
 /// The bytes row `r`'s value of a text part, held by `column`, adds to its canonical key: none
 /// for NULL. A column of another type adds none, and [`write_keys`] refuses it.
+// Always inlined: a call for each run took 1% more instructions of a GROUP BY of a long text.
+#[inline(always)]
 pub(super) fn text_len(column: &WcolColumn<'_>, r: usize) -> usize {
     match *column {
         WcolColumn::Utf8 {

@@ -104,13 +104,35 @@ const WASM_FEATURES = [
   "--enable-sign-ext",
 ];
 
+/** The stack each module has had from the start: Rust's default. */
+const STACK_BYTES = 1 << 20;
+/**
+ * `--low-memory-unused` lets wasm-opt move a constant added to an address into the offset of the
+ * load or store, where the sum may not wrap. It takes it that no address under this is used
+ * (Binaryen's own number), so that one which a module does use cannot have wrapped.
+ */
+const LOW_MEMORY = 1024;
+/** The linker's symbol for where static data starts: it puts the stack under that, and nothing else. */
+const DATA_START = "__global_base";
+
+/** Fail unless the module linked at `file` has its data, and all of its stack, past `LOW_MEMORY`. */
+function checkLowMemory(file) {
+  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(file)));
+  const start = exports[DATA_START]?.value;
+  if (start >= LOW_MEMORY + STACK_BYTES) return;
+  console.error(`${which} wasm has its data from ${start}, which leaves no stack of ${STACK_BYTES} bytes past ${LOW_MEMORY}`);
+  process.exit(1);
+}
+
 /**
  * Take `zstd-sys`'s C library out of the module's exports, and with it what nothing calls: its
  * `qsort`, about 35 KB, is for building dictionaries. rustc exports all of it, as each function
- * is `#[no_mangle]`, but no host reads one. libzstd's own calls keep the rest.
+ * is `#[no_mangle]`, but no host reads one. libzstd's own calls keep the rest. `DATA_START` goes
+ * too, as only `checkLowMemory` reads it.
  */
 function dropZstdExports(from, to) {
-  const kept = wasmExportNames(fs.readFileSync(from)).filter((name) => !name.startsWith(ZSTD_LIBC));
+  const names = wasmExportNames(fs.readFileSync(from));
+  const kept = names.filter((name) => !name.startsWith(ZSTD_LIBC) && name !== DATA_START);
   const graph = `${to}.exports.json`;
   fs.writeFileSync(graph, JSON.stringify([
     { name: "host", root: true, reaches: kept },
@@ -131,15 +153,19 @@ execFileSync("cargo", cargo, {
     ...process.env,
     ...wasmC(),
     CFLAGS_wasm32_unknown_unknown: ZSTD_CFLAGS,
-    RUSTFLAGS: '-C panic=abort -C target-feature=+simd128',
+    RUSTFLAGS: [
+      "-C panic=abort -C target-feature=+simd128",
+      `-C link-arg=--export=${DATA_START} -C link-arg=-zstack-size=${LOW_MEMORY + STACK_BYTES}`,
+    ].join(" "),
   },
 });
 // The result takes the place of cargo's own.
 const optTemp = `${built}.opt`;
+checkLowMemory(built);
 dropZstdExports(built, optTemp);
 execFileSync(
   "wasm-opt",
-  ["-O3", "--strip-debug", "--strip-producers", ...WASM_FEATURES, optTemp, "-o", optTemp],
+  ["-O3", "--low-memory-unused", "--strip-debug", "--strip-producers", ...WASM_FEATURES, optTemp, "-o", optTemp],
   { stdio: "inherit" },
 );
 fs.renameSync(optTemp, built);

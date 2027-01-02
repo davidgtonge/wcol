@@ -1,7 +1,7 @@
 use super::*;
 use crate::plan::logical::{Aggregate, Having};
 use crate::plan::sql_parser::{parse_query, CastKind};
-use wcol_aggregate::CountBound;
+use wcol_aggregate::Bound;
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::compute::MathFn;
@@ -361,10 +361,11 @@ fn a_group_by_names_a_select_alias_no_column_has() {
     assert!(plan(shadowed).is_err());
 }
 
-/// A HAVING that bounds one count runs on the reducers ([`CountBound`]); any other keeps a
-/// group by a truth computed once its values are final.
+/// A HAVING that bounds one count or whole-number sum runs on the reducers ([`Bound`]); any other
+/// keeps a group by a truth computed once its values are final. A sum's bound leaves out 0, which
+/// a group of NULLs holds.
 #[test]
-fn having_bounds_one_count() {
+fn having_bounds_one_count_or_sum() {
     let having = |sql: &str| {
         let plan = plan(sql)?;
         let agg = plan
@@ -377,17 +378,19 @@ fn having_bounds_one_count() {
         format!("SELECT CounterID, COUNT(*) FROM hits GROUP BY CounterID HAVING {having}")
     };
     let bound = |aggregate, min, max| {
-        Having::Count(CountBound {
+        Having::Bound(Bound {
             aggregate,
             min,
             max,
         })
     };
     let cases = [
-        ("COUNT(*) > 100000", bound(0, 100_001, u64::MAX)),
+        ("COUNT(*) > 100000", bound(0, 100_001, i128::MAX)),
         ("5 < COUNT(*) AND COUNT(*) <= 10", bound(0, 6, 10)),
         ("COUNT(*) = 7 AND COUNT(*) >= -3", bound(0, 7, 7)),
-        ("COUNT(*) < 0", bound(0, 1, 0)),
+        ("COUNT(*) < 0", bound(0, i128::MIN, -1)),
+        ("COUNT(*) > 1.5", bound(0, 2, i128::MAX)),
+        ("COUNT(*) = 1.5", bound(0, 1, 0)),
     ];
     for (condition, expect) in cases {
         assert_eq!(having(&q(condition)), Ok((expect, 1)), "{condition}");
@@ -395,12 +398,25 @@ fn having_bounds_one_count() {
     // A count the SELECT list lacks is aggregated for HAVING alone.
     let sql = "SELECT CounterID, SUM(Income) FROM hits GROUP BY CounterID \
                HAVING COUNT(Income) >= 2";
-    assert_eq!(having(sql), Ok((bound(1, 2, u64::MAX), 2)));
+    assert_eq!(having(sql), Ok((bound(1, 2, i128::MAX), 2)));
+    let sums = [
+        ("SUM(Income) > 1", bound(1, 2, i128::MAX)),
+        ("SUM(Income) >= 1.5", bound(1, 2, i128::MAX)),
+        ("SUM(Income) < 0", bound(1, i128::MIN, -1)),
+        ("SUM(Income) < 10 AND SUM(Income) >= 3", bound(1, 3, 9)),
+    ];
+    for (condition, expect) in sums {
+        assert_eq!(having(&q(condition)), Ok((expect, 2)), "{condition}");
+    }
     for condition in [
-        "SUM(Income) > 1",
+        "SUM(Income) >= 0",
+        "SUM(Income) < 10",
+        "SUM(Income + 1) > 1",
+        "AVG(Income) > 1",
+        "MIN(Income) > 1",
+        "SUM(Income) > 1 AND COUNT(*) > 1",
         "COUNT(*) <> 3",
         "COUNT(*) > 1 AND COUNT(Income) > 1",
-        "COUNT(*) > 1.5",
         "COUNT(DISTINCT Income) > 1",
         "COUNT(*) > 10 OR COUNT(*) = 1",
     ] {
@@ -412,17 +428,17 @@ fn having_bounds_one_count() {
     let sql = "SELECT CounterID, COUNT(DISTINCT Income) FROM hits GROUP BY CounterID \
                HAVING COUNT(*) > 1";
     let pairs = plan(sql).unwrap().aggregate().unwrap().clone();
-    let of = CountBound {
+    let of = Bound {
         aggregate: 1,
         min: 2,
-        max: u64::MAX,
+        max: i128::MAX,
     };
-    let beside = Having::CountOfPairs {
+    let beside = Having::BoundOfPairs {
         bound: of,
         truth: 0,
     };
     assert_eq!(pairs.having, beside);
-    assert_eq!(pairs.folded().having, Having::Count(of));
+    assert_eq!(pairs.folded().having, Having::Bound(of));
     let refused = [
         q("COUNT(*) IN (1, 2)"),
         q("MIN(URL) > 1"),
@@ -1047,7 +1063,9 @@ fn a_groups_whole_numbers_are_compared_with_a_decimal_by_its_digits() {
         ("SUM(Income) = 1.5", compared(CmpOp::NotEq, sum)),
         ("SUM(Income) <> 1.5", compared(CmpOp::Eq, sum)),
     ] {
-        assert_eq!(computed(having), want, "{having}");
+        // Of a comparison alone HAVING may be a bound, which computes nothing.
+        let computed = computed(&format!("{having} OR COUNT(*) < 0"));
+        assert_eq!(computed[..1], want, "{having}");
     }
     let null_if = "NULLIF(SUM(Income), 9007199254740993.0) = 1";
     assert_eq!(computed(null_if)[..1], value(ValueOp::NullIf, digits));

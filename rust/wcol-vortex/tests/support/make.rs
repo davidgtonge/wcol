@@ -148,7 +148,8 @@ pub const FSST: u16 = 5;
 pub const ONPAIR: u16 = 6;
 pub const FIELDS: u16 = 7;
 pub const BOOL: u16 = 8;
-const ARRAYS: [&str; 9] = [
+pub const FRAME: u16 = 9;
+const ARRAYS: [&str; 10] = [
     "vortex.primitive",
     "vortex.varbin",
     "vortex.dict",
@@ -158,6 +159,7 @@ const ARRAYS: [&str; 9] = [
     "vortex.onpair",
     "vortex.struct",
     "vortex.bool",
+    "fastlanes.for",
 ];
 /// And the layouts'.
 pub const STRUCT: u16 = 0;
@@ -233,7 +235,15 @@ pub fn nullable_utf8() -> Fb {
 }
 
 pub fn u8_type() -> Fb {
-    let of = Fb::Table(vec![(0, Fb::U8(0))]);
+    number_type(0)
+}
+
+pub fn i8_type() -> Fb {
+    number_type(4)
+}
+
+fn number_type(of: u8) -> Fb {
+    let of = Fb::Table(vec![(0, Fb::U8(of))]);
     Fb::Table(vec![(0, Fb::U8(3)), (1, of)])
 }
 

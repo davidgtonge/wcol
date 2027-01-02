@@ -175,7 +175,7 @@ pub(crate) fn text<'a>(
         Encoding::VarBin => var_bin(decoder, node, shape, range, keep, out),
         Encoding::VarBinView => views(decoder, node, shape, range, keep, out),
         Encoding::Fsst => fsst(decoder, node, shape, range, keep, out),
-        Encoding::OnPair => on_pair(decoder, node, shape, range, keep, out),
+        Encoding::OnPair => on_pair(decoder, node, shape, range, keep, out, cache),
         Encoding::Constant => {
             let value = match decoder.scalar(decoder.buffer(node, 0)?)? {
                 Scalar::Bytes(bytes) => Some(bytes),
@@ -206,7 +206,10 @@ pub(crate) fn text<'a>(
             )
         }
         Encoding::RunEnd => {
-            let (runs, rows) = decoder.runs(node, range)?;
+            let (runs, lengths) = decoder.runs(node, range)?;
+            let rows = lengths.iter().enumerate();
+            let rows = rows.flat_map(|(run, &rows)| std::iter::repeat_n(run as u32, rows));
+            let rows: Vec<u32> = rows.collect();
             let len = usize_of(Message(node.metadata).uint(2)?)?;
             let mut values = Text::default();
             let child = decoder.child(node, 1)?;
@@ -468,6 +471,36 @@ fn fsst<'a>(
     Ok(())
 }
 
+/// What a token is copied as, if it is no longer: the most that the writer's are.
+const TOKEN: usize = 16;
+
+/// The tokens of an OnPair array as texts, with [`TOKEN`] bytes held from the start of each on.
+fn tokens<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
+    ptype: PType,
+    count: usize,
+) -> WcolResult<Text> {
+    let held = decoder.buffer(node, 0)?;
+    let taken = held.len().saturating_add(TOKEN).saturating_add(5 * count);
+    decoder.room.take(taken, "text")?;
+    let places = decoder.indices(decoder.child(node, 0)?, ptype, count + 1, 0..count + 1)?;
+    if places.windows(2).any(|pair| pair[0] > pair[1])
+        || places.last().is_some_and(|&end| end > held.len() as u64)
+    {
+        return Err(damaged("tokens past their buffer"));
+    }
+    let place = |place| u32::try_from(place).map_err(|_| refused("more than 4 GiB of tokens"));
+    let mut bytes = Vec::with_capacity(held.len() + TOKEN);
+    bytes.extend_from_slice(held);
+    bytes.resize(held.len() + TOKEN, 0);
+    Ok(Text {
+        offsets: places.into_iter().map(place).collect::<WcolResult<_>>()?,
+        bytes,
+        present: vec![1; count],
+    })
+}
+
 fn on_pair<'a>(
     decoder: Decoder<'a>,
     node: Node<'a>,
@@ -475,27 +508,40 @@ fn on_pair<'a>(
     range: Range<usize>,
     keep: Keep<'_>,
     out: &mut Text,
+    cache: &mut Cache<Text>,
 ) -> WcolResult<()> {
-    let tokens = decoder.buffer(node, 0)?;
     let metadata = Message(node.metadata);
     let ptype = |number| PType::from_code(metadata.uint(number)?);
     // A token's number is 16 bits.
-    let dictionary = usize_of(metadata.uint(3)?)?;
-    if dictionary > 1 << 16 {
+    let count = usize_of(metadata.uint(3)?)?;
+    if count > 1 << 16 {
         return Err(damaged("too many tokens"));
     }
-    let places = decoder.indices(
-        decoder.child(node, 0)?,
-        ptype(5)?,
-        dictionary + 1,
-        0..dictionary + 1,
-    )?;
-    if places.windows(2).any(|pair| pair[0] > pair[1])
-        || places.last().is_some_and(|&end| end > tokens.len() as u64)
-    {
-        return Err(damaged("tokens past their buffer"));
+    let tokens = match cache.remove(&node.key()) {
+        Some(tokens) => tokens,
+        None => tokens(decoder, node, ptype(5)?, count)?,
+    };
+    let whole = range.len() == shape.len;
+    on_pair_rows(decoder, node, shape, range, keep, &tokens, out)?;
+    if whole {
+        decoder.room.give(tokens.bytes.len() + 5 * count);
+    } else {
+        cache.insert(node.key(), tokens);
     }
+    Ok(())
+}
 
+fn on_pair_rows<'a>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
+    shape: Shape,
+    range: Range<usize>,
+    keep: Keep<'_>,
+    tokens: &Text,
+    out: &mut Text,
+) -> WcolResult<()> {
+    let metadata = Message(node.metadata);
+    let ptype = |number| PType::from_code(metadata.uint(number)?);
     let offsets = code_offsets(decoder, node, 2, ptype(7)?, shape, range.clone())?;
     let mut lengths = super::Out::<u64>::default();
     let of = Shape {
@@ -512,7 +558,6 @@ fn on_pair<'a>(
         &mut Cache::new(),
     )?;
     let valid = decoder.validity(node, 4, shape, range)?;
-    out.reserve(total(&lengths.values, keep), decoder.room)?;
 
     let count = usize_of(metadata.uint(4)?)?;
     let codes_ptype = ptype(6)?;
@@ -524,11 +569,19 @@ fn on_pair<'a>(
         nullable: false,
     };
     let stream = decoder.child(node, 1)?;
+    // The rows' bytes, and what the last token's copy may write past them.
+    let text = total(&lengths.values, keep);
+    out.reserve(text, decoder.room)?;
+    let (mut at, rows) = (out.bytes.len(), out.present.len());
+    let most = at + usize_of(text)?;
+    if u32::try_from(most).is_err() {
+        return Err(refused("more than 4 GiB of text at once"));
+    }
+    out.bytes.resize(most + TOKEN, 0);
     let mut codes = super::Out::<u16>::default();
     for run in keep.runs(lengths.values.len(), CODES_GAP) {
-        for _ in out.present.len()..run.start {
-            out.push(None, decoder.room)?;
-        }
+        out.offsets.resize(rows + run.start + 1, at as u32);
+        out.present.resize(rows + run.start, 0);
         let (from, to) = (offsets[run.start], offsets[run.end]);
         // No token is empty, so rows have no more codes than bytes.
         if to > count as u64 || to - from > total(&lengths.values[run.clone()], Keep::ALL) {
@@ -548,35 +601,53 @@ fn on_pair<'a>(
             &mut Cache::new(),
         )?;
         for i in run {
-            if !keep.has(i) || valid.as_ref().is_some_and(|valid| valid[i] == 0) {
-                out.push(None, decoder.room)?;
-                continue;
-            }
-            let end = usize_of(lengths.values[i])
-                .ok()
-                .and_then(|len| out.bytes.len().checked_add(len))
-                .ok_or_else(|| damaged("a value too long"))?;
-            let row = (offsets[i] - from) as usize..(offsets[i + 1] - from) as usize;
-            for &code in &codes.values[row] {
-                let code = usize::from(code);
-                if code >= dictionary {
-                    return Err(damaged("a code past the tokens"));
-                }
-                out.bytes
-                    .extend_from_slice(&tokens[places[code] as usize..places[code + 1] as usize]);
-                if out.bytes.len() > end {
-                    break;
+            let present = keep.has(i) && valid.as_ref().is_none_or(|valid| valid[i] != 0);
+            if present {
+                // `text` counts each row kept, so its end is within the bytes.
+                let end = at + usize_of(lengths.values[i])?;
+                let row = (offsets[i] - from) as usize..(offsets[i + 1] - from) as usize;
+                at = join(
+                    &codes.values[row],
+                    tokens,
+                    &mut out.bytes[..end + TOKEN],
+                    at,
+                )?;
+                if at != end {
+                    return Err(damaged("a value of another length than said"));
                 }
             }
-            if out.bytes.len() != end {
-                return Err(damaged("a value of another length than said"));
-            }
-            out.end(true)?;
+            out.offsets.push(at as u32);
+            out.present.push(u8::from(present));
         }
         decoder.room.give(held);
     }
-    for _ in out.present.len()..lengths.values.len() {
-        out.push(None, decoder.room)?;
-    }
+    out.offsets
+        .resize(rows + lengths.values.len() + 1, at as u32);
+    out.present.resize(rows + lengths.values.len(), 0);
+    out.bytes.truncate(at);
     Ok(())
+}
+
+/// Writes the tokens of `codes` to `out` from `at` on, up to [`TOKEN`] bytes before its end, and
+/// returns where they end. A call to copy so few bytes takes longer than to copy them, so a token is
+/// copied as [`TOKEN`] bytes, of which the next overwrites those past its end.
+fn join(codes: &[u16], tokens: &Text, out: &mut [u8], mut at: usize) -> WcolResult<usize> {
+    let end = out.len() - TOKEN;
+    for &code in codes {
+        let code = usize::from(code);
+        let Some(&[from, to]) = tokens.offsets.get(code..code + 2) else {
+            return Err(damaged("a code past the tokens"));
+        };
+        let (from, len) = (from as usize, (to - from) as usize);
+        if len > end - at {
+            return Err(damaged("a value of another length than said"));
+        }
+        if len <= TOKEN {
+            out[at..at + TOKEN].copy_from_slice(&tokens.bytes[from..from + TOKEN]);
+        } else {
+            out[at..at + len].copy_from_slice(&tokens.bytes[from..from + len]);
+        }
+        at += len;
+    }
+    Ok(at)
 }

@@ -6,7 +6,7 @@ use std::ops::Range;
 use fastlanes::BitPacking;
 use wcol_data::error::WcolResult;
 
-use super::number::{out_from, patch, set_validity};
+use super::number::{append, out_from, patch, set_validity};
 use super::{usize_of, Cache, Decoder, Out, Shape, Value};
 use crate::damaged;
 use crate::proto::Message;
@@ -80,11 +80,7 @@ fn unpack<P: Packed, T: Value>(
         P::unpack_block(width, words, &mut block);
         let first = at * BLOCK;
         let of = held.start.max(first) - first..held.end.min(first + BLOCK) - first;
-        out.extend(
-            block[of]
-                .iter()
-                .map(|&value| T::from_bits(ptype.extend(value.into()))),
-        );
+        append(ptype, block[of].iter().map(|&value| value.into()), out);
     }
 }
 

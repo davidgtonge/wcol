@@ -233,9 +233,9 @@ impl<'a> Decoder<'a> {
         Ok(Some(out.values))
     }
 
-    /// The rows of `range` of a run-end array: its runs `first..end` that reach them, and each
-    /// row's run among those.
-    fn runs(self, node: Node<'a>, range: Range<usize>) -> WcolResult<(Range<usize>, Vec<u64>)> {
+    /// The rows of `range` of a run-end array: its runs `first..end` that reach them, and how many
+    /// of the rows each has.
+    fn runs(self, node: Node<'a>, range: Range<usize>) -> WcolResult<(Range<usize>, Vec<usize>)> {
         let metadata = Message(node.metadata);
         let ptype = PType::from_code(metadata.uint(1)?)?;
         let count = usize_of(metadata.uint(2)?)?;
@@ -255,14 +255,12 @@ impl<'a> Decoder<'a> {
             return Err(damaged("run ends out of order or short of the rows"));
         }
         let ends = self.indices(ends, ptype, count, first..last + 1)?;
-        let mut rows = Vec::with_capacity(range.len());
+        let mut rows = Vec::with_capacity(ends.len());
         let mut at = from;
-        for (run, end) in ends.into_iter().enumerate() {
-            let end = end.min(to);
-            while at < end {
-                rows.push(run as u64);
-                at += 1;
-            }
+        for end in ends {
+            let end = end.clamp(at, to);
+            rows.push((end - at) as usize);
+            at = end;
         }
         if at != to {
             return Err(damaged("run ends short of the rows"));

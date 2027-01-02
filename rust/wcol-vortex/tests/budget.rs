@@ -150,8 +150,10 @@ fn onpairs_codes_count_against_the_budget_while_they_are_held() {
         };
         batch_rows(&file, &run)
     };
-    assert_eq!(read(12 + 3 * 8), Ok(vec![4]));
-    assert_ne!(read(12 + 3 * 8 - 1), Ok(vec![4]));
+    // Two tokens of three bytes, each with an end and a presence, and what is copied past them.
+    let tokens = 3 + 2 * 5 + 16;
+    assert_eq!(read(tokens + 12 + 3 * 8), Ok(vec![4]));
+    assert_ne!(read(tokens + 12 + 3 * 8 - 1), Ok(vec![4]));
 }
 
 /// A file of the rows of [`texts`].

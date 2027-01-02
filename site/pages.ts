@@ -31,14 +31,28 @@ const FOOTER = `<footer class="site-footer"><a href="${GITHUB}">GitHub</a><a hre
 const NAV_HEAD = `<script src="/theme.js"></script>
 <link rel="stylesheet" href="/nav.css">`;
 
+const DESCRIPTION = "A SQL engine for Parquet, CSV and Iceberg, written in Rust. It runs natively, in the browser and on Cloudflare.";
+
+/** What a page says of itself to search engines, and to LinkedIn and others where its link is shared. They take the picture (preview.html) by its full address alone. */
+const about = (title: string) => `<title>${title}</title>
+<meta name="description" content="${DESCRIPTION}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="WCOL">
+<meta property="og:title" content="${title}">
+<meta property="og:description" content="${DESCRIPTION}">
+<meta property="og:image" content="https://wcol.dev/preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="627">
+<meta property="og:image:alt" content="ClickBench queries finished, of 43, in 256 MiB of memory: WCOL 43, DuckDB 24, ClickHouse 3.">
+<meta name="twitter:card" content="summary_large_image">`;
+
 export function page(route: Route, title: string, body: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${route === "/" ? title : `${title} · WCOL`}</title>
-<meta name="description" content="A SQL engine for Parquet, CSV and Iceberg, written in Rust. It runs natively, in the browser and on Cloudflare.">
+${about(route === "/" ? title : `${title} · WCOL`)}
 <link rel="icon" href="data:,">
 ${NAV_HEAD}
 <link rel="stylesheet" href="/playground/theme.css">
@@ -62,7 +76,7 @@ export function playground(app: string): string {
     .replace("</head>", `${NAV_HEAD}\n</head>`)
     .replace("<body>", `<body>\n${nav("/playground/")}`)
     .replace("</body>", `${FOOTER}\n</body>`)
-    .replace(/<title>.*<\/title>/, "<title>Playground · WCOL</title>");
+    .replace(/<title>.*<\/title>/, about("Playground · WCOL"));
 }
 
 /** Code, as HTML, in a box. A bar over it says what it is or where it runs, and has a button to copy it (copy.js). `under` is what the box holds below. */

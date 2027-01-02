@@ -203,8 +203,12 @@ fn check(config: &Config) -> Result<(), Invalid> {
         return Err(Invalid::Ties);
     }
     if let Some(having) = limit.having {
-        let count = out.aggs().get(having.aggregate) == Some(&agg::Agg::Count);
-        if !out.grouped() || s.pairs() || !count {
+        let whole = match out.aggs().get(having.aggregate) {
+            Some(agg::Agg::Count) => true,
+            Some(agg::Agg::SumInt) => !having.holds(0),
+            _ => false,
+        };
+        if !out.grouped() || s.pairs() || !whole {
             return Err(Invalid::Having);
         }
     }

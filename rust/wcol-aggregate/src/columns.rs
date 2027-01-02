@@ -349,13 +349,34 @@ impl Columns {
         }
     }
 
+    /// The first `n` groups' count, or integer SUM, MIN or MAX's value, in the state whose words
+    /// start at `word`, in id order, each with its id, as [`Columns::each_count`] has counts. One
+    /// of no values holds its operation's identity.
+    pub(crate) fn each_int(&self, word: usize, n: usize, mut f: impl FnMut(usize, i128)) {
+        let values = match self.place(word) {
+            Place::Count(c) | Place::Int { value: c, .. } => &self.stores[c],
+            Place::Words(_) => unreachable!("a float or held state has no integer"),
+        };
+        match values {
+            Store::Values(v) => each!(v, v => {
+                for (id, x) in v[..n].iter().enumerate() {
+                    f(id, x.get());
+                }
+            }),
+            Store::Words(_) => unreachable!("an integer's column holds values"),
+        }
+    }
+
     /// The column holding the counts of the state whose words start at `word`, and its kind.
     fn counts(&self, word: usize) -> (&Store, Op) {
-        let a = self.layout.at.iter().position(|&w| w == word);
-        let a = a.expect("a word that starts an aggregate's state");
-        let (Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c)) =
-            self.layout.places[a];
+        let (Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c)) = self.place(word);
         (&self.stores[c], self.layout.ops[c])
+    }
+
+    /// Where the state whose words start at `word` is.
+    fn place(&self, word: usize) -> Place {
+        let a = self.layout.at.iter().position(|&w| w == word);
+        self.layout.places[a.expect("a word that starts an aggregate's state")]
     }
 
     /// Words a row of these states takes.

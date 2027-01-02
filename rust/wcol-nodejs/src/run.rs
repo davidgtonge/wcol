@@ -12,7 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use serde::Deserialize;
 use wcol::package::{code, part_of_memory, Connection, PANICKED};
 use wcol::query::{Batch, Column};
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_host::run_native::NativeError;
 
@@ -44,6 +44,9 @@ enum Answer {
     Arrow,
 }
 
+/// The least memory a query may have: a task of it runs in no less.
+const LEAST_BYTES: u64 = 1 << 20;
+
 /// The memory a query runs within.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +54,26 @@ enum Memory {
     Bytes(u64),
     /// One of so many parts of what the process may use.
     Part(u64),
+}
+
+impl Memory {
+    /// It in bytes. A query of many at once may have been left next to nothing, which is no fault
+    /// of the query's own.
+    fn bytes(&self) -> WcolResult<u64> {
+        let bytes = match *self {
+            Self::Bytes(bytes) => bytes,
+            Self::Part(of) => part_of_memory(of)?,
+        };
+        if bytes < LEAST_BYTES {
+            let why = format!(
+                "each query has {bytes} bytes of memory, and needs {} MiB at the least: \
+                 raise `memory`, or lower the connection's `concurrency`",
+                LEAST_BYTES >> 20
+            );
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
+        Ok(bytes)
+    }
 }
 
 /// Run `request`'s query of `connection`, telling `to` its events, as far as `gate` lets it.
@@ -73,10 +96,7 @@ fn last(ran: WcolResult<()>) -> Vec<Js> {
 }
 
 fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let memory = match request.memory {
-        Memory::Bytes(bytes) => Ok(bytes),
-        Memory::Part(of) => part_of_memory(of),
-    };
+    let memory = request.memory.bytes();
     let until = Until::from(gate.stopped());
     let asked = connection.query(request.sql, request.threads, memory, &until);
     let (mut query, threads) = asked?;
@@ -118,7 +138,6 @@ fn batch_values(batch: Batch, columns: &[Column], form: Form) -> WcolResult<Valu
 
 #[cfg(test)]
 mod tests {
-    use wcol_data::error::ErrorClass;
     use wcol_data::{IntVec, OwnedColumn, OwnedData};
     use wcol_plan::plan::ResultType;
 

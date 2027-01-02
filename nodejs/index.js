@@ -242,11 +242,12 @@ class Query {
 const queryOf = (run) => /** @type {QueryOf<R>} */ (new Query(run));
 
 /**
- * A connection to `tables`, as `index.d.ts` takes them.
+ * A connection to `tables`, as `index.d.ts` takes them, for `places` queries at once.
  * @param {Tables} tables
  * @param {Files} files
+ * @param {number} places
  */
-function opened(tables, { remote = false }) {
+function opened(tables, { remote = false }, places) {
   if (typeof remote !== 'boolean') throw new TypeError('remote must be true or false.');
   const named = Object.entries(tables).map(([name, given]) => {
     /** @type {Table} */
@@ -255,22 +256,32 @@ function opened(tables, { remote = false }) {
     return [name, [files].flat(), types];
   });
   if (named.length === 0) throw new TypeError('A query reads at least one table.');
-  return new Connection(named, remote);
+  return new Connection(named, remote, places);
 }
 
-/**
- * What a query runs within, as the add-on takes it: without `memory`, one of `parts` parts of what
- * the process may use.
- * @param {Limits} limits
- * @param {number} parts
- */
-function limitsOf({ threads, memory }, parts) {
-  for (const [name, value] of Object.entries({ threads, memory })) {
+/** Refuses any of `counts`, options by their names, that is not one. */
+function checkCounts(/** @type {{ [name: string]: number | undefined }} */ counts) {
+  for (const [name, value] of Object.entries(counts)) {
     if (value !== undefined && !(Number.isSafeInteger(value) && value > 0)) {
       throw new TypeError(`${name} must be a whole number above 0.`);
     }
   }
-  return { threads, memory: memory === undefined ? { part: parts } : { bytes: memory } };
+}
+
+/**
+ * What each of `places` queries at once runs within, as the add-on takes it: an even part of
+ * `threads`, if they are given, and of `memory`, or without that, of one of `parts` parts of what
+ * the process may use.
+ * @param {Limits} limits
+ * @param {number} parts
+ * @param {number} places
+ */
+function limitsOf({ threads, memory }, parts, places) {
+  checkCounts({ threads, memory });
+  return {
+    threads: threads && Math.max(1, Math.floor(threads / places)),
+    memory: memory === undefined ? { part: parts * places } : { bytes: Math.floor(memory / places) },
+  };
 }
 
 /**
@@ -322,10 +333,11 @@ function asked(sql, params = []) {
  * @param {ConnectOptions} [options]
  * @returns {Connected}
  */
-export function connect(tables, options = {}) {
-  const connection = opened(tables, options);
-  // Its queries never run together, so one may use more than each of `query`'s, which may.
-  const limits = limitsOf(options, 2);
+export function connect(tables, { concurrency = 1, ...options } = {}) {
+  checkCounts({ concurrency });
+  const connection = opened(tables, options, concurrency);
+  // No more of its queries run together, so they may use more than each of `query`'s.
+  const limits = limitsOf(options, 2, concurrency);
   return {
     query(sql, { params, signal } = {}) {
       const request = { ...asked(sql, params), ...limits };
@@ -343,8 +355,8 @@ export function connect(tables, options = {}) {
  * @returns {QueryOf<R>}
  */
 export function query(tables, sql, { params, signal, ...options } = {}) {
-  const connection = opened(tables, options);
-  const request = { ...asked(sql, params), ...limitsOf(options, 4) };
+  const connection = opened(tables, options, 1);
+  const request = { ...asked(sql, params), ...limitsOf(options, 4, 1) };
   return queryOf(async function* (form) {
     try {
       yield* connection.events({ ...request, form }, signal);

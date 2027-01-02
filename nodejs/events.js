@@ -52,20 +52,54 @@ const wait = (signal, listen) =>
     listen(() => settle(resolve));
   });
 
-/** Tables, and the queries that read them, one at a time. */
+/** Tables, and the queries that read them, so many at a time. */
 export class Connection {
   #native;
-  /** Settles once every query so far has ended. */
-  #ended = Promise.resolve();
+  /** The most queries that run at once. */
+  #places;
+  /** How many have a place now. */
+  #running = 0;
+  /**
+   * The queries that wait for one, in order, and those of them that were aborted since.
+   * @type {{ signal: AbortSignal | undefined, wake: () => void }[]}
+   */
+  #waiting = [];
+  /** Called once none has a place: `close` waits for it. */
+  #idle = () => {};
   /** @type {Promise<void> | undefined} */
   #closed;
 
   /**
    * @param {unknown[]} tables each a `Named` of `rust/wcol/src/package.rs`
    * @param {boolean} remote whether their files may be in S3 and at URLs
+   * @param {number} places the most queries that run at once
    */
-  constructor(tables, remote) {
+  constructor(tables, remote, places) {
     this.#native = addon.connect(JSON.stringify(tables), JSON.stringify(remote));
+    this.#places = places;
+  }
+
+  /**
+   * Take a place, after those who wait for one.
+   * @param {AbortSignal | undefined} signal
+   */
+  async #enter(signal) {
+    if (this.#running < this.#places) {
+      this.#running++;
+      return;
+    }
+    await wait(signal, (wake) => this.#waiting.push({ signal, wake }));
+  }
+
+  /** Give a place back, to the first who still waits. */
+  #leave() {
+    for (let next = this.#waiting.shift(); next; next = this.#waiting.shift()) {
+      if (next.signal?.aborted) continue;
+      next.wake();
+      return;
+    }
+    this.#running--;
+    if (this.#running === 0) this.#idle();
   }
 
   /**
@@ -79,19 +113,14 @@ export class Connection {
   async *events(request, signal) {
     signal?.throwIfAborted();
     if (this.#closed) throw new WcolError('WCOL_CLOSED', 'The connection is closed.');
-    const before = this.#ended;
     /** @type {Inbox} */
-    const inbox = { events: [], end: () => {} };
-    this.#ended = new Promise((resolve) => {
-      inbox.end = resolve;
-    });
+    const inbox = { events: [], end: () => this.#leave() };
+    await this.#enter(signal);
     let query;
     try {
-      await wait(signal, (go) => before.then(go));
       query = addon.start(this.#native, JSON.stringify(request), into(inbox));
     } catch (cause) {
-      // It never ran, so the next one waits for those before it.
-      void before.then(inbox.end);
+      this.#leave();
       throw cause;
     }
     try {
@@ -130,8 +159,10 @@ export class Connection {
 
   /** Take no more queries, and close the files once those that were read so far have ended. */
   close() {
-    const ended = this.#ended;
-    this.#closed ??= wait(undefined, (go) => ended.then(go)).then(() => addon.close(this.#native));
+    this.#closed ??= wait(undefined, (wake) => {
+      if (this.#running === 0) wake();
+      else this.#idle = wake;
+    }).then(() => addon.close(this.#native));
     return this.#closed;
   }
 }

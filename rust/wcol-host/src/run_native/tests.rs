@@ -447,6 +447,7 @@ pub(super) fn scan_of_a_chunk(offset: u64) -> TaskProgram {
         rows: 10,
         chunks: vec![chunk],
         deleted: Default::default(),
+        constants: Default::default(),
     };
     TaskProgram::Scan(scan::program::ScanProgram {
         batch_rows: 512,

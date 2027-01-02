@@ -81,6 +81,9 @@ pub enum CombineError {
     /// A key longer than a frame of `frame_bytes` holds: a string value too long for the
     /// host's slot. Terminal; nothing of its batch was applied.
     KeyTooLong,
+    /// A text MIN or MAX's value longer than the bytes given,
+    /// [`Schema::max_text`](crate::schema::Schema::max_text). Terminal, as `Agg` is.
+    TextTooLong(usize),
     /// A broken invariant, or a caller's: a batch's parts of different lengths, say. It names
     /// which.
     Internal(&'static str),

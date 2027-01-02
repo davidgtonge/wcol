@@ -29,6 +29,7 @@ fn scan_of(units: Vec<Unit>) -> Result<Scan, PlaceError> {
             rows: unit.rows,
             chunks: unit.chunks,
             deleted: unit.deleted,
+            constants: unit.constants,
         })
         .collect();
     Ok(Scan { groups, fetches })

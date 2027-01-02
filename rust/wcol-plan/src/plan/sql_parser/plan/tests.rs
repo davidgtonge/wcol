@@ -862,7 +862,7 @@ fn joined_text_is_a_map_or_a_join() {
 
 /// A text function of text, a column's or an expression's, is a text column the scan
 /// computes, mapping each value; a REGEXP_REPLACE pattern or rewrite the scan cannot run as
-/// RE2 does is refused, as are a SUBSTRING counted from the end or back from its start.
+/// RE2 does is refused, as is a SUBSTRING of a length counted from the end.
 #[test]
 fn a_text_function_becomes_a_text_column() {
     let texts = plan(
@@ -923,9 +923,7 @@ fn a_text_function_becomes_a_text_column() {
         "SELECT LOWER(Income) AS k FROM hits GROUP BY k",
         "SELECT MD5(Income) AS k FROM hits GROUP BY k",
         "SELECT MD5(URL, URL) AS k FROM hits GROUP BY k",
-        "SELECT SUBSTRING(URL, 0, 2) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, -2, 2) AS k FROM hits GROUP BY k",
-        "SELECT SUBSTRING(URL, 1, 0 - 1) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, Income, 1) AS k FROM hits GROUP BY k",
         "SELECT REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",
         "SELECT REGEXP_REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use wcol_iceberg::{manifests, Bounds, Room, Table, TableFiles};
+use wcol_iceberg::{manifests, Bounds, Constant, Room, Table, TableFiles};
 
 fn read(name: &str) -> Vec<u8> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
@@ -82,7 +82,7 @@ fn partitions_bound_the_columns_of_manifests_and_files() {
         for (file, country) in files.data.iter().zip(["GB", "DE"]) {
             assert_eq!(file.ranges, [of_day.clone(), countries(country, country)]);
             // The day is computed from its column, so says no value of it.
-            assert_eq!(file.partitioned, [3]);
+            assert_eq!(file.partitioned, [(3, Constant::Bytes(country.into()))]);
         }
         assert_eq!(files.data.len(), 2);
         days.push(of_day);

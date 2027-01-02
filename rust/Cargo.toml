@@ -25,6 +25,7 @@ members = [
   "wcol-iceberg",
   "wcol-delta",
   "wcol-predicate",
+  "wcol-vortex",
 ]
 resolver = "2"
 
@@ -86,4 +87,8 @@ opt-level = 1
 [profile.dev.package.wcol-plan]
 opt-level = 1
 [profile.dev.package.wcol-predicate]
+opt-level = 1
+[profile.dev.package.wcol-vortex]
+opt-level = 1
+[profile.dev.package.fastlanes]
 opt-level = 1

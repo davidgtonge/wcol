@@ -48,7 +48,8 @@ pub enum FoundValues {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LookupOf {
     pub key: u32,
-    pub columns: Vec<u32>,
+    /// Each with what it holds, which no rows would not tell.
+    pub columns: Vec<(u32, EntryKind)>,
     pub room: usize,
     /// The most rows the step gives: with more it was cut short.
     pub most_rows: usize,
@@ -118,7 +119,7 @@ impl Lookup {
         let places: Vec<_> = found.iter().filter_map(|&key| lookup.place(key)).collect();
         drop(found);
         lookup.columns = (columns.iter())
-            .map(|&column| Found::of(batches, column, &places))
+            .map(|&(column, kind)| Found::of(batches, column, kind, &places))
             .collect::<WcolResult<_>>()?;
         Ok(Some(lookup).filter(|lookup| lookup.bytes() <= room))
     }
@@ -196,11 +197,16 @@ fn column_of<'b, 'a>(columns: &'b [WcolColumn<'a>], id: u32) -> WcolResult<&'b W
 const MIXED: &str = "a lookup's column of two kinds of value";
 
 impl Found {
-    /// Column `column` of `batches`, whose rows go to `places`.
-    fn of(batches: &[OwnedWcolBatch], column: u32, places: &[u32]) -> WcolResult<Self> {
+    /// Column `column` of `batches`, which holds `kind`, and whose rows go to `places`.
+    fn of(
+        batches: &[OwnedWcolBatch],
+        column: u32,
+        kind: EntryKind,
+        places: &[u32],
+    ) -> WcolResult<Self> {
         let rows = places.len();
         let (mut present, mut range) = (vec![1; rows], None);
-        let values = match kind_of(batches, column)? {
+        let values = match kind {
             EntryKind::Int => {
                 let mut values = vec![0; rows];
                 let mut left = places;
@@ -266,21 +272,6 @@ impl Found {
         };
         values + self.present.as_ref().map_or(0, Vec::len)
     }
-}
-
-/// What column `column` of `batches` holds: integers where they have no row.
-fn kind_of(batches: &[OwnedWcolBatch], column: u32) -> WcolResult<EntryKind> {
-    let Some(batch) = batches.first() else {
-        return Ok(EntryKind::Int);
-    };
-    let mut storage = Vec::new();
-    let view = batch.view_with(&mut storage);
-    Ok(match column_of(view.columns, column)? {
-        WcolColumn::I64 { .. } => EntryKind::Int,
-        WcolColumn::F64 { .. } => EntryKind::Float,
-        WcolColumn::Utf8 { .. } => EntryKind::Bytes,
-        WcolColumn::DictId { dictionary, .. } => dictionary.as_entries().kind(),
-    })
 }
 
 /// The texts of column `column` of `batches` as [`FoundValues::Words`], and which rows have one in

@@ -31,7 +31,7 @@ use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_c
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
 use wcol_data::date::civil_from_days;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{Entry, WcolBatch, WcolColumn};
+use wcol_data::{Entry, EntryKind, WcolBatch, WcolColumn};
 use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::lookup::LookupOf;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
@@ -296,7 +296,9 @@ fn answer_lookup(
     let others = || (0..results.len()).filter(|&at| at != key);
     let of = LookupOf {
         key: results[key].column,
-        columns: others().map(|at| results[at].column).collect(),
+        columns: others()
+            .map(|at| (results[at].column, held_as(numbers[at])))
+            .collect(),
         room,
         most_rows,
     };
@@ -319,6 +321,15 @@ fn answer_lookup(
         });
     let columns = columns.collect();
     Ok(Some(LookupTable { rows, columns }))
+}
+
+/// What a column holds that DuckDB computes as `number`, `None` of a text.
+fn held_as(number: Option<NumberKind>) -> EntryKind {
+    match number {
+        None => EntryKind::Bytes,
+        Some(NumberKind::Integer | NumberKind::Scaled) => EntryKind::Int,
+        Some(_) => EntryKind::Float,
+    }
 }
 
 /// The values of `set`, which a join implies: `None` where the join runs without it, as no step of

@@ -11,7 +11,7 @@ use crate::plan::physical_plan::{
     CrossSlot, HashAggregateConfig, ROWS_FOR_SPEED, ROWS_PER_REDUCER,
 };
 use crate::plan::query_dispatch::parse_sql;
-use crate::plan::sql_parser::{inline, Names};
+use crate::plan::sql_parser::{inline, Ident, Names};
 use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use crate::plan::union_table::written_columns;
@@ -24,8 +24,12 @@ fn tiny() -> Plan {
 }
 
 fn fixture(name: &str) -> Plan {
+    open_plan(&fixture_path(name)).unwrap().1
+}
+
+fn fixture_path(name: &str) -> PathBuf {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/features");
-    open_plan(&folder.join(name)).unwrap().1
+    folder.join(name)
 }
 
 /// The graph of `sql`, a JOIN of table `hits`, `footer`, by a host of 4 nodes whose slots
@@ -562,14 +566,32 @@ fn each_equality_of_each_side_is_a_key_part() {
 }
 
 /// The columns that the build side's scans tell of and the probe side's test, of `sql`'s join of two
-/// tables, `hits` of `footer` and `few` of a few rows, on a host of its files whose memory is `memory`.
+/// tables, on a host of its files whose memory is `memory`: `hits` of `footer`, `few` of a few rows,
+/// `made`, the same that a step wrote, and `sparse`, whose few rows reach from [`large`]'s least
+/// values to its greatest.
 fn sent_keys(sql: &str, footer: Plan, memory: Option<usize>) -> Option<[u32; 2]> {
     let names = Names::default();
     let written = parse_sql(sql.into(), &[], &names, None).unwrap();
-    let (query, written) = inline(&written, &[]).unwrap();
+    let (mut query, written) = inline(&written, &[]).unwrap();
+    let Reads::Join(join) = &mut query.from else {
+        panic!("a join");
+    };
+    // No SQL names a step's table.
+    let made = join.sides.iter_mut().find(|(table, _)| table.0 == "made");
+    if let Some((table, _)) = made {
+        *table = Ident("#0");
+    }
     let mut sources = hits(footer);
-    let few = TableFile::Parquet(Arc::new(tiny()));
-    sources.add_own("few", vec![("few".into(), few)], None);
+    let mut sparse = tiny();
+    for chunk in &mut sparse.chunks {
+        chunk.int_range = large().chunks[chunk.leaf as usize].int_range;
+    }
+    for (name, footer) in [("few", tiny()), ("sparse", sparse)] {
+        let file = TableFile::Parquet(Arc::new(footer));
+        sources.add_own(name, vec![(name.into(), file)], None);
+    }
+    let columns = StepColumns::new(Vec::new(), &[]);
+    sources.add(0, &tiny_step(), columns).unwrap();
     let config = PhysicalPlannerConfig {
         graph_rows: Some(100_000),
         memory: memory.map(|graph| GraphMemory {
@@ -590,6 +612,19 @@ fn sent_keys(sql: &str, footer: Plan, memory: Option<usize>) -> Option<[u32; 2]>
     Some(keys.columns)
 }
 
+/// `tiny.parquet`'s footer, as a host gives that of an object that a step wrote.
+fn tiny_step() -> Vec<u8> {
+    let file = std::fs::read(fixture_path("tiny.parquet")).unwrap();
+    let end = file.len() - 8;
+    let size = u32::from_le_bytes(file[end..end + 4].try_into().unwrap());
+    let footer = &file[end - size as usize..end];
+    let mut step = 1u32.to_le_bytes().to_vec();
+    step.extend((file.len() as u64).to_le_bytes());
+    step.extend(size.to_le_bytes());
+    step.extend(footer);
+    step
+}
+
 /// The probe side tests for the keys that the build side sends where the join drops a probe row of no
 /// match, whichever side that is, and keeps few enough of the build side's. An INNER JOIN's second
 /// side, which is filtered, builds, and a LEFT JOIN's first.
@@ -603,14 +638,26 @@ fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
         (format!("hits a SEMI JOIN hits b {ON}"), of_n),
         (format!("hits a ANTI JOIN hits b {ON}"), None),
         (format!("hits a LEFT JOIN hits b {ON}"), None),
-        ("hits a JOIN few b ON a.n = b.n".into(), of_n),
-        ("hits a FULL JOIN few b ON a.n = b.n".into(), None),
+        // A table that a step wrote, which may lack most keys, and no filter says so.
+        ("hits a JOIN made b ON a.n = b.n".into(), of_n),
+        ("hits a FULL JOIN made b ON a.n = b.n".into(), None),
         (
             "hits a LEFT JOIN hits b ON a.n = b.n WHERE a.id < 1000".into(),
             of_n,
         ),
-        // Every row, or most of them.
+        // All rows, or most of them, of a file that the probe side's keys are taken to be in, but for
+        // those that are not between its ends.
         ("hits a JOIN hits b ON a.n = b.n".into(), None),
+        ("hits a JOIN sparse b ON a.n = b.n".into(), None),
+        ("hits a JOIN few b ON a.n = b.n".into(), of_n),
+        (
+            "hits a JOIN hits b ON a.n = b.n AND b.id < 180000000".into(),
+            of_n,
+        ),
+        (
+            "hits a JOIN hits b ON a.n = b.n AND b.id < 200000000".into(),
+            None,
+        ),
         (
             "hits a JOIN hits b ON a.n = b.n AND b.g <> 'x'".into(),
             None,

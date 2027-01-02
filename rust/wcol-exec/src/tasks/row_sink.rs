@@ -386,7 +386,9 @@ fn push_parts(ports: &mut [PartPort], parts: Vec<OwnedWcolBatch>) -> WcolResult<
 }
 
 /// Send the rows of `view` that `selected` keeps (mask words; all without), each on the port its
-/// keys' hash routes to, and say how many they are.
+/// keys' hash routes to, and say how many they are. A call of its own: within its caller, whose
+/// other loops then share its registers, it took 0.4 to 0.8% more of a join's instructions.
+#[inline(never)]
 fn push_by_hash(
     hashes: &mut RowHashes,
     ports: &mut [PartPort],

@@ -35,9 +35,9 @@ use wcol_exec::tasks::scan::program::{
 };
 use wcol_predicate::Predicate;
 
-/// The part of the probe side's keys past which the build side's drop too few of its rows for it to
-/// wait for them.
-const MOST_SENT: f64 = 0.5;
+/// The part of the probe side's rows past which the keys sent keep too many for it to wait for them:
+/// to test for the keys costs what it spares at about 0.8. No more of them are sent than that, either.
+const MOST_SENT: f64 = 0.75;
 
 mod kept;
 mod split;
@@ -236,7 +236,13 @@ impl PlannedJoin<'_> {
         }
         let order = [roles.build, roles.probe];
         let probe = &self.split.sides[roles.probe].plan;
-        let rows = self.tables[roles.probe].files.rows();
+        let [built, rows] = order.map(|side| self.tables[side].files.rows());
+        // A probe row's key between the ends of the build side's is taken to be in that side's file, as
+        // an order's customer is, until a filter drops it. A step's table may have dropped any.
+        let stored = match self.read[roles.build].is_own() {
+            true => built,
+            false => u64::MAX,
+        };
         let room = config.memory.map_or(usize::MAX, |memory| memory.set()) as u64;
         let keys = self.split.keys.iter().enumerate();
         keys.filter(|(_, key)| !key.null_safe).find_map(|(at, _)| {
@@ -253,7 +259,9 @@ impl PlannedJoin<'_> {
             let is_listed = |one: &Predicate| {
                 matches!(one, Predicate::In { column, negated: false, .. } if *column == columns[1])
             };
-            let pays = sent <= rows.min(span) as f64 * MOST_SENT
+            let within = span as f64 / (probed.1.abs_diff(probed.0) as f64 + 1.0);
+            let matched = within * sent / span.min(stored) as f64;
+            let pays = matched.max(sent / rows as f64) <= MOST_SENT
                 && span / 8 <= rows.min(room)
                 && !probe.filter.iter().any(is_listed);
             pays.then_some(SentKeys { scans, columns, least, span, host })

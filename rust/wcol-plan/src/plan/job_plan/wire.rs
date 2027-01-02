@@ -88,6 +88,9 @@ pub(super) fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
             out.extend_from_slice(&options.tolerance.to_le_bytes());
             push_bytes(&mut out, &encode_graph_with_columns(exec, columns)?);
         }
+        JobPlan::Made(..) => {
+            return Err("a step whose rows are made once, for a host that keeps none".into())
+        }
     }
     Ok(out)
 }

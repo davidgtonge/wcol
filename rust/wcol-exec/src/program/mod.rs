@@ -7,6 +7,8 @@ pub mod codec;
 pub mod compute;
 pub mod cursor;
 pub mod error;
+pub mod lookup;
+pub mod native;
 pub mod result_columns;
 pub mod row_id;
 pub mod stream_program;

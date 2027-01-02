@@ -21,7 +21,9 @@ mod exists;
 mod fold;
 mod functions;
 mod fuse;
+mod group_first;
 mod grouping_sets;
+mod groups_once;
 mod implied;
 mod in_schema;
 mod inline;
@@ -29,6 +31,7 @@ mod kept_rows;
 mod keys_within;
 mod lexer;
 mod lift;
+mod looked_up;
 mod lower;
 mod names;
 mod nest_join;
@@ -45,6 +48,7 @@ mod result_types;
 mod scalar;
 mod series;
 mod split;
+mod tested;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "trino")]
@@ -60,13 +64,12 @@ use clock::reads_clock;
 pub(crate) use clock::set_clock;
 pub use clock::JobTime;
 pub use functions::Function;
-#[cfg(feature = "native")]
-pub use implied::implies_sets;
 pub use implied::{implied_most, left_out};
 pub use in_schema::at_home;
 use in_schema::{is_end_of, is_with_schema, own_name, visit_tables, with_schema};
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
+pub use looked_up::{hashed, FoundColumn, LookupTable};
 pub use lower::one_value;
 pub use names::Names;
 use names::{is_made_up, Stem};
@@ -76,10 +79,12 @@ use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
 pub use series::{name_unnested, Series};
+pub use tested::tested;
 #[cfg(feature = "trino")]
 pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
 pub use values::written;
+use wcol_data::catalog::PhysicalType;
 
 /// The most values a set is listed as, for an IN to test.
 pub const MAX_LISTED: u64 = 65_536;
@@ -117,9 +122,8 @@ impl<'a> From<&'a str> for Sql<'a> {
 }
 
 /// What a query's rewrites know of a table before it is planned: its columns' names, its rows,
-/// and, by a column's place, what it is as a join's key, whether it is stored as bytes, whose MIN
-/// and MAX take a text's room in a group, and a bound on how many values it has, where the footers
-/// give one.
+/// and, by a column's place, what it is as a join's key, how its files store it, and a bound on how
+/// many values it has, where the footers give one.
 pub struct TableShape<'t> {
     pub name: &'t str,
     pub columns: Vec<&'t str>,
@@ -128,7 +132,7 @@ pub struct TableShape<'t> {
     pub alike: Vec<Alike>,
     /// `None` of a column no join takes as a key.
     pub key: Box<dyn Fn(usize) -> Option<KeyKind> + 't>,
-    pub is_bytes: Vec<bool>,
+    pub stored: Vec<PhysicalType>,
     pub rows: u64,
     /// Asked of a join's keys alone, as it reads the statistics of every row group.
     pub values: Box<dyn Fn(usize) -> Option<u64> + 't>,

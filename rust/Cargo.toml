@@ -55,6 +55,12 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
+# The parser of regular expressions, which a scan runs once as it opens, is made small rather than
+# fast: a pattern takes some microseconds more, or 0.7 ms if it is as large as a scan takes. The
+# search itself stays at opt-level 3.
+[profile.release.package.regex-syntax]
+opt-level = "z"
+
 # Scanner v2's differential tests decode the hits subset with both scanners. At opt-level 1 they
 # finish in seconds rather than minutes, with overflow checks and debug assertions still on.
 [profile.dev.package.wcol-parquet]

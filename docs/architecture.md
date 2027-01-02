@@ -55,6 +55,7 @@ Nothing runs between jobs. The coordinator clears its alarm when a job ends, nod
 rust/
   wcol-data/       batches, column views, dictionaries, masks, the catalog, the WCS wire
   wcol-predicate/  predicate compile and filter kernels
+  wcol-snappy/     raw Snappy blocks, compressed and decompressed in the caller's buffers
   wcol-parquet/    the Sans-I/O scanner, the footer plan, the Parquet writer
   wcol-iceberg/    an Iceberg table's metadata: its columns, data files, deletes and appends
   wcol-delta/      a Delta Lake table's log: its columns, data files and deletes

@@ -7,7 +7,7 @@ the crate has no `unsafe`, no dependencies and no `std`.
 
 ```toml
 [dependencies]
-wcol-snappy = "0.4"
+wcol-snappy = "0.3"
 ```
 
 - **`compress`** makes a block of bytes, with a table of yours to work in. `max_compressed_len` says

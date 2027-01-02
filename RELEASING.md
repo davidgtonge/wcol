@@ -42,11 +42,11 @@ gh workflow run pypi.yml -f tag=v0.2.2
 
 ## The Rust crates
 
-`wcol-datafusion` is built on twelve more crates of this repository, and crates.io takes a crate only if all that it is built on are there too, optional ones included. So thirteen go up together, twelve of them since v0.3.0 and `wcol-delta` from the release after: `wcol-data`, `wcol-predicate`, `wcol-aggregate`, `wcol-parquet`, `wcol-exec`, `wcol-iceberg`, `wcol-delta`, `wcol-plan`, `wcol-host`, `wcol-remote`, `wcol`, `wcol-arrow` and `wcol-datafusion`.
+`wcol-datafusion` is built on thirteen more crates of this repository, and crates.io takes a crate only if all that it is built on are there too, optional ones included. So fourteen go up together, twelve of them since v0.3.0, and `wcol-delta` and `wcol-snappy` from the release after: `wcol-data`, `wcol-predicate`, `wcol-aggregate`, `wcol-snappy`, `wcol-parquet`, `wcol-exec`, `wcol-iceberg`, `wcol-delta`, `wcol-plan`, `wcol-host`, `wcol-remote`, `wcol`, `wcol-arrow` and `wcol-datafusion`.
 
-- **Three are for others to use:** `wcol`, `wcol-arrow` and `wcol-datafusion`. The rest say that they are internal and promise nothing. Each one's page there is the `README.md` in its folder.
+- **Four are for others to use:** `wcol`, `wcol-arrow`, `wcol-datafusion` and `wcol-snappy`. The rest say that they are internal and promise nothing. Each one's page there is the `README.md` in its folder.
 - **`wcol` needs another name there,** as `wcol` is another project's. `MAIN` in `scripts/crates.ts` is the only place that says it. The library is `wcol` whatever it is, so code says `use wcol::`.
-- **All have the release's version,** and ask for exactly that version of each other. Cargo takes `0.3.1` for `0.3.0`, but not `0.4.0`. So a release that changes a public name of the three, or needs a new major version of DataFusion or of `arrow`, or a newer Rust, is a new minor version.
+- **All have the release's version,** and ask for exactly that version of each other. Cargo takes `0.3.1` for `0.3.0`, but not `0.4.0`. So a release that changes a public name of the four, or needs a new major version of DataFusion or of `arrow`, or a newer Rust, is a new minor version.
 - **`crates.yml` packages them,** builds each from its package, and runs a query in a program built on the packages. It does so on a pull request that changes their manifests, and by hand.
 
 To try it on your machine, in a checkout that you can throw away, as it changes `rust/`:
@@ -79,11 +79,11 @@ crates.io takes a crate's first version only with a token, not from a workflow.
    ```
 
 4. Revoke the token on crates.io.
-5. For each of the thirteen on crates.io, under Settings, Trusted Publishing, add GitHub: owner `davidgtonge`, repository `wcol`, workflow `crates.yml`, environment `crates-io`.
+5. For each of the fourteen on crates.io, under Settings, Trusted Publishing, add GitHub: owner `davidgtonge`, repository `wcol`, workflow `crates.yml`, environment `crates-io`.
 6. On GitHub, under Settings, Environments, make `crates-io`, with yourself as its required reviewer and only tags `v*` allowed. Do this before the next step: GitHub makes an environment that is not there, and nothing would wait for you.
 7. Set the repository variable `CRATES_PUBLISH` to `on`.
 
-A crate that one of the thirteen is built on later has to go there first in the same way, before the release that needs it: with a token, and then its trusted publisher.
+A crate that one of the fourteen is built on later has to go there first in the same way, before the release that needs it: with a token, and then its trusted publisher.
 
 If the first time went wrong, a crate can be deleted on its page under Settings for 72 hours, those built on others first.
 

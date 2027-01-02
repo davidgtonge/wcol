@@ -440,6 +440,24 @@ fn blocks_decompress_from_pieces_cut_anywhere() {
     }
 }
 
+/// A block may be cut where its output wants nothing more: before its length, and within an element
+/// after the last.
+#[test]
+fn a_block_cut_with_its_output_full_is_an_error() {
+    assert_eq!(decompress(&[], &mut []), Err(DecompressError::Truncated));
+    assert_eq!(decompress(&[0], &mut []), Ok(()));
+    let whole = block(4, &[literal(b"abcd", 0)]);
+    assert_eq!(decompress(&whole, &mut [0; 4]), Ok(()));
+    for (after, want) in [
+        (&copy(4, 4, 2)[..2], DecompressError::Truncated),
+        (&copy(4, 4, 2), DecompressError::Element),
+        (&[0], DecompressError::Element),
+    ] {
+        let input = [&whole[..], after].concat();
+        assert_eq!(decompress(&input, &mut [0; 4]), Err(want), "{after:?}");
+    }
+}
+
 #[test]
 fn a_block_says_its_uncompressed_length() {
     for len in [0, 1, 127, 128, 300, 1 << 21, u32::MAX as usize] {

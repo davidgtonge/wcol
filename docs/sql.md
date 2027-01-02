@@ -14,10 +14,10 @@ Runs:
 - `(VALUES (1, 'a'), (2, 'b')) AS t (id, name)`, and `VALUES` wherever else a query may stand: rows written in the query, of numbers, texts, `TRUE`, `FALSE`, dates, times and `NULL`. Without names its columns are `col0`, `col1` and so on. A column of integers and decimals is a `DECIMAL`, and one of any numbers and a `DOUBLE` is a `DOUBLE`.
 - `generate_series(1, 10)`, with its end, and `range(1, 10)`, without it: whole numbers, or dates and times by an `INTERVAL`, as `generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) AS s (day)`. Both ends and the step are written in the query, and may go back. Days come as `TIMESTAMP`s, as in DuckDB: cast them to join them to a `DATE`. Each value is a step from the one before, so months from the 31st of January go on from the 29th of February. `UNNEST(range(3))` is the same in `FROM`, and in a `SELECT` without one: `SELECT UNNEST(range(3)) AS n`.
 - No `FROM`: one row of what the `SELECT` computes, as `SELECT CURRENT_DATE AS today, 'v2' AS version`. It may stand in a `WITH`, in brackets, in a `UNION ALL` or after `IN`, and may have a `WHERE`.
-- `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query. `ON` needs an equality of the two sides, of columns or of expressions such as `CAST(a.made_at AS DATE) = b.day`, and may add conditions with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
+- `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query. `ON` is best an equality of the two sides, of columns or of expressions such as `CAST(a.made_at AS DATE) = b.day`, with any conditions added with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
 - `USING (k)` in place of `ON a.k = b.k`, of one column or several. The query may then name `k` alone, also where a table joined later has a `k`.
 - Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
-- `CROSS JOIN` with a query of one row, or with an equality of the two sides in `WHERE`.
+- `CROSS JOIN` of two tables, and a join of two on any other condition, as `ON v.price >= r.least AND v.price < r.most`. Every pair of rows is tested, so the rows of the one table times those of the other may be 10 million at most, before any filter. Of a CSV file over 4 MiB WCOL counts the most rows that it has room for, which may be several times those it has. `CROSS JOIN` with a query of one row has no such limit.
 - `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too. `* EXCLUDE (a, b)` and `t.* EXCLUDE a` leave the named columns out.
 
 In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
@@ -28,7 +28,8 @@ Inner joins of three or more tables run in the order that should make the fewest
 
 Refused:
 
-- `ON` with no equality, or with it in only some branches of an `OR`: every pair of rows would have to be compared.
+- A join on no equality, or with one in only some branches of an `OR`, of two tables with more than 10 million pairs of rows. Join them on an equality, or make one smaller in a query of its own, with `DISTINCT`, `GROUP BY` or `LIMIT`. A `WHERE` alone does not count.
+- A join on no equality where a side is itself a join, or a query of one: `FROM a, b, c` where nothing equates `c` with the others.
 - An equality of floats or of two types between the sides.
 - After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.

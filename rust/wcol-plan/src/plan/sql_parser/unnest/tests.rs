@@ -807,7 +807,7 @@ fn refuses_a_join_of_a_join_on_no_equality() {
     let joins =
         "SELECT a.x, c.y FROM t a LEFT JOIN u b ON a.k = b.k, v c LEFT JOIN w d ON c.j = d.j";
     for rest in ["", " WHERE a.i > c.i", " WHERE a.i = b.i AND c.i = 2"] {
-        refuses(format!("{joins}{rest}").leak(), "on an equality");
+        refuses(format!("{joins}{rest}").leak(), "on no equality");
     }
     let one = "SELECT a.x, r.m FROM t a LEFT JOIN u b ON a.k = b.k CROSS JOIN (SELECT MAX(z) AS m \
                FROM v) r LEFT JOIN w d ON d.k = a.k";

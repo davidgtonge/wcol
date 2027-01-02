@@ -8,7 +8,7 @@ pub use plan::plan_query;
 pub use plan::read_filters;
 pub use plan::{
     break_ties_at_limit, null_print, null_type, plan_lowered, plan_lowered_join, Column, JoinOn,
-    NumberKind, Numbers, OutputItem, OutputSource, PlanError,
+    NumberKind, Numbers, OnKey, OutputItem, OutputSource, PlanError,
 };
 
 mod ast;
@@ -74,7 +74,6 @@ pub use looked_up::{hashed, FoundColumn, LookupTable};
 pub use lower::one_value;
 pub use names::Names;
 use names::{is_made_up, Stem};
-pub(crate) use nest_join::UNEQUATED;
 pub(in crate::plan) use order_joins::FILTER_KEEPS;
 pub(crate) use params::{bind, set_params};
 pub use params::{Bound, Param, Params};

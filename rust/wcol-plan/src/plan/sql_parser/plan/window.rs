@@ -11,7 +11,7 @@ use super::aggregate::reads_numbers;
 use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
-use super::{sort_key, Columns, Miss, NumberKind, PlanError};
+use super::{sort_key, Columns, Miss, NumberKind, PlanError, Print};
 use std::num::NonZeroU64;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
@@ -39,17 +39,22 @@ fn aggregate(
         Expr::Star => None,
         arg => Some(cols.resolve(arg)?),
     };
-    let number = column
-        .is_some_and(|id| cols.kind(id) == Some(ColumnKind::Number) && cols.print(id).is_stored());
-    let of = match (func, column) {
-        (AggFn::Count, None) => WindowAggregate::CountStar,
-        (AggFn::Count, Some(column)) => WindowAggregate::Count(column),
-        (AggFn::Sum, Some(column)) if number => WindowAggregate::Sum(column),
-        (AggFn::Avg, Some(column)) if number => WindowAggregate::Avg(column),
-        (AggFn::Sum | AggFn::Avg, _) => {
+    // The places after its point of the numbers a SUM or AVG reads: none of a date's or time's.
+    let scale = column
+        .filter(|&id| cols.kind(id) == Some(ColumnKind::Number))
+        .and_then(|id| match cols.print(id) {
+            Print::Decimal { scale } => Some(scale),
+            print => print.is_stored().then_some(0),
+        });
+    let of = match (func, column, scale) {
+        (AggFn::Count, None, _) => WindowAggregate::CountStar,
+        (AggFn::Count, Some(column), _) => WindowAggregate::Count(column),
+        (AggFn::Sum, Some(column), Some(_)) => WindowAggregate::Sum(column),
+        (AggFn::Avg, Some(column), Some(scale)) => WindowAggregate::Avg { column, scale },
+        (AggFn::Sum | AggFn::Avg, ..) => {
             reads_numbers(func, arg, cols)?;
             return Err(PlanError::Unsupported(
-                "a window SUM or AVG of a column that is not a plain number",
+                "a window SUM or AVG of a column that is not a number",
             ));
         }
         _ => return Err(PlanError::Unsupported(FUNCTIONS)),
@@ -267,6 +272,25 @@ pub(super) fn column(id: u32, windows: &[types::Window]) -> Option<u32> {
     match windows.iter().find(|window| window.column == id) {
         Some(window) => window.function.picks(),
         None => Some(id),
+    }
+}
+
+/// How column `id` prints: one of `windows`' that takes another column's values, or SUMs them,
+/// as that does, a DECIMAL's sum being one of its scale; any other of theirs, plain.
+pub(super) fn print(id: u32, windows: &[types::Window], cols: &Columns<'_, '_>) -> Print {
+    let Some(window) = windows.iter().find(|window| window.column == id) else {
+        return cols.print(id);
+    };
+    match window.function {
+        WindowFunction::Aggregate {
+            of: WindowAggregate::Sum(column),
+            ..
+        } => match cols.print(column) {
+            // A sum of truths is a number.
+            Print::Boolean => Print::Plain,
+            print => print,
+        },
+        _ => (window.function.picks()).map_or(Print::Plain, |column| cols.print(column)),
     }
 }
 

@@ -257,7 +257,7 @@ fn window_held(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportC
     Ok(match window.function {
         _ if sums_integers(window, catalog)? => number(PhysicalType::Int64, true),
         WindowFunction::Aggregate {
-            of: WindowAggregate::Sum(_) | WindowAggregate::Avg(_),
+            of: WindowAggregate::Sum(_) | WindowAggregate::Avg { .. },
             ..
         } => number(PhysicalType::Double, true),
         WindowFunction::PercentRank | WindowFunction::CumeDist => {

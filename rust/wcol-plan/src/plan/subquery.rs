@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::table_format;
 use crate::plan::join_plan::{known_part, plan_join};
-use crate::plan::made::{batches, Made, Make, Nulls, SetOf};
+use crate::plan::made::{all_batches, batches, Made, Make, Nulls, SetOf};
 use crate::plan::made_rows::plan_made_rows;
 use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, Sink, ESTIMATED_GROUP_BYTES};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
@@ -31,7 +31,7 @@ use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_c
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
 use wcol_data::date::civil_from_days;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{Entry, WcolBatch, WcolColumn};
+use wcol_data::{Entry, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::lookup::LookupOf;
 use wcol_exec::program::native::NativeHost;
@@ -232,7 +232,7 @@ fn answer_each<'a>(
             answers.push(Answer::Table(table));
             continue;
         }
-        match values(&rows, &columns)? {
+        match values(&batches(&rows)?, &columns)? {
             Ok(mut values) => {
                 if nesting == Nesting::Value && values.is_empty() {
                     values.push(null_value(&columns));
@@ -276,8 +276,8 @@ fn answer_lookup(
     let Some(room) = config.memory.map(|memory| memory.lookup()) else {
         return Ok(None);
     };
-    let most_rows = room / (size_of::<i64>() * table.query.select.len().max(1));
-    table.query.limit = Some(most_rows as u64 + 1);
+    let most = (room / (size_of::<i64>() * table.query.select.len().max(1))) as u64;
+    table.query.limit = Some(most + 1);
     let read = match table.query.from.table() {
         Some(read) => sources.table(read.0)?,
         None => return Ok(None),
@@ -287,7 +287,7 @@ fn answer_lookup(
         Err(error) if error.class() == ErrorClass::Refused => return Ok(None),
         step => step?,
     };
-    if known_rows(&step.0, read.files()).is_some_and(|rows| rows > most_rows as f64) {
+    if known_rows(&step.0, read.files()).is_some_and(|rows| rows > most as f64) {
         return Ok(None);
     }
     let (results, numbers) = (step.2.results.clone(), step.2.numbers.clone());
@@ -303,9 +303,8 @@ fn answer_lookup(
         key: results[key].column,
         columns,
         room,
-        most_rows,
     };
-    let Made::Lookup(Some(rows)) = given.made(step, Make::Lookup(of))? else {
+    let Made::Lookup(Some(rows)) = given.made(step, Make::Lookup { of, most })? else {
         return Ok(None);
     };
     let mut place = 0;
@@ -396,9 +395,10 @@ fn answer_implied(
         };
     }
     let (rows, columns) = given.take(step)?;
-    let values = values(&rows, &columns)?.ok();
-    let values = values.filter(|values| values.len() as u64 <= most);
-    Ok(values.map(Answer::Values))
+    let Some(batches) = all_batches(&rows, most)? else {
+        return Ok(None);
+    };
+    Ok(values(&batches, &columns)?.ok().map(Answer::Values))
 }
 
 /// Whether what `written` tests by IN of nested query `id` is a column of integers, as its set is to
@@ -555,7 +555,7 @@ fn answer_set(
     if sources.table(&table)?.files().rows() <= MAX_LISTED {
         let listed = capped(listed(&table).map_err(sql_error)?);
         let (rows, columns) = given.take(plan_nested(listed, sources, batch_rows, config)?)?;
-        if let Ok(values) = values(&rows, &columns)? {
+        if let Ok(values) = values(&batches(&rows)?, &columns)? {
             return Ok(Answer::Values(values));
         }
     }
@@ -726,9 +726,12 @@ fn null_value(columns: &StepColumns) -> Value {
     Value::Null(null_among(print, columns.numbers[0]))
 }
 
-/// The values of the first of `columns` in row frames `rows`, as literals, or why no list has
+/// The values of the first of `columns` in `batches`, as literals, or why no list has
 /// them: one is no literal, or together they are past [`MAX_SET_BYTES`].
-fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, WcolError>> {
+fn values(
+    batches: &[OwnedWcolBatch],
+    columns: &StepColumns,
+) -> WcolResult<Result<Vec<Value>, WcolError>> {
     let (column, number) = (&columns.results[0], columns.numbers[0]);
     // A literal's time is in microseconds.
     if let Print::Time { .. }
@@ -743,7 +746,7 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
         )));
     }
     let (mut values, mut listed) = (Vec::new(), 0usize);
-    for batch in batches(rows)? {
+    for batch in batches {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
         let found = of_column(&view, column.column)?;

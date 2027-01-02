@@ -4,7 +4,7 @@
 #[path = "../common/temp.rs"]
 mod temp;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -307,6 +307,81 @@ fn what_is_asked_of_a_joined_side_is_asked_of_its_rows() {
         for memory in [1 << 30, 48 << 20] {
             let [asked_of, same_of] = [&asked, &same].map(|sql| answer(&tables, sql, memory));
             assert_eq!(asked_of, same_of, "{asked}, {memory} bytes");
+        }
+    }
+}
+
+/// A big table and a small one whose keys, `step` apart, are few enough for a set of them to be worth
+/// a step: a row in 50 of each has none.
+fn of_few_keys(step: i64) -> (Rows, Rows) {
+    let keys = KEYS / 8;
+    let key = |row: i64| (row % 50 != 7).then_some(row % keys * step);
+    let big = (0..BIG_ROWS).map(|row| (key(row), row % 1_000));
+    let small = (0..keys).map(|row| (key(row), row % 10));
+    (big.collect(), small.collect())
+}
+
+/// A side with rows of no key gives every key it has, or its join does without them: of keys near
+/// each other, which its scans may give as bits, and of keys too far apart for that.
+#[test]
+fn a_side_with_null_keys_gives_all_its_keys_or_none() {
+    for step in [3, 10_000] {
+        let rows = of_few_keys(step);
+        let (_paths, tables) = files(&format!("null-keys-{step}"), &rows);
+        let (big, small) = &rows;
+        // Each key of the big table is the small one's whose value is its last digit.
+        let joined = big.iter().filter_map(|(key, _)| *key);
+        let joined = joined.filter(|key| key / step % 10 < 9).count();
+        let late = big.iter().filter(|(_, v)| *v >= 500);
+        let keys: HashSet<_> = late.map(|(key, _)| *key).collect();
+        let found = small
+            .iter()
+            .filter(|(key, v)| *v < 8 && key.is_some() && keys.contains(key));
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*) FROM big JOIN small ON big.k = small.k WHERE small.v < 9",
+                joined,
+            ),
+            (
+                "SELECT COUNT(*) FROM small WHERE small.v < 8 AND EXISTS \
+                 (SELECT 1 FROM big WHERE big.k = small.k AND big.v >= 500)",
+                found.count(),
+            ),
+        ] {
+            for memory in [1 << 30, 256 << 20] {
+                let found = answer(&tables, sql, memory);
+                let expected = serde_json::json!([[expected]]);
+                assert_eq!(found, expected, "{sql}, keys {step} apart, {memory} bytes");
+            }
+        }
+    }
+}
+
+/// A table of a subquery is its own, where a derived table or one that a LEFT JOIN pads has its name
+/// in the query around it.
+#[test]
+fn a_subquerys_table_is_not_its_readers_of_the_same_name() {
+    let (_paths, tables) = files("one-name", &of_few_keys(2));
+    let rows = "FROM big AS twin, big WHERE twin.k = big.k AND twin.k = small.k \
+                AND big.k = small.k AND big.v BETWEEN 500 AND 899";
+    for from in [
+        "(SELECT k, v % 7 AS v FROM big) AS named JOIN small ON named.k = small.k",
+        "big AS read LEFT JOIN small AS named ON named.k = read.k JOIN small ON small.k = read.k",
+    ] {
+        for asked in [
+            format!("EXISTS (SELECT 1 {rows})"),
+            format!("NOT EXISTS (SELECT 1 {rows})"),
+            format!("small.v * 100 < (SELECT AVG(big.v) {rows})"),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*) FROM {from} WHERE named.v = 3 AND small.v < 5 AND {asked}"
+            );
+            let [same, apart] = ["big", "other"].map(|name| {
+                let named = sql.replace("named", name);
+                answer(&tables, &named, 256 << 20)
+            });
+            assert_ne!(apart[0][0], 0, "{sql}");
+            assert_eq!(same, apart, "{sql}");
         }
     }
 }

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use wcol_cache::Blocks;
 use wcol_host::file_at::temp_file;
 use wcol_lake::Lake;
-use wcol_server::engine::Engine;
-use wcol_server::remote::{CacheFile, Remote};
-use wcol_server::tables::Table;
+use wcol_tables::engine::Engine;
+use wcol_tables::remote::{CacheFile, Remote};
+use wcol_tables::tables::Table;
 
 pub use lake::{expected, fixtures, serve, warehouse, Served, TOKEN};
 

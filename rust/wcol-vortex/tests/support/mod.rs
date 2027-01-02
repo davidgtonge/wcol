@@ -7,7 +7,7 @@ use std::fmt::Write;
 
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{FloatValues, IntValues, WcolColumn};
-use wcol_vortex::{open, Action, Config, Event, Footer, Opening, Scanner};
+use wcol_vortex::{open, Action, Batch, Config, Event, Footer, Opening, Scanner};
 
 /// A deterministic random source.
 pub struct Rng(pub u64);
@@ -111,17 +111,53 @@ impl Default for Run {
 
 /// Scans `columns` of `file` together, and digests each.
 pub fn scan(file: &[u8], columns: &[usize], run: &Run) -> WcolResult<Vec<Digest>> {
-    let footer = footer(file, 1 << 16)?;
+    let names = footer(file, 1 << 16)?;
     let mut digests: Vec<Digest> = columns
         .iter()
         .map(|&i| Digest {
-            name: footer.columns[i].name.clone(),
+            name: names.columns[i].name.clone(),
             rows: 0,
             crc: crc32fast::Hasher::new(),
         })
         .collect();
+    batches(file, columns, run, |batch| {
+        for (i, digest) in digests.iter_mut().enumerate() {
+            add_column(digest, &batch.column(i), batch.rows);
+        }
+    })?;
+    Ok(digests)
+}
+
+/// The rows of a file's one text column, `None` for NULL.
+pub fn text(file: &[u8]) -> WcolResult<Vec<Option<Vec<u8>>>> {
+    let mut rows = Vec::new();
+    batches(file, &[0], &Run::default(), |batch| {
+        let WcolColumn::Utf8 {
+            offsets,
+            bytes,
+            present,
+            ..
+        } = batch.column(0)
+        else {
+            panic!("no text");
+        };
+        rows.extend((0..batch.rows).map(|row| {
+            let value = &bytes[offsets[row] as usize..offsets[row + 1] as usize];
+            (present[row] != 0).then(|| value.to_vec())
+        }));
+    })?;
+    Ok(rows)
+}
+
+/// Gives `each` the batches of a scan of `columns` of `file`.
+pub fn batches(
+    file: &[u8],
+    columns: &[usize],
+    run: &Run,
+    mut each: impl FnMut(&Batch<'_>),
+) -> WcolResult<()> {
     let mut scanner = Scanner::new(
-        footer,
+        footer(file, 1 << 16)?,
         Config {
             columns: columns.to_vec(),
             batch_rows: run.batch_rows,
@@ -150,12 +186,10 @@ pub fn scan(file: &[u8], columns: &[usize], run: &Run) -> WcolResult<Vec<Digest>
             }
             Action::Batch(batch) => {
                 assert!((1..=run.batch_rows).contains(&batch.rows));
-                for (i, digest) in digests.iter_mut().enumerate() {
-                    add_column(digest, &batch.column(i), batch.rows);
-                }
+                each(&batch);
                 event = Event::Poll;
             }
-            Action::Done => return Ok(digests),
+            Action::Done => return Ok(()),
         }
     }
     panic!("the scan does not end");

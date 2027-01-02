@@ -16,7 +16,7 @@ The metadata's format is not read here. [`wcol-plan`](../wcol-plan) reads it and
 files to read. This crate fetches them and keeps them in memory between queries.
 
 It is built on `wcol-plan`, [`wcol-remote`](../wcol-remote), [`wcol-cache`](../wcol-cache) and
-`wcol-data`. Only [`wcol-server`](../wcol-server) uses it.
+`wcol-data`. [`wcol-tables`](../wcol-tables) and [`wcol-server`](../wcol-server) use it.
 
 ## Tests
 

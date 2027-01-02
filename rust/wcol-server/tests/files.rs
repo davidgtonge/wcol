@@ -19,8 +19,8 @@ use warehouse::TOKEN;
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_data::stop::Until;
-use wcol_server::engine::{Engine, Limits};
-use wcol_server::tables::{Table, Version};
+use wcol_tables::engine::{Engine, Limits};
+use wcol_tables::tables::{Table, Version};
 
 const LIMITS: Limits = Limits {
     workers: 2,

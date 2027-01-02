@@ -1512,19 +1512,34 @@ dependencies = [
  "wcol-athena",
  "wcol-cache",
  "wcol-data",
- "wcol-exec",
  "wcol-host",
  "wcol-http",
  "wcol-lake",
- "wcol-parquet",
  "wcol-plan",
  "wcol-remote",
  "wcol-request",
+ "wcol-tables",
 ]
 
 [[package]]
 name = "wcol-snappy"
 version = "0.1.0"
+
+[[package]]
+name = "wcol-tables"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "wcol",
+ "wcol-cache",
+ "wcol-data",
+ "wcol-exec",
+ "wcol-host",
+ "wcol-lake",
+ "wcol-parquet",
+ "wcol-plan",
+ "wcol-remote",
+]
 
 [[package]]
 name = "wcol-vortex"

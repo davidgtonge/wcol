@@ -2,7 +2,7 @@
 //! the first argument saying which:
 //!
 //! - `"columns"`, their names and types as JSON ([`values::describe`]): once, before any batch;
-//! - `"batch"`, its count of rows, then three arguments a column ([`values::column`]);
+//! - `"batch"`: one more is there for its reader to take ([`Gate::take`]);
 //! - `"failed"`, a code and a message, or `"ended"`: last. A query that its reader stopped fails as
 //!   one cancelled, which nobody is left to read.
 
@@ -12,10 +12,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use serde::Deserialize;
 use wcol::package::{code, part_of_memory, Connection, PANICKED};
 use wcol::query::{Batch, Column};
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::run_native::NativeError;
 
-use crate::gate::Gate;
+use crate::gate::{Gate, Values};
 use crate::napi::{Callback, Js};
 use crate::params::{values, Param};
 use crate::values::{column, describe, Form};
@@ -34,6 +34,9 @@ pub struct Request {
     form: Form,
 }
 
+/// The least memory a query may have: a task of it runs in no less.
+const LEAST_BYTES: u64 = 1 << 20;
+
 /// The memory a query runs within.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +44,26 @@ enum Memory {
     Bytes(u64),
     /// One of so many parts of what the process may use.
     Part(u64),
+}
+
+impl Memory {
+    /// It in bytes. A query of many at once may have been left next to nothing, which is no fault
+    /// of the query's own.
+    fn bytes(&self) -> WcolResult<u64> {
+        let bytes = match *self {
+            Self::Bytes(bytes) => bytes,
+            Self::Part(of) => part_of_memory(of)?,
+        };
+        if bytes < LEAST_BYTES {
+            let why = format!(
+                "each query has {bytes} bytes of memory, and needs {} MiB at the least: \
+                 raise `memory`, or lower the connection's `concurrency`",
+                LEAST_BYTES >> 20
+            );
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
+        Ok(bytes)
+    }
 }
 
 /// Run `request`'s query of `connection`, telling `to` its events, as far as `gate` lets it.
@@ -63,10 +86,7 @@ fn last(ran: WcolResult<()>) -> Vec<Js> {
 }
 
 fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let memory = match request.memory {
-        Memory::Bytes(bytes) => Ok(bytes),
-        Memory::Part(of) => part_of_memory(of),
-    };
+    let memory = request.memory.bytes();
     let until = gate.until();
     let asked = connection.query(request.sql, request.threads, memory, &until);
     let (mut query, threads) = asked?;
@@ -77,8 +97,8 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
             if !gate.pass() {
                 return Err(stopped());
             }
-            let event = batch_event(batch, &columns, request.form)?;
-            to.call(event);
+            gate.put(batch_values(batch, &columns, request.form)?);
+            to.call(vec!["batch".into()]);
             Ok(())
         })
     })
@@ -91,19 +111,18 @@ fn stopped() -> WcolError {
     NativeError::Cancelled.into()
 }
 
-/// A batch's event: its count of rows, then each of `columns`' values in `form`.
-fn batch_event(batch: Batch, columns: &[Column], form: Form) -> WcolResult<Vec<Js>> {
-    let mut event = vec!["batch".into(), Js::Number(batch.rows as f64)];
+/// A batch's count of rows, then each of `columns`' values in `form`.
+fn batch_values(batch: Batch, columns: &[Column], form: Form) -> WcolResult<Values> {
+    let mut made = vec![Js::Number(batch.rows as f64)];
     for (values, named) in batch.columns.into_iter().zip(columns) {
         let values = column(values, named.ty, form);
-        event.extend(values.map_err(|why| why.context(format!("column {}", named.name)))?);
+        made.extend(values.map_err(|why| why.context(format!("column {}", named.name)))?);
     }
-    Ok(event)
+    Ok(made)
 }
 
 #[cfg(test)]
 mod tests {
-    use wcol_data::error::ErrorClass;
     use wcol_data::{IntVec, OwnedColumn, OwnedData};
     use wcol_plan::plan::ResultType;
 
@@ -185,17 +204,16 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_is_its_count_of_rows_and_three_arguments_a_column() {
+    fn a_batch_is_its_count_of_rows_and_three_values_a_column() {
         let columns = [named("n", ResultType::Int64), named("d", ResultType::Date)];
         let batch = || Batch::new(2, vec![integers(vec![7, 8]), integers(vec![0, 393])]);
-        let event = batch_event(batch(), &columns, Form::Rows).unwrap();
-        assert_eq!(event.len(), 2 + 3 * 2);
-        assert_eq!((event[0].text(), event[1].number()), ("batch", 2.0));
-        assert_eq!(event[3].numbers::<i64>(), [7, 8]);
-        assert_eq!(event[6].text(), "1970-01-011971-01-29");
+        let made = batch_values(batch(), &columns, Form::Rows).unwrap();
+        assert_eq!((made.len(), made[0].number()), (1 + 3 * 2, 2.0));
+        assert_eq!(made[2].numbers::<i64>(), [7, 8]);
+        assert_eq!(made[5].text(), "1970-01-011971-01-29");
 
-        let event = batch_event(batch(), &columns, Form::Columns).unwrap();
-        assert_eq!(event[6].numbers::<i32>(), [0, 393]);
+        let made = batch_values(batch(), &columns, Form::Columns).unwrap();
+        assert_eq!(made[5].numbers::<i32>(), [0, 393]);
     }
 
     #[test]
@@ -214,7 +232,7 @@ mod tests {
             },
         };
         let batch = Batch::new(1, vec![integers(vec![1]), past]);
-        let why = batch_event(batch, &columns, Form::Columns).err().unwrap();
+        let why = batch_values(batch, &columns, Form::Columns).err().unwrap();
         assert_eq!(why.class(), ErrorClass::Refused);
         assert!(why
             .as_str()

@@ -13,8 +13,8 @@ use warehouse::{Served, TOKEN};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_data::stop::Until;
 use wcol_plan::plan::job::{Dialect, Sql};
-use wcol_server::engine::{Engine, Limits};
-use wcol_server::tables::{Table, Version};
+use wcol_tables::engine::{Engine, Limits};
+use wcol_tables::tables::{Table, Version};
 
 const BUDGET: u64 = 1 << 30;
 

@@ -21,9 +21,9 @@ use wcol_lake::Lake;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::config::{Config, Credentials};
 use wcol_remote::s3::S3;
-use wcol_server::engine::{Engine, Limits};
-use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
-use wcol_server::tables::Table;
+use wcol_tables::engine::{Engine, Limits};
+use wcol_tables::remote::{CacheFile, Remote, STORE_REQUESTS};
+use wcol_tables::tables::Table;
 
 const WORKERS: usize = 4;
 const MEMORY: u64 = 4 << 30;

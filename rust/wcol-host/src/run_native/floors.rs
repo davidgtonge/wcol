@@ -350,7 +350,8 @@ fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize
 }
 
 /// What the sets hold that `tasks`' scans and joins test for, and the tables they look rows up in: each once,
-/// as those that share one share its words, or the table.
+/// as those that share one share its words, or the table. So the integers that scans tell others of,
+/// a graph's the same ones.
 fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
     let tested = tasks.iter().flat_map(|task| match &task.program {
         TaskProgram::Scan(scan) => scan.sets(),
@@ -358,8 +359,8 @@ fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
         TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) => Vec::new(),
     });
     let mut sets: Vec<_> = tested.collect();
-    sets.sort_unstable_by_key(|set| set.place());
-    sets.dedup_by_key(|set| set.place());
+    sets.sort_unstable_by_key(|set| set.words.as_ptr());
+    sets.dedup_by_key(|set| set.words.as_ptr());
     let sets = sets.iter().map(|set| set.bytes() as u64).sum::<u64>();
 
     let computed = tasks.iter().flat_map(|task| match &task.program {
@@ -370,10 +371,13 @@ fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
     let mut lookups: Vec<_> = computed.filter_map(|column| column.expr.lookup()).collect();
     lookups.sort_unstable_by_key(|lookup| Arc::as_ptr(lookup));
     lookups.dedup_by_key(|lookup| Arc::as_ptr(lookup));
-    sets + lookups
-        .iter()
-        .map(|lookup| lookup.bytes() as u64)
-        .sum::<u64>()
+    let told = tasks.iter().find_map(|task| match &task.program {
+        TaskProgram::Scan(scan) => scan.tells(),
+        _ => None,
+    });
+    let told = told.map_or(0, |told| told.integers.bytes() as u64);
+    let lookups = lookups.iter().map(|lookup| lookup.bytes() as u64);
+    sets + told + lookups.sum::<u64>()
 }
 
 /// A task's floor, the part of it in its output slots, and a scan's own part, its graph's

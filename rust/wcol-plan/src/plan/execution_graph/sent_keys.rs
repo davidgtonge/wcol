@@ -2,10 +2,12 @@
 //! them before they are sent.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::{ExecutionTask, TaskProgram};
-use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput, Tells};
-use wcol_predicate::{Bits, Literal, Predicate};
+use wcol_exec::tasks::scan::program::told::{Integers, Told};
+use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
+use wcol_predicate::Bits;
 
 /// The integers of a column of each side of a join, which are to be equal. The probe side's scans
 /// open once the build side's have ended, and send no row of a key that those did not.
@@ -27,38 +29,37 @@ impl SentKeys {
         [0..build, build..build + probe]
     }
 
-    /// `tasks`, the graph's, where the build side's scans add each key they send to bits that the
-    /// probe side's test for: of one run alone. `None` where the graph has other tasks there.
-    pub fn told(&self, tasks: &[ExecutionTask]) -> Option<Vec<ExecutionTask>> {
-        let sent = Bits::within_span(self.least, self.span);
+    /// `tasks`, the graph's, for one run of it: the build side's scans tell of the keys they send, and
+    /// the probe side's have a last predicate that tests for none, in whose place goes the test for
+    /// those told of, given beside them, once the build side's have ended. `None` where the graph has
+    /// other tasks there.
+    pub fn told(&self, tasks: &[ExecutionTask]) -> Option<(Vec<ExecutionTask>, Told)> {
+        let integers = Arc::new(Integers::within(self.least, self.span));
+        let [tells, told] = self.columns.map(|column| Told {
+            column,
+            integers: Arc::clone(&integers),
+        });
         let [build, probe] = self.places();
         let mut tasks = tasks.to_vec();
-        for task in &mut tasks[build] {
+        for task in tasks.get_mut(build)? {
             let TaskProgram::Scan(scan) = &mut task.program else {
                 return None;
             };
             let ScanOutput::Rows(Rows {
-                send: RowSend::Hash { tells, .. },
+                send: RowSend::Hash { tells: of_scan, .. },
                 ..
             }) = &mut scan.output
             else {
                 return None;
             };
-            *tells = Some(Tells {
-                column: self.columns[0],
-                sent: sent.clone(),
-            });
+            *of_scan = Some(tells.clone());
         }
-        for task in &mut tasks[probe] {
+        for task in tasks.get_mut(probe)? {
             let TaskProgram::Scan(scan) = &mut task.program else {
                 return None;
             };
-            scan.filter.push(Predicate::In {
-                column: self.columns[1],
-                values: vec![Literal::Ints(sent.clone())],
-                negated: false,
-            });
+            scan.filter.push(told.test(Bits::none()));
         }
-        Some(tasks)
+        Some((tasks, told))
     }
 }

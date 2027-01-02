@@ -254,10 +254,12 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
         reserve_to_run(tasks, ports, edges, executor.into(), budget)
     };
     // A graph with no room for the keys runs without them.
-    let told = (graph.sent_keys.as_ref())
-        .and_then(|keys| Some((reserve(&keys.told(tasks)?).ok()?, keys)));
-    let (reserved, waits) = match told {
-        Some((reserved, keys)) => (reserved, Some(Waits::of(keys))),
+    let waiting = graph.sent_keys.as_ref().and_then(|keys| {
+        let (tasks, told) = keys.told(tasks)?;
+        Some((reserve(&tasks).ok()?, Waits::of(keys), told))
+    });
+    let (reserved, waiting) = match waiting {
+        Some((reserved, waits, told)) => (reserved, Some((waits, told))),
         None => (reserve(tasks)?, None),
     };
     let mut ends: Vec<Ends> = tasks.iter().map(|_| Ends::default()).collect();
@@ -267,10 +269,16 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
         ends[wire.from].outs.push(out);
     }
     let wired = wiring.tasks.into_iter().zip(ends);
-    Ok(Prepared {
-        waits,
-        ..assemble(tasks, reserved, wired, sources, executor, sink)?
-    })
+    let mut prepared = assemble(tasks, reserved, wired, sources, executor, sink)?;
+    if let Some((waits, told)) = waiting {
+        for slot in &mut prepared.tasks[waits.tasks.clone()] {
+            if let Slot::Unopened { task, .. } = slot {
+                task.told = Some(told.clone());
+            }
+        }
+        prepared.waits = Some(waits);
+    }
+    Ok(prepared)
 }
 
 /// The ends of its edges that a task holds.
@@ -306,6 +314,7 @@ fn assemble<W: Write, E>(
             ins: ends.ins,
             spill: Spill::default(),
             table: held_table(task, sources)?,
+            told: None,
         };
         slots.push(Slot::Unopened { task, queued: true });
     }

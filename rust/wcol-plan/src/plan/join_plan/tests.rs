@@ -561,6 +561,104 @@ fn each_equality_of_each_side_is_a_key_part() {
     }
 }
 
+/// The columns that the build side's scans tell of and the probe side's test, of `sql`'s join of two
+/// tables of `footer`, on a host of its files whose memory is `memory`.
+fn sent_keys(sql: &str, footer: Plan, memory: Option<usize>) -> Option<[u32; 2]> {
+    let names = Names::default();
+    let written = parse_sql(sql.into(), &[], &names, None).unwrap();
+    let (query, written) = inline(&written, &[]).unwrap();
+    let sources = hits(footer);
+    let config = PhysicalPlannerConfig {
+        graph_rows: Some(100_000),
+        memory: memory.map(|graph| GraphMemory {
+            graph,
+            scans: 1 << 30,
+        }),
+        ..PhysicalPlannerConfig::default()
+    };
+    let join = plan_join(query, &written, &sources).unwrap();
+    let (exec, _, _) = join.place(8192, &config).unwrap();
+    let ExecutionPlan::Graph(ExecutionGraph { sent_keys, .. }) = &exec else {
+        panic!("a join plans a graph");
+    };
+    let keys = (*sent_keys)?;
+    // The build side's scans come first in the graph, then the probe side's.
+    let (_, program) = joins(&exec)[0];
+    assert_eq!(keys.scans, [program.build_ports, program.probe_ports]);
+    Some(keys.columns)
+}
+
+/// The probe side tests for the keys that the build side sends where the join drops a probe row of no
+/// match, whichever side that is, and keeps few enough of the build side's. An INNER JOIN's second
+/// side, which is filtered, builds, and a LEFT JOIN's first.
+#[test]
+fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
+    let keys = |sql: &str| sent_keys(&format!("SELECT COUNT(*) FROM {sql}"), large(), None);
+    const ON: &str = "ON a.n = b.n AND b.id < 1000";
+    let of_n = Some([1, 1]);
+    for (sql, expected) in [
+        (format!("hits a JOIN hits b {ON}"), of_n),
+        (format!("hits a SEMI JOIN hits b {ON}"), of_n),
+        (format!("hits a ANTI JOIN hits b {ON}"), None),
+        (format!("hits a LEFT JOIN hits b {ON}"), None),
+        (format!("hits a FULL JOIN hits b {ON}"), None),
+        (
+            "hits a LEFT JOIN hits b ON a.n = b.n WHERE a.id < 1000".into(),
+            of_n,
+        ),
+        // Every row, or most of them.
+        ("hits a JOIN hits b ON a.n = b.n".into(), None),
+        (
+            "hits a JOIN hits b ON a.n = b.n AND b.g <> 'x'".into(),
+            None,
+        ),
+        // NULL is a key as any other, which no bits hold; the other part of the key is not.
+        (
+            "hits a JOIN hits b ON a.n IS NOT DISTINCT FROM b.n AND b.id < 1000".into(),
+            None,
+        ),
+        (
+            "hits a JOIN hits b ON a.id IS NOT DISTINCT FROM b.id AND a.s = b.s AND a.n = b.n \
+             AND b.id < 1000"
+                .into(),
+            of_n,
+        ),
+        // A text, and what a scan computes.
+        (
+            "hits a JOIN hits b ON a.s = b.s AND b.id < 1000".into(),
+            None,
+        ),
+    ] {
+        assert_eq!(keys(&sql), expected, "{sql}");
+    }
+    // The probe side reads those of a list already, as it does of a set found for it.
+    let sql = "SELECT COUNT(*) FROM hits a JOIN hits b ON a.n = b.n AND b.id = 3";
+    assert_eq!(sent_keys(sql, tiny(), None), of_n);
+    let listed = format!("{sql} AND a.n IN (10, 30, 70)");
+    assert_eq!(sent_keys(&listed, tiny(), None), None);
+}
+
+/// Where no host says what a graph is worth, as one whose files come from afar does not, no scan
+/// waits for another; nor does one where the bits take more than a set may, or than a probe row each.
+#[test]
+fn no_keys_are_told_of_where_the_bits_cost_more_than_the_rows() {
+    let sql = "SELECT COUNT(*) FROM hits a JOIN hits b ON a.n = b.n AND b.id < 1000";
+    let exec = plan(sql, large(), CrossSlot::Thread).unwrap();
+    assert!(matches!(exec, ExecutionPlan::Graph(graph) if graph.sent_keys.is_none()));
+    // 32 MB of bits.
+    assert!(sent_keys(sql, large(), Some(4 << 30)).is_some());
+    assert!(sent_keys(sql, large(), Some(64 << 20)).is_none());
+    let mut far = large();
+    for chunk in &mut far.chunks {
+        chunk.int_range = chunk.int_range.map(|(min, _)| (min, min + (1 << 40)));
+    }
+    assert!(sent_keys(sql, far, None).is_none());
+    // A file without its range in the footer.
+    let mut unknown = large();
+    unknown.chunks[1].int_range = None;
+    assert!(sent_keys(sql, unknown, None).is_none());
+}
+
 /// An INNER or a FULL JOIN builds the side that sends fewer bytes, the left of equals; so does a
 /// LEFT JOIN, but the right of equals; a SEMI or ANTI JOIN builds the right, whatever its size.
 #[test]

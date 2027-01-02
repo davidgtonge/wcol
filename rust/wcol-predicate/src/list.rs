@@ -1,6 +1,5 @@
 //! The numbers of an `IN`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
@@ -20,21 +19,12 @@ enum Numbers {
 }
 
 /// The numbers `least + i` for each bit `i` that is set. A clone shares them, so that a set is held
-/// once however many scans test for it, and scans may add to it together ([`Bits::add`]), each
-/// before any that tests for it opens.
-#[derive(Clone, Debug)]
+/// once however many scans test for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bits {
     pub least: i64,
-    words: Arc<[AtomicU64]>,
+    pub words: Arc<[u64]>,
 }
-
-impl PartialEq for Bits {
-    fn eq(&self, other: &Self) -> bool {
-        self.least == other.least && self.words().eq(other.words())
-    }
-}
-
-impl Eq for Bits {}
 
 /// The most numbers a list compares with each in turn.
 pub(crate) const FEW: usize = 8;
@@ -48,61 +38,8 @@ pub(crate) const BITS_BYTES: usize = 128 << 10;
 impl Bits {
     /// Of no number.
     pub fn none() -> Self {
-        Self::within_span(0, 0)
-    }
-
-    /// Of none yet of the `span` numbers from `least` on, the only ones it can hold. Made where it
-    /// is shared from: a copy would hold them twice.
-    pub fn within_span(least: i64, span: u64) -> Self {
-        let words = (0..span.div_ceil(64)).map(|_| AtomicU64::new(0));
-        Self {
-            least,
-            words: words.collect(),
-        }
-    }
-
-    /// Those whose bits the `count` words that `next` gives have, from `least` on.
-    pub fn read<E>(
-        least: i64,
-        count: usize,
-        mut next: impl FnMut() -> Result<u64, E>,
-    ) -> Result<Self, E> {
-        let bits = Self::within_span(least, count as u64 * 64);
-        for word in bits.words.iter() {
-            word.store(next()?, Ordering::Relaxed);
-        }
-        Ok(bits)
-    }
-
-    /// Each 64 of them, in order.
-    pub fn words(&self) -> impl ExactSizeIterator<Item = u64> + Clone + '_ {
-        self.words.iter().map(|word| word.load(Ordering::Relaxed))
-    }
-
-    /// Word `at` of [`Self::words`].
-    #[inline(always)]
-    pub fn word(&self, at: usize) -> Option<u64> {
-        Some(self.words.get(at)?.load(Ordering::Relaxed))
-    }
-
-    /// Whether the other holds its numbers in the same place.
-    pub fn place(&self) -> *const () {
-        self.words.as_ptr().cast()
-    }
-
-    /// Add `v`, if it lies where a bit is its own: in every clone.
-    #[inline(always)]
-    pub fn add(&self, v: i64) {
-        let bit = v.wrapping_sub(self.least) as u64;
-        let word = usize::try_from(bit / 64).ok();
-        let Some(word) = word.and_then(|at| self.words.get(at)) else {
-            return;
-        };
-        let own = 1 << (bit % 64);
-        // Most are there already where many rows share a key, and a load is shared by all threads.
-        if word.load(Ordering::Relaxed) & own == 0 {
-            word.fetch_or(own, Ordering::Relaxed);
-        }
+        let words = Arc::from([]);
+        Self { least: 0, words }
     }
 
     /// `numbers`, more than none, where they lie close enough for `most_bytes` to hold them.
@@ -112,9 +49,14 @@ impl Bits {
         if span / 8 >= most_bytes as u64 {
             return None;
         }
-        let bits = Self::within_span(least, span + 1);
-        numbers.for_each(|number| bits.add(number));
-        Some(bits)
+        // Made where it is shared from: a copy would hold them twice.
+        let mut words: Arc<[u64]> = (0..=span as usize / 64).map(|_| 0).collect();
+        let own = Arc::make_mut(&mut words);
+        for number in numbers {
+            let bit = number.abs_diff(least);
+            own[bit as usize / 64] |= 1 << (bit % 64);
+        }
+        Some(Self { least, words })
     }
 
     /// Of the `span` numbers from `least` on, those whose bits `words` have, each 32 of them and how
@@ -124,13 +66,16 @@ impl Bits {
         span: u64,
         mut words: impl Iterator<Item = (u32, u32)>,
     ) -> Option<Self> {
-        let joined = Self::within_span(least, span);
+        let mut joined: Arc<[u64]> = (0..span.div_ceil(64)).map(|_| 0).collect();
+        let own = Arc::make_mut(&mut joined);
         words.try_for_each(|(at, bits)| {
-            let word = joined.words.get(at as usize / 2)?;
-            word.fetch_or(u64::from(bits) << (at % 2 * 32), Ordering::Relaxed);
+            *own.get_mut(at as usize / 2)? |= u64::from(bits) << (at % 2 * 32);
             Some(())
         })?;
-        Some(joined)
+        Some(Self {
+            least,
+            words: joined,
+        })
     }
 
     /// What they hold.
@@ -140,7 +85,7 @@ impl Bits {
 
     /// How many numbers they are.
     pub fn count(&self) -> usize {
-        self.words().map(|w| w.count_ones() as usize).sum()
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// How many of them lie within `min..=max`.
@@ -167,8 +112,7 @@ impl Bits {
         };
         let from = first as usize / 64;
         let words = &self.words[from..(past.div_ceil(64) as usize).max(from)];
-        (words.iter().zip(from as u64..)).map(move |(word, at)| {
-            let word = word.load(Ordering::Relaxed);
+        (words.iter().zip(from as u64..)).map(move |(&word, at)| {
             let low = first.saturating_sub(at * 64);
             let high = ((at + 1) * 64).saturating_sub(past);
             word & (u64::MAX << low) & (u64::MAX >> high)
@@ -181,14 +125,14 @@ impl Bits {
         let bit = v.wrapping_sub(self.least) as u64;
         let word = usize::try_from(bit / 64)
             .ok()
-            .and_then(|at| self.word(at));
+            .and_then(|at| self.words.get(at));
         word.is_some_and(|word| word >> (bit % 64) & 1 == 1)
     }
 
     fn iter(&self) -> impl Iterator<Item = i64> + '_ {
         let bits = |word: u64| (0..64).filter(move |bit| word >> bit & 1 == 1);
-        (self.words().zip(0..))
-            .flat_map(move |(word, at)| bits(word).map(move |bit| self.least + (at * 64 + bit)))
+        (self.words.iter().zip(0..))
+            .flat_map(move |(&word, at)| bits(word).map(move |bit| self.least + (at * 64 + bit)))
     }
 }
 

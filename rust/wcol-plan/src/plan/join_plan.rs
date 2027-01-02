@@ -20,19 +20,19 @@ use crate::plan::result::result_columns;
 use crate::plan::scans::scan_output;
 use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, KeyKind, OutputItem, Query, Reads,
-    SelectItem,
+    break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, KeyKind, OutputItem, Query,
+    Reads, SelectItem,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::NodeId;
-use wcol_predicate::Predicate;
 use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Side, Sides};
 use wcol_exec::tasks::scan::program::{
     Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource,
 };
+use wcol_predicate::Predicate;
 
 /// The part of the probe side's keys past which the build side's drop too few of its rows for it to
 /// wait for them.
@@ -157,8 +157,8 @@ impl PlannedJoin<'_> {
         } = self;
         let bytes = [0, 1].map(|at| sent_bytes(&tables[at].files, &split.sides[at].plan));
         let rows = tables.each_ref().map(|table| table.files.rows());
-        let parts = [0, 1]
-            .map(|at| kept_part(&split.sides[at].plan.filter, tables[at].files.objects()));
+        let parts =
+            [0, 1].map(|at| kept_part(&split.sides[at].plan.filter, tables[at].files.objects()));
         let kept = [0, 1].map(|at| (bytes[at] as f64 * parts[at]) as u64);
         let roles = Roles::of(self.kind, kept);
         let tasks = join_task_count(
@@ -200,7 +200,12 @@ impl PlannedJoin<'_> {
         let join = |stage: ScanProgram| self.program(roles, ports, stage);
         let graph_over = |stages| shape_graph(&plan, stages, config, &result);
         let graph = ExecutionGraph {
-            sent_keys: self.sent_keys(roles, ports, rows[roles.build] as f64 * parts[roles.build], config),
+            sent_keys: self.sent_keys(
+                roles,
+                ports,
+                rows[roles.build] as f64 * parts[roles.build],
+                config,
+            ),
             ..build_join_graph(stages, graph_over, side_scans, join, config)?
         };
         let columns = StepColumns::new(result, output);

@@ -335,7 +335,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
         // Opened here if it never ran, outside the lock.
         let task = match task {
             Taken::Open(task) => task,
-            Taken::Unopened(unopened) => match caught(unopened.id, || unopened.session(room)) {
+            Taken::Unopened(mut unopened) => match caught(unopened.id, || unopened.session(room)) {
                 Ok(session) => unopened.opened(session),
                 Err(error) => {
                     state = shared.lock();

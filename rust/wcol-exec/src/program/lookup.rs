@@ -130,7 +130,7 @@ impl Lookup {
     /// A lookup of `keys`, with no column yet.
     fn keyed(keys: Bits) -> Self {
         let mut count = 0;
-        let before = keys.words().map(|word| {
+        let before = keys.words.iter().map(|word| {
             let before = count;
             count += word.count_ones();
             before
@@ -159,7 +159,7 @@ impl Lookup {
     pub fn place(&self, key: i64) -> Option<u32> {
         let bit = key.wrapping_sub(self.keys.least) as u64;
         let at = usize::try_from(bit / 64).ok()?;
-        let (word, before) = (self.keys.word(at)?, *self.before.get(at)?);
+        let (word, before) = (*self.keys.words.get(at)?, *self.before.get(at)?);
         let own = 1u64 << (bit % 64);
         (word & own != 0).then(|| before + (word & (own - 1)).count_ones())
     }

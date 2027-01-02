@@ -18,7 +18,8 @@ use wcol_data::{mask, OwnedWcolBatch, RowBatchWcsEgress, SendDictionaries, WcolB
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 use crate::tasks::output::combine::{route, RowHashes};
-use crate::tasks::scan::program::{RowSend, Tells};
+use crate::tasks::scan::program::told::Told;
+use crate::tasks::scan::program::RowSend;
 
 /// What a sink, and the task writing rows through it, keep besides the rows: the egress's
 /// tables of dictionary entries and rows sent, its queue and its frame's layout, and the
@@ -55,7 +56,7 @@ pub(crate) enum RowSink {
     Hash {
         hashes: Box<RowHashes>,
         ports: Vec<PartPort>,
-        tells: Option<Tells>,
+        tells: Option<Told>,
     },
     /// Parquet bytes on port 0: one file, or `partitioned.rs`'s frames for several.
     Parquet {
@@ -257,7 +258,9 @@ impl RowSink {
             tells,
         } = self
         {
-            tells.iter().try_for_each(|tells| tells.of(view, selected))?;
+            tells
+                .iter()
+                .try_for_each(|tells| tells.add(view, selected))?;
             return push_by_hash(hashes, ports, view, selected);
         }
         let batch = OwnedWcolBatch::from_view(view, selected)?;

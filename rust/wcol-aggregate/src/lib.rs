@@ -75,7 +75,7 @@ use budget::{bytes, dims, floor_held, growth_bytes, held_key, written_at};
 use checked::{filled, lengthen, mul, regrow, vec_with};
 pub use columns::Widths;
 pub use combine::CombineStats;
-pub use config::{Config, ConfigError, CountBound, Cut, Emit, Invalid, Limit};
+pub use config::{Bound, Config, ConfigError, Cut, Emit, Invalid, Limit};
 use frame::DecodeError;
 use grow::{opening, ORDER_BYTES};
 pub use key::{fingerprint, Fold, Layout};

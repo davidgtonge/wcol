@@ -4,12 +4,12 @@ use crate::host::{config, run, NEVER};
 use crate::inputs::{
     grouped_aggs, grouped_schema, input, int_stat, snapshot, stream_of, Keys, Pairs, Rng,
 };
-use crate::oracle::{assert_top, oracle, read_output, Summary};
+use crate::oracle::{assert_top, oracle, read_output, Summary, Value};
 use crate::partials::{PartialAggSpec, PartialKeyPart, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::MAX_PAYLOAD;
-use wcol_aggregate::{frame, Config, ConfigError, CountBound, Cut, Invalid, Limit, Reducer};
+use wcol_aggregate::{frame, Bound, Config, ConfigError, Cut, Invalid, Limit, Reducer};
 
 #[test]
 fn a_ranked_query_outputs_the_top_groups_resident_or_spilled() {
@@ -323,22 +323,47 @@ fn having_drops_groups_before_a_cut_resident_or_spilled() {
     let payloads: Vec<PartialSnapshot> = streams.iter().flat_map(|(_, p)| p.clone()).collect();
     let (all, _) = oracle(&grouped_aggs(), &payloads);
     let bytes: Vec<Vec<u8>> = streams.into_iter().map(|(b, _)| b).collect();
-    let mut counts: Vec<u64> = all.values().map(|stats| stats[0].0).collect();
-    counts.sort_unstable();
-    let median = counts[counts.len() / 2];
-    assert!(counts[0] < median && median < counts[counts.len() - 1]);
-    // At least, at most and exactly the median, and no count at all.
-    for (min, max) in [(median, u64::MAX), (0, median), (median, median), (1, 0)] {
+    // A group's count, or its sum, which one of no values has none of.
+    let held = |stats: &[(u64, Option<Value>)], aggregate: usize| match &stats[aggregate] {
+        (count, _) if aggregate == 0 => Some(i128::from(*count)),
+        (_, Some(Value::Int(sum))) => Some(*sum),
+        (_, none) => {
+            assert!(none.is_none(), "{none:?} is no integer");
+            None
+        }
+    };
+    let median = |aggregate| {
+        let mut held: Vec<i128> = (all.values()).filter_map(|s| held(s, aggregate)).collect();
+        held.sort_unstable();
+        let median = held[held.len() / 2];
+        assert!(held[0] < median && median < held[held.len() - 1]);
+        median
+    };
+    let (count, sum) = (median(0), median(1).abs().max(1));
+    assert!(all.values().any(|stats| held(stats, 1).is_none()));
+    let bound = |aggregate, min, max| Bound {
+        aggregate,
+        min,
+        max,
+    };
+    for having in [
+        // At least, at most and exactly the median, and no count at all.
+        bound(0, count, i128::MAX),
+        bound(0, 0, count),
+        bound(0, count, count),
+        bound(0, 1, 0),
+        // Sums of either sign, never one of no values.
+        bound(1, sum, i128::MAX),
+        bound(1, i128::MIN, -sum),
+    ] {
         let kept: Summary = all
             .iter()
-            .filter(|(_, stats)| (min..=max).contains(&stats[0].0))
+            .filter(|(_, stats)| {
+                held(stats, having.aggregate).is_some_and(|value| having.holds(value))
+            })
             .map(|(key, stats)| (key.clone(), stats.clone()))
             .collect();
-        let having = Some(CountBound {
-            aggregate: 0,
-            min,
-            max,
-        });
+        let having = Some(having);
         for cut in [Cut::None, Cut::Rank(0), Cut::Least, Cut::Any] {
             let limit = Limit {
                 skip: 0,
@@ -367,11 +392,11 @@ fn having_drops_groups_before_a_cut_resident_or_spilled() {
 }
 
 #[test]
-fn having_must_bound_a_count_of_whole_groups() {
-    let bound = |aggregate| CountBound {
+fn having_must_bound_a_count_or_a_sum_of_whole_groups() {
+    let bound = |aggregate, min| Bound {
         aggregate,
-        min: 2,
-        max: u64::MAX,
+        min,
+        max: i128::MAX,
     };
     let count = |kind, column| AggSpec {
         kind,
@@ -385,18 +410,23 @@ fn having_must_bound_a_count_of_whole_groups() {
     )
     .unwrap();
     let ungrouped = Schema::new(&[], vec![count(AggKind::CountStar, u32::MAX)]).unwrap();
-    for (schema, aggregate) in [
-        (grouped_schema(), 1),
-        (grouped_schema(), 99),
-        (pairs, 0),
-        (ungrouped, 0),
+    for (schema, aggregate, min) in [
+        // A sum's that holds 0, which a group of no values holds too.
+        (grouped_schema(), 1, 0),
+        (grouped_schema(), 2, 2),
+        (grouped_schema(), 4, 2),
+        (grouped_schema(), 99, 2),
+        (pairs, 0, 2),
+        (ungrouped, 0, 2),
     ] {
         let mut c = config(schema, 1, 10, 0);
-        c.limit.having = Some(bound(aggregate));
+        c.limit.having = Some(bound(aggregate, min));
         let why = Invalid::Having;
         assert_eq!(Reducer::bytes_for(&c), Err(ConfigError::Invalid(why)));
     }
-    let mut c = config(grouped_schema(), 1, 10, 0);
-    c.limit.having = Some(bound(0));
-    assert!(Reducer::new(c).is_ok());
+    for (aggregate, min) in [(0, 0), (1, 1)] {
+        let mut c = config(grouped_schema(), 1, 10, 0);
+        c.limit.having = Some(bound(aggregate, min));
+        assert!(Reducer::new(c).is_ok());
+    }
 }

@@ -42,13 +42,14 @@ pub(super) fn run<W: Write>(
 ) -> Result<(Vec<Ended<W>>, Memory), NativeError> {
     let Prepared {
         tasks,
+        waits,
         claims,
         pool,
         executor: order,
     } = prepared;
     let mut sched = Sched {
         tiers: tasks.iter().map(Slot::tier).collect(),
-        table: Table::new(tasks, claims, pool),
+        table: Table::new(tasks, waits, claims, pool),
         sources,
         stop,
         pending: Vec::new(),

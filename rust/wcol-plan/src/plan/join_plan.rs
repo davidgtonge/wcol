@@ -4,7 +4,8 @@
 //! JOIN builds the side taken to send less once filtered; a SEMI or ANTI JOIN its right side, and
 //! probes with the left, whose rows it keeps.
 
-use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
+use crate::plan::column_types::key_kind;
+use crate::plan::execution_graph::{build_join_graph, ExecutionGraph, ExecutionPlan, SentKeys};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     join_shape, join_task_count, may_be_infinite, row_id_column, GraphMemory, LeafStats,
@@ -19,7 +20,7 @@ use crate::plan::result::result_columns;
 use crate::plan::scans::scan_output;
 use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
-    break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, OutputItem, Query, Reads,
+    break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, KeyKind, OutputItem, Query, Reads,
     SelectItem,
 };
 use crate::plan::table_files::TableFiles;
@@ -27,10 +28,15 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::NodeId;
+use wcol_predicate::Predicate;
 use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Side, Sides};
 use wcol_exec::tasks::scan::program::{
     Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource,
 };
+
+/// The part of the probe side's keys past which the build side's drop too few of its rows for it to
+/// wait for them.
+const MOST_SENT: f64 = 0.5;
 
 mod kept;
 mod split;
@@ -151,10 +157,9 @@ impl PlannedJoin<'_> {
         } = self;
         let bytes = [0, 1].map(|at| sent_bytes(&tables[at].files, &split.sides[at].plan));
         let rows = tables.each_ref().map(|table| table.files.rows());
-        let kept = [0, 1].map(|at| {
-            let part = kept_part(&split.sides[at].plan.filter, tables[at].files.objects());
-            (bytes[at] as f64 * part) as u64
-        });
+        let parts = [0, 1]
+            .map(|at| kept_part(&split.sides[at].plan.filter, tables[at].files.objects()));
+        let kept = [0, 1].map(|at| (bytes[at] as f64 * parts[at]) as u64);
         let roles = Roles::of(self.kind, kept);
         let tasks = join_task_count(
             bytes[roles.build],
@@ -194,13 +199,58 @@ impl PlannedJoin<'_> {
         let ports = side_scans.each_ref().map(|scans| scans.len() as u32);
         let join = |stage: ScanProgram| self.program(roles, ports, stage);
         let graph_over = |stages| shape_graph(&plan, stages, config, &result);
-        let graph = build_join_graph(stages, graph_over, side_scans, join, config)?;
+        let graph = ExecutionGraph {
+            sent_keys: self.sent_keys(roles, ports, rows[roles.build] as f64 * parts[roles.build], config),
+            ..build_join_graph(stages, graph_over, side_scans, join, config)?
+        };
         let columns = StepColumns::new(result, output);
         Ok((
             ExecutionPlan::Graph(graph),
             WcolPhysicalPlan::Scans(plan),
             columns,
         ))
+    }
+
+    /// The keys that the build side's scans, taken to send `sent` rows, are to tell the probe side's
+    /// of, `scans` of each: where the join drops probe rows of no match, and they are few enough
+    /// beside the probe side's.
+    fn sent_keys(
+        &self,
+        roles: Roles,
+        scans: [u32; 2],
+        sent: f64,
+        config: &PhysicalPlannerConfig,
+    ) -> Option<SentKeys> {
+        // Of files that come from afar, waiting to read costs more than it spares.
+        config.graph_rows?;
+        match join_kind(self.kind, roles) {
+            JoinKind::Inner | JoinKind::Semi | JoinKind::Outer(Side::Build) => {}
+            JoinKind::Outer(Side::Probe) | JoinKind::Full | JoinKind::Anti => return None,
+        }
+        let order = [roles.build, roles.probe];
+        let probe = &self.split.sides[roles.probe].plan;
+        let rows = self.tables[roles.probe].files.rows();
+        let room = config.memory.map_or(usize::MAX, |memory| memory.set()) as u64;
+        let keys = self.split.keys.iter().enumerate();
+        keys.filter(|(_, key)| !key.null_safe).find_map(|(at, _)| {
+            let columns = order.map(|side| self.split.sides[side].hashed[at]);
+            let range = |of: usize| {
+                let (table, column) = (&self.tables[order[of]], columns[of]);
+                let leaf = table.files.leaves().ok()?.get(column as usize)?;
+                let range = table.metadata.leaf(column)?.int_range;
+                range.filter(|_| key_kind(leaf) == Some(KeyKind::Integer))
+            };
+            let (build, probed) = (range(0)?, range(1)?);
+            let (least, most) = (build.0.max(probed.0), build.1.min(probed.1));
+            let span = most.checked_sub(least)?.checked_add(1).filter(|&span| span > 0)? as u64;
+            let is_listed = |one: &Predicate| {
+                matches!(one, Predicate::In { column, negated: false, .. } if *column == columns[1])
+            };
+            let pays = sent <= rows.min(span) as f64 * MOST_SENT
+                && span / 8 <= rows.min(room)
+                && !probe.filter.iter().any(is_listed);
+            pays.then_some(SentKeys { scans, columns, least, span })
+        })
     }
 
     /// The joined rows' columns: each table's, those of a side the join pads with NULLs
@@ -388,6 +438,7 @@ fn sent_by_key(
         send: RowSend::Hash {
             keys: keys.to_vec(),
             partitions: tasks,
+            tells: None,
         },
     };
     if let Some(work) = &mut scan.work {

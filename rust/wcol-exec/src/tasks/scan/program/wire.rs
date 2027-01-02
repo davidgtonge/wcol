@@ -291,7 +291,9 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     push_export_columns(out, columns);
                     push_u32_list(out, partition_columns);
                 }
-                RowSend::Hash { keys, partitions } => {
+                RowSend::Hash {
+                    keys, partitions, ..
+                } => {
                     out.push(4);
                     push_u32_list(out, keys);
                     push_u32(out, *partitions);
@@ -350,6 +352,7 @@ pub(crate) fn decode_output(cur: &mut Cursor<'_>) -> Result<ScanOutput, Malforme
                 4 => RowSend::Hash {
                     keys: cur.list(Cursor::u32)?,
                     partitions: cur.u32()?,
+                    tells: None,
                 },
                 #[cfg(feature = "kmeans")]
                 3 => RowSend::Resident(crate::kernels::kmeans::KMeansConfig {

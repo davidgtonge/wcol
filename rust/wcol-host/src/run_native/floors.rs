@@ -358,8 +358,8 @@ fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
         TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) => Vec::new(),
     });
     let mut sets: Vec<_> = tested.collect();
-    sets.sort_unstable_by_key(|set| set.words.as_ptr());
-    sets.dedup_by_key(|set| set.words.as_ptr());
+    sets.sort_unstable_by_key(|set| set.place());
+    sets.dedup_by_key(|set| set.place());
     let sets = sets.iter().map(|set| set.bytes() as u64).sum::<u64>();
 
     let computed = tasks.iter().flat_map(|task| match &task.program {

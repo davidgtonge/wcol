@@ -27,6 +27,8 @@ use crate::tasks::scan::program::scanner::{
 };
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::WcolResult;
+use wcol_data::WcolBatch;
 use wcol_parquet::Budgets;
 use wcol_predicate::{Bits, Literal, Predicate};
 
@@ -520,6 +522,27 @@ pub struct TopK {
     pub n: u64,
 }
 
+/// The integers of `column` in the rows a scan sends, which it adds to those that other scans `sent`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tells {
+    pub column: u32,
+    pub sent: Bits,
+}
+
+impl Tells {
+    /// Of the rows of `batch` that `selected` keeps (mask words; all without).
+    pub(crate) fn of(&self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<()> {
+        let mut columns = batch.columns.iter();
+        let column = columns.find(|column| column.column() == self.column);
+        let column = column.ok_or("a scan tells of a column it does not send")?;
+        column.each_int(batch.row_count, selected, |_, value| {
+            if let Some(value) = value {
+                self.sent.add(value);
+            }
+        })
+    }
+}
+
 /// Where a scan's rows go.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowSend {
@@ -533,7 +556,12 @@ pub enum RowSend {
     },
     /// Row frames to `partitions` tasks, one port each: a row goes to the partition its key of
     /// columns `keys` hashes to, as the aggregate's exchange sends that key's group.
-    Hash { keys: Vec<u32>, partitions: u32 },
+    Hash {
+        keys: Vec<u32>,
+        partitions: u32,
+        /// What a native host has the scan tell of its rows, in no program it encodes.
+        tells: Option<Tells>,
+    },
     /// Parquet written here, on port 0, its file's `columns` the output's, in order. Non-empty
     /// `partition_columns` writes a file per value.
     Parquet {

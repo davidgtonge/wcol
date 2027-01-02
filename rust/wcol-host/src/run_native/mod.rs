@@ -75,6 +75,7 @@ pub use memory::{room_to_grow, Memory};
 pub use run::{Asked, BadTransition, Life, State};
 pub use single::Order;
 use spill::Spill;
+use table::Waits;
 use task::{Program, Slot, Unopened};
 pub use threads::{Threads, IO_PLACES};
 use wiring::{wire, TaskPorts};
@@ -219,6 +220,7 @@ fn reserved(
 /// or [`Threads`], that they are reserved for and run on.
 pub struct Prepared<W, E> {
     tasks: Vec<Slot<W>>,
+    waits: Option<Waits>,
     claims: Claims,
     pool: Pool,
     executor: E,
@@ -242,17 +244,22 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
     executor: E,
     sink: impl FnMut(u32) -> WcolResult<W>,
 ) -> Result<Prepared<W, E>, NativeError> {
-    let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
+    let ExecutionPlan::Graph(graph) = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
+    let ExecutionGraph { tasks, edges, .. } = graph;
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let reserved = reserve_to_run(
-        tasks,
-        &wiring.tasks,
-        wiring.wires.len(),
-        executor.into(),
-        budget,
-    )?;
+    let reserve = |tasks: &[ExecutionTask]| {
+        let (ports, edges) = (&wiring.tasks, wiring.wires.len());
+        reserve_to_run(tasks, ports, edges, executor.into(), budget)
+    };
+    // A graph with no room for the keys runs without them.
+    let told = (graph.sent_keys.as_ref())
+        .and_then(|keys| Some((reserve(&keys.told(tasks)?).ok()?, keys)));
+    let (reserved, waits) = match told {
+        Some((reserved, keys)) => (reserved, Some(Waits::of(keys))),
+        None => (reserve(tasks)?, None),
+    };
     let mut ends: Vec<Ends> = tasks.iter().map(|_| Ends::default()).collect();
     for wire in &wiring.wires {
         let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input);
@@ -260,7 +267,10 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
         ends[wire.from].outs.push(out);
     }
     let wired = wiring.tasks.into_iter().zip(ends);
-    assemble(tasks, reserved, wired, sources, executor, sink)
+    Ok(Prepared {
+        waits,
+        ..assemble(tasks, reserved, wired, sources, executor, sink)?
+    })
 }
 
 /// The ends of its edges that a task holds.
@@ -301,6 +311,7 @@ fn assemble<W: Write, E>(
     }
     Ok(Prepared {
         tasks: slots,
+        waits: None,
         claims: Claims::new(tasks),
         pool,
         executor,

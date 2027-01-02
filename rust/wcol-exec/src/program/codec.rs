@@ -71,11 +71,11 @@ pub fn encode_literal(literal: &Literal, out: &mut Vec<u8>) {
             out.push(3);
             push_str(out, v);
         }
-        Literal::Ints(Bits { least, words }) => {
+        Literal::Ints(bits) => {
             out.push(4);
-            out.extend_from_slice(&least.to_le_bytes());
-            push_var(out, words.len() as u64);
-            out.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+            out.extend_from_slice(&bits.least.to_le_bytes());
+            push_var(out, bits.words().len() as u64);
+            out.extend(bits.words().flat_map(u64::to_le_bytes));
         }
     }
 }
@@ -85,10 +85,10 @@ pub fn decode_literal(cur: &mut Cursor<'_>) -> Result<Literal, Malformed> {
         1 => Literal::Int(cur.i64()?),
         2 => Literal::Float(cur.u64()?),
         3 => Literal::Text(cur.text()?),
-        4 => Literal::Ints(Bits {
-            least: cur.i64()?,
-            words: cur.var_shared(Cursor::u64)?,
-        }),
+        4 => {
+            let (least, words) = (cur.i64()?, cur.count()?);
+            Literal::Ints(Bits::read(least, words, || cur.u64())?)
+        }
         tag => return unknown("literal", tag),
     })
 }

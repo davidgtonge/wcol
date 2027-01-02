@@ -135,9 +135,7 @@ impl<'a> Cursor<'a> {
         &mut self,
         mut item: impl FnMut(&mut Self) -> Result<T, Malformed>,
     ) -> Result<Arc<[T]>, Malformed> {
-        let count = self.var()?;
-        self.has(count)?;
-        let mut items: Arc<[T]> = repeat_n(T::default(), count as usize).collect();
+        let mut items: Arc<[T]> = repeat_n(T::default(), self.count()?).collect();
         for place in Arc::make_mut(&mut items) {
             *place = item(self)?;
         }
@@ -157,6 +155,13 @@ impl<'a> Cursor<'a> {
             items.push(item(self)?);
         }
         Ok(items)
+    }
+
+    /// A varint count of the items that follow.
+    pub fn count(&mut self) -> Result<usize, Malformed> {
+        let count = self.var()?;
+        self.has(count)?;
+        Ok(count as usize)
     }
 
     /// Refuse a list of `count` items if they are more than the bytes left, before anything is

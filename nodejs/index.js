@@ -3,7 +3,7 @@ import { Connection } from './events.js';
 export { WcolError } from './error.js';
 
 /**
- * @import { Batch, Column, Connection as Connected, Limits, Options, Param, Params, Query as QueryOf, Row, Table, Tables } from './index.d.ts'
+ * @import { Batch, Column, Connection as Connected, ConnectOptions, Files, Limits, Options, Param, Params, Query as QueryOf, Row, Table, Tables } from './index.d.ts'
  * @import { Answered } from './native.js'
  *
  * A result column as the add-on describes it: `Column` without its values.
@@ -241,8 +241,13 @@ class Query {
  */
 const queryOf = (run) => /** @type {QueryOf<R>} */ (new Query(run));
 
-/** A connection to `tables`, as `index.d.ts` takes them. */
-function opened(/** @type {Tables} */ tables) {
+/**
+ * A connection to `tables`, as `index.d.ts` takes them.
+ * @param {Tables} tables
+ * @param {Files} files
+ */
+function opened(tables, { remote = false }) {
+  if (typeof remote !== 'boolean') throw new TypeError('remote must be true or false.');
   const named = Object.entries(tables).map(([name, given]) => {
     /** @type {Table} */
     const { files, types = {} } =
@@ -250,7 +255,7 @@ function opened(/** @type {Tables} */ tables) {
     return [name, [files].flat(), types];
   });
   if (named.length === 0) throw new TypeError('A query reads at least one table.');
-  return new Connection(named);
+  return new Connection(named, remote);
 }
 
 /**
@@ -314,11 +319,11 @@ function asked(sql, params = []) {
 
 /**
  * @param {Tables} tables
- * @param {Limits} [options]
+ * @param {ConnectOptions} [options]
  * @returns {Connected}
  */
 export function connect(tables, options = {}) {
-  const connection = opened(tables);
+  const connection = opened(tables, options);
   // Its queries never run together, so one may use more than each of `query`'s, which may.
   const limits = limitsOf(options, 2);
   return {
@@ -338,7 +343,7 @@ export function connect(tables, options = {}) {
  * @returns {QueryOf<R>}
  */
 export function query(tables, sql, { params, signal, ...options } = {}) {
-  const connection = opened(tables);
+  const connection = opened(tables, options);
   const request = { ...asked(sql, params), ...limitsOf(options, 4) };
   return queryOf(async function* (form) {
     try {

@@ -13,7 +13,6 @@ use serde::Deserialize;
 use wcol::package::{code, part_of_memory, Connection, PANICKED};
 use wcol::query::{Batch, Column};
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::stop::Until;
 use wcol_host::run_native::NativeError;
 
 use crate::gate::Gate;
@@ -68,10 +67,11 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
         Memory::Bytes(bytes) => Ok(bytes),
         Memory::Part(of) => part_of_memory(of),
     };
-    let asked = connection.query(request.sql, request.threads, memory, &Until::Never);
+    let until = gate.until();
+    let asked = connection.query(request.sql, request.threads, memory, &until);
     let (mut query, threads) = asked?;
     query.params = Some(values(request.params)?);
-    query.rows(threads, gate.stopped(), |columns| {
+    query.rows(threads, until.flag(), |columns| {
         to.call(vec!["columns".into(), Js::Text(describe(&columns))]);
         Ok(move |batch: Batch| {
             if !gate.pass() {

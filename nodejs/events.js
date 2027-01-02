@@ -60,9 +60,12 @@ export class Connection {
   /** @type {Promise<void> | undefined} */
   #closed;
 
-  /** @param {unknown[]} tables each a `Named` of `rust/wcol/src/package.rs` */
-  constructor(tables) {
-    this.#native = addon.connect(JSON.stringify(tables));
+  /**
+   * @param {unknown[]} tables each a `Named` of `rust/wcol/src/package.rs`
+   * @param {boolean} remote whether their files may be in S3 and at URLs
+   */
+  constructor(tables, remote) {
+    this.#native = addon.connect(JSON.stringify(tables), JSON.stringify(remote));
   }
 
   /**

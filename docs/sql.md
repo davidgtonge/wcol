@@ -131,7 +131,7 @@ Refused:
 
 A quantile counts each different value of a group. The groups go to disk where they do not fit in memory, but the different values of any one group must fit, at about 75 bytes each, and 16 to 48 more for each other aggregate beside it: a median of a hundred million different numbers, without `GROUP BY`, is refused in less than some 8 GB. Between two infinities of a `FLOAT`, DuckDB's `QUANTILE_CONT` is NaN; WCOL's is infinity, as both have it of a `DOUBLE`.
 
-`WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone reads the alias, and so does `HAVING` outside an aggregate, unless the query groups by that column. Everything else reads the column. Of an alias given twice, `ORDER BY` of the name alone and `DISTINCT ON` read the last, but the first after a set operation.
+`WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone reads the alias, and so does `HAVING` outside an aggregate, unless the query groups by that column. Everything else reads the column. Of an alias given twice, a clause reads the last, but `ORDER BY` after a set operation the first, as does a query that reads this one.
 
 ## Expressions
 

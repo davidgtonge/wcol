@@ -10,7 +10,7 @@ use wcol_data::error::WcolResult;
 use wcol_exec::tasks::scan::program::vortex::{is_text, VortexInput};
 use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::{Physical, Plan};
-use wcol_vortex::{open, Column, File, Footer, Listed, Opening, PType, Type};
+use wcol_vortex::{open, Column, File, Footer, Listed, Opening};
 
 /// The most rows of a split of a file of up to [`MAX_SPLITS`] of them: as many as the writer puts
 /// in a chunk of 64-bit integers.
@@ -120,20 +120,11 @@ fn leaf(listed: &Listed) -> Leaf {
         leaf.logical = Logical::Other(0);
         return leaf;
     };
-    let integer = |bits, signed| Logical::Integer { bits, signed };
-    let logical = match column.ty {
-        Type::Utf8 => Logical::String,
-        Type::Number(PType::I8) => integer(8, true),
-        Type::Number(PType::I16) => integer(16, true),
-        Type::Number(PType::U8) => integer(8, false),
-        Type::Number(PType::U16) => integer(16, false),
-        Type::Bool | Type::Binary | Type::Number(_) => Logical::None,
-    };
     Leaf {
         name: column.name.clone(),
         physical: column.ty.physical(),
         type_length: None,
-        logical,
+        logical: column.logical,
         max_def: u8::from(column.nullable),
         max_rep: 0,
     }

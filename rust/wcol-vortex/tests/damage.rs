@@ -91,18 +91,20 @@ fn a_file_short_of_bytes_anywhere_is_an_error_or_rows() {
 
 #[test]
 fn a_flipped_byte_is_an_error_or_rows() {
-    for name in ["small", "floats"] {
-        flip_bytes(name);
-    }
+    flip_bytes("small", 300, 8);
+    // Of many more rows or columns, so at fewer places.
+    flip_bytes("floats", 100, 60);
+    flip_bytes("dates", 100, 60);
 }
 
-fn flip_bytes(name: &str) {
+/// Flips bytes of `name` at `places` anywhere, and then every `step` of the last 6 KiB, where the
+/// footer lies.
+fn flip_bytes(name: &str, places: usize, step: usize) {
     let file = fixture(name);
     let mut rng = Rng(7);
-    // Anywhere, and then every eighth byte of the last 6 KiB, where the footer lies.
-    let anywhere = std::iter::repeat_with(|| rng.below(file.len() as u64) as usize).take(300);
+    let anywhere = std::iter::repeat_with(|| rng.below(file.len() as u64) as usize).take(places);
     let mut flips: Vec<usize> = anywhere.collect();
-    flips.extend((file.len().saturating_sub(6 << 10)..file.len()).step_by(8));
+    flips.extend((file.len().saturating_sub(6 << 10)..file.len()).step_by(step));
     let errors = on_every_core(&flips, |flips| {
         let mut flipped = file.clone();
         let mut errors = 0;
@@ -115,7 +117,10 @@ fn flip_bytes(name: &str) {
         }
         errors
     });
-    assert!(errors > 50, "{name}: damage found only {errors} times");
+    assert!(
+        errors > places / 6,
+        "{name}: damage found only {errors} times"
+    );
 }
 
 #[test]

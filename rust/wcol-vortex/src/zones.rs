@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 
+use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_predicate::Predicate;
 
@@ -108,6 +109,7 @@ enum Bounds {
 pub(crate) struct ZoneMap {
     zones: Zones,
     ty: Type,
+    logical: Logical,
     /// The zones there are, and those whose bounds are held.
     count: usize,
     window: Range<u64>,
@@ -133,6 +135,7 @@ impl ZoneMap {
         Some(Self {
             zones,
             ty: column.ty,
+            logical: column.logical,
             count: usize::try_from(rows.div_ceil(u64::from(zones.rows))).ok()?,
             window: 0..0,
             bounds,
@@ -197,7 +200,7 @@ impl ZoneMap {
         let window = zone..(zone + WINDOW).min(self.count as u64);
         let rows = window.start as usize..window.end as usize;
         let room = Room::new(bounds_bytes(self.ty));
-        let decoder = Decoder::new(segment, ids, &room);
+        let decoder = Decoder::new(segment, ids, &room).of(self.logical);
         let table = decoder.root()?;
         let columns = usize::from(self.zones.columns);
         let [min, max] = [self.zones.min, self.zones.max].map(usize::from);

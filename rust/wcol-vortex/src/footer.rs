@@ -236,12 +236,13 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
             .checked_sub(name.len())
             .ok_or_else(|| damaged("column names longer than the schema"))?;
         let name = utf8(name)?.to_string();
-        let read = types::column(dtypes.table(i)?).and_then(|(ty, nullable)| {
+        let read = types::column(dtypes.table(i)?).and_then(|typed| {
             let mut column = Column {
                 id: i as u32,
                 name: name.clone(),
-                ty,
-                nullable,
+                ty: typed.ty,
+                logical: typed.logical,
+                nullable: typed.nullable,
                 chunks: Vec::new(),
                 dictionaries: Vec::new(),
                 zones: None,

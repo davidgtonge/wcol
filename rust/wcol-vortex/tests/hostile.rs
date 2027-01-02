@@ -182,14 +182,23 @@ fn onpair_text_reads_with_codes_as_wide_as_a_token() {
 
 /// The numbers of a file whose one segment holds `root`, of type `ty`.
 fn read_numbers(ty: Fb, root: Fb, buffers: &[&[u8]]) -> Result<Vec<i64>, String> {
+    let rows = read_nullable(ty, root, buffers)?;
+    Ok(rows.into_iter().map(|row| row.expect("no NULL")).collect())
+}
+
+/// The same, `None` for NULL.
+fn read_nullable(ty: Fb, root: Fb, buffers: &[&[u8]]) -> Result<Vec<Option<i64>>, String> {
     let segment = make::segment(root, buffers);
     let file = File::of(ty, ROWS as u64, make::flat(ROWS as u64, 0), vec![segment]).bytes();
     let mut rows = Vec::new();
     batches(&file, &[0], &Run::default(), |batch| {
-        let WcolColumn::I64 { values, .. } = batch.column(0) else {
+        let WcolColumn::I64 {
+            values, present, ..
+        } = batch.column(0)
+        else {
             panic!("no numbers");
         };
-        rows.extend((0..batch.rows).map(|row| values.get(row)));
+        rows.extend((0..batch.rows).map(|row| (present[row] != 0).then(|| values.get(row))));
     })
     .map_err(|error| error.to_string())?;
     Ok(rows)
@@ -325,12 +334,12 @@ fn a_column_not_read_is_refused_alone() {
     let other = make::layout(make::OTHER, ROWS as u64, Vec::new(), Fb::Vector(Vec::new()));
     for (ty, column, what) in [
         (
-            make::extension(b"a.type"),
+            make::extension(b"a.type", &[], make::u8_type()),
             flat(),
             "a column of the extension type a.type",
         ),
         (
-            make::extension(&[b'x'; 65]),
+            make::extension(&[b'x'; 65], &[], make::u8_type()),
             flat(),
             "an ID of more than 64 bytes",
         ),
@@ -633,5 +642,216 @@ fn integers_are_not_held_as_floats_are() {
             read_numbers(make::u8_type(), root, &[&[0; ROWS]]),
             "integers held as floats",
         );
+    }
+}
+
+/// A type is refused by its name, or by what of it is not read, and a file with one opens.
+#[test]
+fn a_type_that_is_not_read_is_named() {
+    let of = |id: &str, metadata: &[u8], bits| {
+        make::extension(id.as_bytes(), metadata, make::integer(bits))
+    };
+    let form = |id| format!("the type vortex.{id} in this form");
+    let digits = |of, after| format!("decimals of {of} digits, {after} of them after the point,");
+    for (ty, what) in [
+        (of("vortex.date", &[2], 64), "dates in milliseconds".into()),
+        (of("vortex.time", &[3], 32), "times in seconds".into()),
+        (of("vortex.date", &[4], 64), form("date")),
+        (of("vortex.date", &[], 32), form("date")),
+        (of("vortex.time", &[1], 32), form("time")),
+        (of("vortex.time", &[4], 64), form("time")),
+        (of("vortex.timestamp", &[1], 64), form("timestamp")),
+        (of("vortex.timestamp", &[1, 0, 0], 32), form("timestamp")),
+        (of("vortex.timestamp", &[4, 0, 0], 64), form("timestamp")),
+        (
+            of("vortex.timestamp", b"\x01\x04\0UTC", 64),
+            form("timestamp"),
+        ),
+        (make::decimal(19, 2), digits(19, 2)),
+        (make::decimal(0, 0), digits(0, 0)),
+        (make::decimal(4, 5), digits(4, 5)),
+        (make::decimal(4, -1), digits(4, -1)),
+    ] {
+        let file = beside(ty, make::flat(ROWS as u64, 0));
+        let read = |column| support::scan(&file, &[column], &Run::default());
+        let why = read(0).err().map(|error| error.to_string());
+        let want = format!("column c: Vortex: a column of {what} is not read");
+        assert_eq!(why, Some(want));
+        assert!(read(1).is_ok(), "{what}");
+    }
+}
+
+fn timestamp_in_milliseconds() -> Fb {
+    make::extension(b"vortex.timestamp", &[2, 0, 0], make::integer(64))
+}
+
+/// Timestamps of `days`, `seconds` and `rest`, each of its type, and with a NULL in the third row.
+fn in_parts(
+    types: [u64; 3],
+    [days, seconds, rest]: [&[u8]; 3],
+) -> Result<Vec<Option<i64>>, String> {
+    let metadata = make::message(&[(1, types[0]), (2, types[1]), (3, types[2])]);
+    let valid = make::node(make::BOOL, Vec::new(), Vec::new(), &[1]);
+    let whole = make::node(make::PRIMITIVE, Vec::new(), vec![valid], &[0]);
+    let children = vec![whole, numbers(2), numbers(3)];
+    let root = make::node(make::PARTS, metadata, children, &[]);
+    let buffers = [days, &[0b1011], seconds, rest];
+    read_nullable(timestamp_in_milliseconds(), root, &buffers)
+}
+
+const I8: u64 = 4;
+const I64: u64 = 7;
+
+#[test]
+fn timestamps_held_in_parts_are_added_up() {
+    let small = [1, 2, 3, 4];
+    let read = in_parts([I8, 0, 0], [&[0, 1, 9, 0xff], &small, &small]);
+    let day = 86_400_000;
+    let want = vec![Some(1001), Some(day + 2002), None, Some(4004 - day)];
+    assert_eq!(read, Ok(want));
+    // The most days that fit, and one that does not: where it is NULL it may be anything.
+    let most = i64::MAX / day;
+    let of = |days: [i64; 4]| {
+        let days: Vec<u8> = days.iter().flat_map(|day| day.to_le_bytes()).collect();
+        in_parts([I64, 0, 0], [&days, &small, &small])
+    };
+    let want = vec![
+        Some(most * day + 1001),
+        Some(2002 - most * day),
+        None,
+        Some(4004),
+    ];
+    assert_eq!(of([most, -most, i64::MAX, 0]), Ok(want));
+    for past in [most + 1, -most - 2, i64::MAX, i64::MIN] {
+        assert_refused(of([0, past, 0, 0]), "a time past its type's");
+    }
+}
+
+#[test]
+fn damaged_parts_of_timestamps_are_errors() {
+    let four: &[u8] = &[1, 2, 3, 4];
+    let short = "a buffer of another length than its array";
+    assert_refused(in_parts([I8, 0, 0], [four, &four[1..], four]), short);
+    assert_refused(in_parts([I8, 0, 0], [four, four, &[0; 5]]), short);
+    // `u64` and `f32`, whose values are not those of a signed number.
+    for types in [[3, 0, 0], [I8, 3, 0], [I8, 0, 9]] {
+        assert_refused(in_parts(types, [four; 3]), "a time in parts of this type");
+    }
+    // Of a type that is not in units of a second, and within another.
+    let parts = |child| {
+        let metadata = make::message(&[(1, I64)]);
+        make::node(
+            make::PARTS,
+            metadata,
+            vec![child, numbers(0), numbers(0)],
+            &[],
+        )
+    };
+    let another = "a time in parts in a column of another type";
+    let read = read_numbers(make::integer(64), parts(numbers(0)), &[four]);
+    assert_refused(read, another);
+    let nested = parts(parts(numbers(0)));
+    let read = read_numbers(timestamp_in_milliseconds(), nested, &[four]);
+    assert_refused(read, another);
+    let root = make::node(make::PARTS, Vec::new(), vec![numbers(0), numbers(0)], &[]);
+    let read = read_numbers(timestamp_in_milliseconds(), root, &[four]);
+    assert_refused(read, "an array lacks a child");
+}
+
+/// Decimals of `precision` digits whose array is of `encoding` and `metadata`.
+fn decimals(
+    precision: u8,
+    encoding: u16,
+    metadata: &[(u8, u64)],
+    held: &[u8],
+) -> Result<Vec<i64>, String> {
+    let (children, buffers): (_, &[u16]) = match encoding {
+        make::DECIMAL => (Vec::new(), &[0]),
+        _ => (vec![numbers(0)], &[]),
+    };
+    let root = make::node(encoding, make::message(metadata), children, buffers);
+    read_numbers(make::decimal(precision, 2), root, &[held])
+}
+
+#[test]
+fn decimals_of_every_width_read() {
+    let wide = "decimals wider than their digits";
+    let want = [-5_i64, 99, 0, -128];
+    for precision in [4, 9, 10, 18] {
+        let most = if precision > 9 { 3 } else { 2 };
+        for width in 0..=most {
+            let held = want
+                .iter()
+                .flat_map(|n| n.to_le_bytes()[..1 << width].to_vec());
+            let held: Vec<u8> = held.collect();
+            for (encoding, ty) in [(make::DECIMAL, width), (make::DECIMAL_PARTS, I8 + width)] {
+                let read = decimals(precision, encoding, &[(1, ty)], &held);
+                assert_eq!(
+                    read,
+                    Ok(want.to_vec()),
+                    "{precision} digits of width {width}"
+                );
+            }
+        }
+        for width in most + 1..=5 {
+            let read = decimals(precision, make::DECIMAL, &[(1, width)], &[0; 128]);
+            assert_refused(read, wide);
+        }
+    }
+    let read = decimals(9, make::DECIMAL_PARTS, &[(1, I64)], &[0; 32]);
+    assert_refused(read, wide);
+}
+
+#[test]
+fn damaged_decimals_are_errors() {
+    let four = [0; 4];
+    let signed = "decimals of other than signed integers";
+    for (encoding, metadata, why) in [
+        (make::DECIMAL, &[(1, 6)][..], "decimals of an unknown width"),
+        (
+            make::DECIMAL,
+            &[(1, u64::MAX)],
+            "decimals of an unknown width",
+        ),
+        (
+            make::DECIMAL,
+            &[(1, 1)],
+            "a buffer of another length than its array",
+        ),
+        (make::DECIMAL_PARTS, &[(1, 0)], signed),
+        (make::DECIMAL_PARTS, &[(1, 9)], signed),
+        (
+            make::DECIMAL_PARTS,
+            &[(1, I8), (2, 1)],
+            "decimals in several parts",
+        ),
+    ] {
+        assert_refused(decimals(9, encoding, metadata, &four), why);
+    }
+}
+
+/// A constant decimal is written as its bytes, of any width.
+#[test]
+fn constant_decimals_read_if_they_fit() {
+    let constant = |precision, bytes: &[u8]| {
+        let root = make::node(make::CONSTANT, Vec::new(), Vec::new(), &[0]);
+        let scalar = make::string(8, bytes);
+        read_numbers(make::decimal(precision, 2), root, &[&scalar])
+    };
+    let of = |bytes: &[u8]| constant(9, bytes);
+    let wide = |n: i128| of(&n.to_le_bytes());
+    assert_eq!(of(&[0xfb]), Ok(vec![-5; ROWS]));
+    assert_eq!(of(&300_i16.to_le_bytes()), Ok(vec![300; ROWS]));
+    assert_eq!(wide(-999_999_999), Ok(vec![-999_999_999; ROWS]));
+    let past = "a decimal past its digits";
+    for value in [1 << 31, -(1 << 31) - 1, 1 << 64, i128::MAX, i128::MIN] {
+        assert_refused(wide(value), past);
+    }
+    // Past 64 bits by the sign alone.
+    for value in [1_i128 << 63, -(1 << 63) - 1] {
+        assert_refused(constant(18, &value.to_le_bytes()), past);
+    }
+    for len in [0, 3, 33] {
+        assert_refused(of(&vec![0; len]), past);
     }
 }

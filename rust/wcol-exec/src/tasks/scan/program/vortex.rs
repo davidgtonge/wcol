@@ -12,6 +12,7 @@ use super::vec_bytes;
 use crate::program::codec::{push_option, push_str, push_var, push_var_list};
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed};
+use crate::program::stream_program::{decode_logical, encode_logical};
 use crate::program::tagged;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +145,7 @@ fn push_column(out: &mut Vec<u8>, column: &Column) {
             push_ptype(out, ptype);
         }
     }
+    encode_logical(out, column.logical);
     out.push(u8::from(column.nullable));
     push_var_list(out, &column.chunks, |chunk, out| {
         push_var(out, chunk.rows);
@@ -185,6 +187,7 @@ fn read_column(cur: &mut Cursor<'_>) -> Result<Column, Malformed> {
             3 => Type::Number(read_ptype(cur)?),
             tag => return unknown("Vortex column type", tag),
         },
+        logical: decode_logical(cur)?,
         nullable: cur.flag("whether a Vortex column has NULLs")?,
         chunks: cur.var_list(|cur| {
             Ok(Chunk {
@@ -253,6 +256,7 @@ impl VortexInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::catalog::Logical;
 
     #[test]
     fn an_input_reads_back_as_it_was_written() {
@@ -261,6 +265,13 @@ mod tests {
             id,
             name: format!("c{id}"),
             ty,
+            logical: match id % 2 {
+                0 => Logical::Decimal {
+                    precision: 9,
+                    scale: 2,
+                },
+                _ => Logical::None,
+            },
             nullable: id % 2 == 0,
             chunks: vec![
                 Chunk {
@@ -327,6 +338,7 @@ mod tests {
             id: 0,
             name: "c".to_owned(),
             ty,
+            logical: Logical::None,
             nullable: false,
             chunks: vec![Chunk {
                 rows,

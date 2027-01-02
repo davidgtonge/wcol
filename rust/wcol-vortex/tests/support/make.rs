@@ -151,7 +151,12 @@ pub const BOOL: u16 = 8;
 pub const FRAME: u16 = 9;
 pub const ALP: u16 = 10;
 pub const ALPRD: u16 = 11;
-const ARRAYS: [&str; 12] = [
+pub const TYPED: u16 = 12;
+pub const PARTS: u16 = 13;
+pub const DECIMAL: u16 = 14;
+pub const DECIMAL_PARTS: u16 = 15;
+pub const CONSTANT: u16 = 16;
+const ARRAYS: [&str; 17] = [
     "vortex.primitive",
     "vortex.varbin",
     "vortex.dict",
@@ -164,6 +169,11 @@ const ARRAYS: [&str; 12] = [
     "fastlanes.for",
     "vortex.alp",
     "vortex.alprd",
+    "vortex.ext",
+    "vortex.datetimeparts",
+    "vortex.decimal",
+    "vortex.decimal_byte_parts",
+    "vortex.constant",
 ];
 /// And the layouts'.
 pub const STRUCT: u16 = 0;
@@ -245,10 +255,30 @@ pub fn u8_type() -> Fb {
     number_type(0)
 }
 
-/// An extension type of the ID `id`, over numbers of eight bits.
-pub fn extension(id: &[u8]) -> Fb {
-    let of = Fb::Table(vec![(0, Fb::Bytes(id.to_vec())), (1, u8_type())]);
+/// An extension type of the ID `id` and of `metadata`, over values of `storage`.
+pub fn extension(id: &[u8], metadata: &[u8], storage: Fb) -> Fb {
+    let of = Fb::Table(vec![
+        (0, Fb::Bytes(id.to_vec())),
+        (1, storage),
+        (2, Fb::Bytes(metadata.to_vec())),
+    ]);
     Fb::Table(vec![(0, Fb::U8(9)), (1, of)])
+}
+
+/// Decimals of `precision` digits, `scale` of them after the point, which may be NULL.
+pub fn decimal(precision: u8, scale: i8) -> Fb {
+    let of = vec![
+        (0, Fb::U8(precision)),
+        (1, Fb::U8(scale as u8)),
+        (2, Fb::U8(1)),
+    ];
+    Fb::Table(vec![(0, Fb::U8(4)), (1, Fb::Table(of))])
+}
+
+/// Signed integers of 32 or 64 bits, which may be NULL.
+pub fn integer(bits: usize) -> Fb {
+    let of = Fb::Table(vec![(0, Fb::U8(5 + (bits / 32) as u8)), (1, Fb::U8(1))]);
+    Fb::Table(vec![(0, Fb::U8(3)), (1, of)])
 }
 
 pub fn i8_type() -> Fb {

@@ -88,7 +88,7 @@ fn a_file_short_of_bytes_anywhere_is_an_error_or_rows() {
 fn a_flipped_byte_is_an_error_or_rows() {
     let file = small();
     let mut rng = Rng(7);
-    // Anywhere, and then every third byte of the last 6 KiB, where the footer lies.
+    // Anywhere, and then every eighth byte of the last 6 KiB, where the footer lies.
     let anywhere = std::iter::repeat_with(|| rng.below(file.len() as u64) as usize).take(300);
     let mut flips: Vec<usize> = anywhere.collect();
     flips.extend((file.len().saturating_sub(6 << 10)..file.len()).step_by(8));

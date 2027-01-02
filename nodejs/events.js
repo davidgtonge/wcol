@@ -119,12 +119,13 @@ export class Connection {
             return;
           case 'failed':
             throw new WcolError(event[1], event[2]);
-          case 'batch':
-            addon.grant(query);
+          case 'batch': {
+            const batch = addon.take(query);
             // The first needs none: after it an answer of one batch only waits for its end.
             if (batches++ > 0) await turn(signal);
-            yield event;
+            yield ['batch', ...batch];
             break;
+          }
           case 'columns':
             yield event;
             break;

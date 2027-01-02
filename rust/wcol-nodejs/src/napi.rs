@@ -31,6 +31,8 @@ pub enum Js {
     Text(String),
     /// An `ArrayBuffer` over these numbers where they are.
     Numbers(Numbers),
+    /// An array.
+    List(Vec<Js>),
     /// What JavaScript can only give back ([`Call::held`]), dropped once it is garbage.
     Held(Box<dyn Any + Send>),
 }
@@ -319,6 +321,7 @@ unsafe fn js(env: napi_env, value: Js) -> Result<napi_value, String> {
             Js::Number(value) => given("a number", |to| sys::napi_create_double(env, value, to)),
             Js::Text(value) => text(env, value),
             Js::Numbers(values) => numbers(env, values),
+            Js::List(values) => list(env, values),
             Js::Held(held) => external(env, held),
         }
     }
@@ -354,6 +357,23 @@ unsafe fn numbers(env: napi_env, values: Numbers) -> Result<napi_value, String> 
             sys::napi_create_external_arraybuffer(env, at, bytes, Some(free), values.cast(), to)
         })
         .inspect_err(|_| drop(Box::from_raw(values)))
+    }
+}
+
+/// # Safety
+/// As [`js`].
+unsafe fn list(env: napi_env, values: Vec<Js>) -> Result<napi_value, String> {
+    // SAFETY: the caller's.
+    unsafe {
+        let length = values.len();
+        let array = given("an array", |to| {
+            sys::napi_create_array_with_length(env, length, to)
+        })?;
+        for (at, value) in (0..).zip(values) {
+            let value = js(env, value)?;
+            sys::napi_set_element(env, array, at, value);
+        }
+        Ok(array)
     }
 }
 

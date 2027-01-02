@@ -185,12 +185,18 @@ fn a_window_s_bytes_are_these() {
              01feffffffffffffff000000000000000000",
         ),
         (
-            two_back(Avg { column: 6, scale: 0 }),
+            two_back(Avg {
+                column: 6,
+                scale: 0,
+            }),
             "0404010600000004\
              01feffffffffffffff000000000000000000",
         ),
         (
-            two_back(Avg { column: 6, scale: 2 }),
+            two_back(Avg {
+                column: 6,
+                scale: 2,
+            }),
             "0a04010600000004\
              01feffffffffffffff00000000000000000002",
         ),

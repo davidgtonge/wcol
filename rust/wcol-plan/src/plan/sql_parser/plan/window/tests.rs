@@ -493,7 +493,13 @@ fn a_windows_sum_and_avg_of_a_decimal_are_as_the_aggregates_are() {
         other => panic!("{other:?}"),
     };
     assert_eq!(of(0), WindowAggregate::Sum(4));
-    assert_eq!(of(1), WindowAggregate::Avg { column: 4, scale: 2 });
+    assert_eq!(
+        of(1),
+        WindowAggregate::Avg {
+            column: 4,
+            scale: 2
+        }
+    );
     assert_eq!(output[0].print, Print::Decimal { scale: 2 });
     assert_eq!(output[1].print, Print::Plain);
 }

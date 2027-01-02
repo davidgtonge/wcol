@@ -442,7 +442,9 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
             let frame = decode_frame(cur)?;
             if tag == 10 {
                 let WindowAggregate::Avg { scale, .. } = &mut of else {
-                    return Err(Malformed::Invalid("a scale of a window's aggregate but AVG"));
+                    return Err(Malformed::Invalid(
+                        "a scale of a window's aggregate but AVG",
+                    ));
                 };
                 // The most a DECIMAL of 64 bits has.
                 *scale = Some(cur.u8()?)

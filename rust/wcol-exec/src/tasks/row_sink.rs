@@ -18,6 +18,7 @@ use wcol_data::{mask, OwnedWcolBatch, RowBatchWcsEgress, SendDictionaries, WcolB
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 use crate::tasks::output::combine::{route, RowHashes};
+use crate::tasks::scan::program::told::Told;
 use crate::tasks::scan::program::RowSend;
 
 /// What a sink, and the task writing rows through it, keep besides the rows: the egress's
@@ -55,6 +56,7 @@ pub(crate) enum RowSink {
     Hash {
         hashes: Box<RowHashes>,
         ports: Vec<PartPort>,
+        tells: Option<Told>,
     },
     /// Parquet bytes on port 0: one file, or `partitioned.rs`'s frames for several.
     Parquet {
@@ -174,8 +176,13 @@ impl RowSink {
                     ports: part_ports(partitions, slot_bytes, SendDictionaries::Referenced),
                 }
             }
-            RowSend::Hash { keys, partitions } => Self::Hash {
+            RowSend::Hash {
+                keys,
+                partitions,
+                tells,
+            } => Self::Hash {
                 hashes: Box::new(RowHashes::new(keys, catalog)?),
+                tells: tells.clone(),
                 // A key's rows are spread over every scan's row groups, so a part's
                 // dictionary ids are few of its entries: sent plain until the whole
                 // dictionary pays, as the coordinator's rows are, not as each part's own
@@ -245,7 +252,15 @@ impl RowSink {
         view: &WcolBatch<'_>,
         selected: Option<&[u32]>,
     ) -> WcolResult<usize> {
-        if let Self::Hash { hashes, ports } = self {
+        if let Self::Hash {
+            hashes,
+            ports,
+            tells,
+        } = self
+        {
+            tells
+                .iter()
+                .try_for_each(|tells| tells.add(view, selected))?;
             return push_by_hash(hashes, ports, view, selected);
         }
         let batch = OwnedWcolBatch::from_view(view, selected)?;
@@ -260,9 +275,10 @@ impl RowSink {
         match self {
             Self::Coordinator(egress) => egress.push_batch(batch),
             Self::Ranges { plan, ports } => push_parts(ports, split_owned_batch(plan, batch)?),
-            Self::Hash { hashes, ports } => {
+            Self::Hash { .. } => {
                 let mut columns = Vec::new();
-                push_by_hash(hashes, ports, &batch.view_with(&mut columns), None).map(drop)
+                self.push_selected(&batch.view_with(&mut columns), None)
+                    .map(drop)
             }
             Self::Parquet { file, pieces, .. } => {
                 file.push_rows(&batch)?;

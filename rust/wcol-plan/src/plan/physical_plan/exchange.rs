@@ -28,6 +28,7 @@ impl Partitioning {
         RowSend::Hash {
             keys: self.keys.clone(),
             partitions: self.partitions,
+            tells: None,
         }
     }
 }

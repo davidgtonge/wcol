@@ -87,3 +87,7 @@ opt-level = 1
 opt-level = 1
 [profile.dev.package.wcol-predicate]
 opt-level = 1
+
+# Until 0.5.0 is on crates.io.
+[patch.crates-io]
+compact-parquet-thrift = { git = "https://github.com/davidgtonge/compact-parquet-thrift", rev = "9f24e9ad8523cf11c1659f37d5db826c4039fd28" }

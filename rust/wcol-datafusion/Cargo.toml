@@ -60,3 +60,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 [package.metadata.docs.rs]
 all-features = true
 targets = ["x86_64-unknown-linux-gnu"]
+
+# Until 0.5.0 is on crates.io.
+[patch.crates-io]
+compact-parquet-thrift = { git = "https://github.com/davidgtonge/compact-parquet-thrift", rev = "9f24e9ad8523cf11c1659f37d5db826c4039fd28" }

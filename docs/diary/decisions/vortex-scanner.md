@@ -61,6 +61,8 @@ Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file
 
 **The scanner reads ranges of rows.** `Scanner::start` gives it the next split's, and what it holds of the last one it keeps: a scan that claims neighbouring splits reads a segment once.
 
+**A scan keeps neighbouring splits.** Row groups of Parquet share no bytes, so their scans are dealt them dearest first, across all the scans, and each claim takes one from the fullest queue. Dealt so, neighbouring splits went to different scans, and each of these read and decoded the segments and dictionaries that they share. So a scan's queue is the splits planned for it, in order, and it claims from no other until that is empty. Then it takes the later half of the fullest queue, not one split: those are neighbours too, and a slow scan is still helped to the end. A filter that leaves much of the work in one part of the file costs more such halvings, and no more than that.
+
 **A split is not a whole chunk.** In the sample, 8-byte columns have chunks of 131,072 rows, 4-byte columns of 262,144 and 2-byte columns of 524,288, and text is cut at other rows. Splits at the ends that all of them share would leave two for 1,000,000 rows. As a segment is decoded by ranges of rows, a cut inside one costs a second read of at most about 1 MB, and no row is decoded twice. So splits have up to 131,072 rows, and end where the segments cut have the fewest bytes.
 
 **A batch that does not fit is halved,** not refused: planning cannot know how long the text of a batch is once decoded. Only when a batch of one row does not fit is it an error.

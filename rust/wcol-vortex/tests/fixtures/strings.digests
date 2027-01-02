@@ -1,0 +1,13 @@
+constant	10000	1ae6d38c
+empty	10000	6f797c3f
+few	10000	768f9eea
+few_nulls	10000	9605a20c
+urls	10000	4afcd610
+urls_nulls	10000	cc571831
+names	10000	259ecc40
+noise	10000	d8bd0117
+mostly_empty	10000	282591f4
+mostly_null	10000	98672c88
+runs	10000	7abcdc45
+codes	10000	b6f71d5c
+binary	10000	47d6660b

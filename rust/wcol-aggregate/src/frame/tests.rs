@@ -897,3 +897,31 @@ fn text_states_round_trip_and_invalid_ones_are_rejected() {
         );
     }
 }
+
+#[test]
+fn a_text_longer_than_its_schemas_limit_is_rejected() {
+    let specs = vec![spec(AggKind::Min, Agg::MinText); 4];
+    let s = Schema::new(&[KeyKind::String], specs).unwrap();
+    assert!(s.max_text() < crate::text::MAX_TEXT);
+    let mut key = vec![0; s.max_key_bytes()];
+    let len = put_key(&s, &[Part::Bytes(b"k")], &mut key).unwrap();
+    for (bytes, accepted) in [(s.max_text(), true), (s.max_text() + 1, false)] {
+        let mut row = vec![0; s.row_words()];
+        let mut held = Vec::new();
+        for (a, span) in agg::spans(s.aggs()) {
+            agg::write(a, &mut row[span.clone()], State::Count(1)).unwrap();
+            let state = text_state(&vec![b'x'; bytes]);
+            row[span.start + 1] = Slot::of(held.len()..held.len() + state.len()).word();
+            held.extend(state);
+        }
+        let mut g = Groups::of(&s);
+        g.push_sketched(s.aggs(), &key[..len], &row, &held);
+        let payload = encoded(&s, g.all());
+        let opened = open(&payload, &s, Origin::Outside).map(drop);
+        let expected = match accepted {
+            true => Ok(()),
+            false => Err(DecodeError::Sketch),
+        };
+        assert_eq!(opened, expected, "{bytes} bytes");
+    }
+}

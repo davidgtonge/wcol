@@ -167,6 +167,13 @@ impl Sources {
         self.push(table, vec![(table.to_string(), file)], 0, None, None);
     }
 
+    /// The job's next table, `name` of `footer`, as if a step had written it.
+    #[cfg(test)]
+    pub fn add_made(&mut self, name: &str, footer: Plan) {
+        let file = TableFile::Parquet(Arc::new(footer));
+        self.push(name, vec![(name.into(), file)], 1, None, Some(Vec::new()));
+    }
+
     /// What a query's rewrites know of the job's own tables.
     pub fn shapes(&self) -> Vec<TableShape<'_>> {
         let own = self.tables.iter().filter(|table| table.is_own());

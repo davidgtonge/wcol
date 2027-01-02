@@ -196,6 +196,7 @@ fn executors() -> [(&'static str, Executes); 2] {
 /// `tasks` with no claims, whose growths are all granted, to run on `executor`.
 fn prepared<W, E>(tasks: Vec<Slot<W>>, executor: E) -> Prepared<W, E> {
     Prepared {
+        waits: None,
         claims: Claims::new(&[]),
         pool: unbounded(tasks.len()),
         tasks,
@@ -374,6 +375,7 @@ pub(super) fn unopenable() -> Vec<Slot<Vec<u8>>> {
         spill: Spill::default(),
         sink: None,
         table: None,
+        told: None,
     };
     let unopened = Slot::Unopened {
         task: producer,
@@ -399,6 +401,7 @@ pub(super) fn unopened<W>(id: u32, at: usize, sink: W) -> Slot<W> {
         spill: Spill::default(),
         sink: Some(sink),
         table: None,
+        told: None,
     };
     Slot::Unopened { task, queued: true }
 }
@@ -414,6 +417,7 @@ pub(super) fn scanning(id: u32) -> Slot<Vec<u8>> {
         spill: Spill::default(),
         sink: Some(Vec::new()),
         table: None,
+        told: None,
     };
     Slot::Unopened { task, queued: true }
 }
@@ -443,6 +447,7 @@ pub(super) fn scan_of_a_chunk(offset: u64) -> TaskProgram {
         rows: 10,
         chunks: vec![chunk],
         deleted: Default::default(),
+        constants: Default::default(),
     };
     TaskProgram::Scan(scan::program::ScanProgram {
         batch_rows: 512,
@@ -493,7 +498,7 @@ fn a_task_that_opens_in_freed_room_gives_back_what_was_freed() {
         libmimalloc_sys::mi_thread_init();
         mi_register_deferred_free(Some(collects), std::ptr::null_mut());
     };
-    let Some(Slot::Unopened { task, .. }) = unopenable().into_iter().next() else {
+    let Some(Slot::Unopened { mut task, .. }) = unopenable().into_iter().next() else {
         panic!("the producer is not open yet");
     };
     for (room, forced) in [(memory::Room::Reserved, 0), (memory::Room::Freed, 1)] {
@@ -506,7 +511,10 @@ fn a_task_that_opens_in_freed_room_gives_back_what_was_freed() {
 /// so the run fails with its open, never with its consumer finding the end gone first.
 #[test]
 fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
-    let Some(Slot::Unopened { task: producer, .. }) = unopenable().into_iter().next() else {
+    let Some(Slot::Unopened {
+        task: mut producer, ..
+    }) = unopenable().into_iter().next()
+    else {
         panic!("the producer is not open yet");
     };
     // Its open fails and takes nothing of it: an executor puts it back.
@@ -553,6 +561,7 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
     };
     let mut table = task::Table::new(
         vec![parked(passing(1, true))],
+        None,
         Claims::new(&[]),
         unbounded(1),
     );

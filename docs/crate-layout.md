@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with twenty-four crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with twenty-five crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -12,12 +12,14 @@ Each crate builds only on the WCOL crates listed beside it. `tests/architecture.
 wcol-data             nothing of WCOL's
 wcol-iceberg          nothing of WCOL's
 wcol-delta            wcol-iceberg, wcol-data
+wcol-snappy           nothing of WCOL's
 wcol-http             nothing of WCOL's
 wcol-remote           wcol-data (its errors)
 wcol-cache            wcol-data (its errors)
 wcol-aggregate        wcol-data (the WCS1 envelope only)
 wcol-predicate        wcol-data
-wcol-parquet          wcol-data, wcol-predicate
+wcol-parquet          wcol-data, wcol-predicate, wcol-snappy
+wcol-vortex           wcol-data
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg, wcol-delta
 wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data
@@ -45,13 +47,17 @@ wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 
 **[`wcol-predicate`](../rust/wcol-predicate/)** is the predicate vocabulary (`Predicate`), its compilation, and the kernels that evaluate a predicate over a batch into a selection mask. The planner writes predicates and task programs carry them.
 
+**[`wcol-snappy`](../rust/wcol-snappy/)** compresses and decompresses raw Snappy blocks, in buffers that its caller gives. It allocates nothing and knows nothing of Parquet. `wcol-parquet` decompresses pages with it. The Parquet writer's pages are still compressed by `compact-parquet-thrift`, whose own copy of the compressor goes once it is built on this crate.
+
 **[`wcol-parquet`](../rust/wcol-parquet/)** is the scanner and the Parquet writer. It decodes column chunks into batches within one memory budget, sized when the scanner is built. It does no I/O: the host performs the reads it asks for. It also holds the footer reader and the footer plan that the planner reads. Its own notes are in `rust/wcol-parquet/docs/`.
+
+**[`wcol-vortex`](../rust/wcol-vortex/)** reads Vortex files without the Vortex library: the footer, and a scanner that does no I/O and lends the batches Parquet's does. It reads what the default writer gives for ClickBench, of the frozen edition `core2026.08.1`, and refuses other layouts, arrays and types by their IDs. Nothing is built on it yet and it is not published, so no program and no Wasm build holds it ([design](diary/decisions/vortex-scanner.md)).
 
 **[`wcol-aggregate`](../rust/wcol-aggregate/)** is the reducer: the group table, the aggregates and sketches, the combiner a scan uses for partial aggregation, partial frames, and spill and merge. It is a step function from an event to an action, and the host does its I/O. Of `wcol-data` it uses only the WCS1 envelope. Its own notes are in `rust/wcol-aggregate/docs/`.
 
 **[`wcol-iceberg`](../rust/wcol-iceberg/)** reads an Iceberg table's metadata, manifest lists and manifests, and writes them for an append, without I/O. It refuses what it does not know rather than pass over it.
 
-**[`wcol-delta`](../rust/wcol-delta/)** reads a Delta Lake table's log, without I/O: the columns of one of its versions, and the files that hold its rows with the rows deleted from each. What the two formats have alike is `wcol-iceberg`'s: the column types, the ranges of a file's values, the bitmaps of deleted rows, and the bound on the memory that metadata takes. It refuses a table that uses a feature it does not know, and one whose log needs a checkpoint. `wcol-plan` plans with it under the feature `delta`, as it does an Iceberg table's files, and `wcol` reads the log of a table in a folder under its own feature of that name. Both are off unless asked for: `cargo build -p wcol --features delta` makes a command that takes such a folder in place of a file.
+**[`wcol-delta`](../rust/wcol-delta/)** reads a Delta Lake table's log, without I/O: the columns of one of its versions, and the files that hold its rows with the rows deleted from each and the values of its partition. What the two formats have alike is `wcol-iceberg`'s: the column types, the ranges of a file's values, the constants that its partition has, the bitmaps of deleted rows, and the bound on the memory that metadata takes. It refuses a table that uses a feature it does not know, and one whose log needs a checkpoint. `wcol-plan` plans with it under the feature `delta`, as it does an Iceberg table's files, and `wcol` reads the log of a table in a folder under its own feature of that name. Both are off unless asked for: `cargo build -p wcol --features delta` makes a command that takes such a folder in place of a file.
 
 **[`wcol-remote`](../rust/wcol-remote/)** reads files in S3 and at URLs by byte ranges: the HTTP client, its bound on requests at once, retries, request signatures, the AWS settings and a role's keys. It also asks services small questions, as a catalog's and AWS's own APIs. It knows nothing of queries or Parquet.
 

@@ -140,6 +140,10 @@ path = "tests/runtime/parquet_export_graph.rs"
 name = "job_plan"
 path = "tests/runtime/job_plan.rs"
 [[test]]
+name = "wide_texts"
+path = "tests/runtime/wide_texts.rs"
+
+[[test]]
 name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
 

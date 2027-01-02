@@ -160,9 +160,7 @@ impl Columns<'_, '_> {
                 let separator = separator.to_string();
                 self.map_text(text, TextMap::SplitPart { separator, part })?
             }
-            (Substring, [text, Expr::Int(start), length @ ..]) => {
-                self.substring(text, *start, length)?
-            }
+            (Substring, [text, start, length @ ..]) => return self.substring(text, start, length),
             _ => return self.composed(function, args),
         };
         self.add(computed)
@@ -259,26 +257,38 @@ impl Columns<'_, '_> {
         )
     }
 
-    /// `SUBSTRING(text, start, length)`, `length` none or one. DuckDB counts a start before the
-    /// first code point from the end, and a negative length back from the start.
+    /// `SUBSTRING(text, start, length)`, `length` none or one. DuckDB counts a start below 0 from
+    /// the end, and a negative length back from the start. 0 is the place before the first code
+    /// point, where a text has nothing.
     fn substring(
         &mut self,
         text: &Expr<'_>,
-        start: i64,
+        start: &Expr<'_>,
         length: &[Expr<'_>],
-    ) -> Result<ColumnExpr, PlanError> {
-        let start = u32::try_from(start).ok().filter(|&start| start >= 1);
-        let length = match length {
-            [] => Some(None),
-            [Expr::Int(length)] => u32::try_from(*length).ok().map(Some),
-            _ => None,
+    ) -> Result<u32, PlanError> {
+        let number = |expr: &Expr<'_>| match expr_to_literal(expr) {
+            Some(Literal::Int(number)) => Ok(number),
+            _ => Err(PlanError::Unsupported("SUBSTRING but by numbers")),
         };
-        let (Some(start), Some(length)) = (start, length) else {
-            return Err(PlanError::Unsupported(
-                "SUBSTRING but from a code point on, of a length",
-            ));
+        let (from, to) = match (number(start)?, length) {
+            (start @ ..0, []) => return self.last(text, start.saturating_neg()),
+            (start, []) => (start, None),
+            (start @ 0.., [length]) => {
+                let end = start.saturating_add(number(length)?);
+                (start.min(end), Some(start.max(end)))
+            }
+            (..0, [_]) => return Err(PlanError::Unsupported("SUBSTRING of a length from the end")),
+            _ => return Err(NOT_COMPUTED),
         };
-        self.map_text(text, TextMap::Substring { start, length })
+        let from = from.max(1);
+        let length = to.map(|to| to.max(1) - from);
+        let count = |of: i64| {
+            let long = PlanError::Unsupported("SUBSTRING past 4,294,967,295 characters");
+            u32::try_from(of).map_err(|_| long)
+        };
+        let (start, length) = (count(from)?, length.map(count).transpose()?);
+        let part = self.map_text(text, TextMap::Substring { start, length })?;
+        self.add(part)
     }
 
     /// [`Self::call`] of a function that is other expressions the scan computes.
@@ -300,11 +310,6 @@ impl Columns<'_, '_> {
             (DateDiff, [Expr::Str(field), from, to]) => self.boundaries(field, from, to),
             (Extract, [Expr::Str(_), _]) => Err(FIELD),
             (Right, [text, Expr::Int(length @ 1..)]) => self.last(text, *length),
-            // A start below 0 counts from the end.
-            (Substring, [text, start]) => match expr_to_literal(start) {
-                Some(Literal::Int(start @ ..0)) => self.last(text, start.saturating_neg()),
-                _ => Err(PlanError::Unsupported("SUBSTRING from other than a number")),
-            },
             _ => Err(NOT_COMPUTED),
         }
     }

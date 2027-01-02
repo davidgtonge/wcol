@@ -135,6 +135,8 @@ pub struct ScanFooter {
     pub row_groups: Vec<RowGroupAt>,
     /// The column the scan fills with each row's id, if it has one.
     pub row_id: Option<u32>,
+    /// The pages of the columns its files lack ([`absent`]).
+    pub absent: Vec<u8>,
 }
 
 impl ScanFooter {
@@ -318,6 +320,7 @@ pub fn groups_footer(
         })
         .collect::<Result<Vec<_>, Unscannable>>()?;
     let mut chunks = Vec::with_capacity(groups.len() * columns.len());
+    let mut absent = Vec::with_capacity(absent::pages_bytes(groups));
     for group in groups {
         for &column in &columns {
             let chunk = group
@@ -329,7 +332,7 @@ pub fn groups_footer(
                     column,
                 })?;
             if chunk.is_absent() && group.rows > 0 {
-                chunks.push(absent_chunk(group, column, catalog)?);
+                chunks.push(absent_chunk(&mut absent, group, column, catalog)?);
                 continue;
             }
             let len = u64::from(chunk.length);
@@ -361,23 +364,25 @@ pub fn groups_footer(
             })
             .collect(),
         row_id,
+        absent,
     })
 }
 
-/// The chunk of `column`, which `group`'s file lacks. Only an optional column has levels to say
-/// so by.
+/// The chunk of `column`, which `group`'s file lacks, its pages put in `pages`. Only an optional
+/// column has levels to say that it is NULL by.
 fn absent_chunk(
+    pages: &mut Vec<u8>,
     group: &IngestGroup,
     column: u32,
     catalog: &[CatalogColumn],
 ) -> Result<Chunk, Unscannable> {
-    if catalog[column as usize].max_def == 0 {
-        return Err(Unscannable::MissingChunk {
-            row_group: group.row_group,
-            column,
-        });
-    }
-    absent::chunk(group.rows).ok_or(Unscannable::Footer(FooterError::Rows))
+    let (row_group, of) = (group.row_group, &catalog[column as usize]);
+    let value = match group.constants.iter().find(|(leaf, _)| *leaf == column) {
+        Some((_, Some(value))) => Some(&value[..]),
+        None if of.max_def > 0 => None,
+        None | Some((_, None)) => return Err(Unscannable::MissingChunk { row_group, column }),
+    };
+    absent::chunk(pages, of, group.rows, value).ok_or(Unscannable::Footer(FooterError::Rows))
 }
 
 /// The scanner's room for pages, dictionaries and strings.

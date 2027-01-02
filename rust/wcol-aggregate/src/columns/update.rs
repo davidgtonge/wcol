@@ -7,7 +7,6 @@ use super::Columns;
 use crate::agg::{self, Agg, AggError, Input, Runs, CHUNK, MAX_COUNT};
 use crate::arena::{self, Arena, Kind, HEAD};
 use crate::sketch;
-use crate::text::MAX_TEXT;
 
 impl Columns {
     /// Insert each kept row's value of `inputs[a]` into its run's group's held state, for each
@@ -22,7 +21,7 @@ impl Columns {
     /// is it first compared with the value it would replace: a row's text values are compared
     /// once, unless the arena is nearly full.
     ///
-    /// `Overflow` past [`MAX_COUNT`], `TooLong` for a text value past [`MAX_TEXT`], and
+    /// `Overflow` past [`MAX_COUNT`], `TooLong` for a text value past `max_text`, and
     /// `Mismatch` for inputs that are not the aggregates', or a held state's column of another
     /// kind.
     // Called once a batch, and kept out of its caller, so the loop over rows has the registers:
@@ -33,6 +32,7 @@ impl Columns {
         arena: &mut Arena,
         runs: Runs,
         inputs: &[(Input, i8)],
+        max_text: usize,
     ) -> Result<usize, AggError> {
         let (layout, stores) = (&self.layout, &mut self.stores);
         agg::check_inputs(&layout.aggs, inputs)?;
@@ -65,7 +65,7 @@ impl Columns {
                         let Some(v) = agg::text_at(input, i)? else {
                             continue;
                         };
-                        if v.len() > MAX_TEXT {
+                        if v.len() > max_text {
                             return Err(AggError::TooLong);
                         }
                         if w[0] == MAX_COUNT {

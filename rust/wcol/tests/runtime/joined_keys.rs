@@ -4,7 +4,7 @@
 #[path = "../common/temp.rs"]
 mod temp;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use wcol::export::Target;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::{OwnedColumn, OwnedWcolBatch};
-use wcol_host::run_native::{Executor, Threads};
+use wcol_host::run_native::{Executor, Order, Threads};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 const BIG_ROWS: i64 = 400_000;
@@ -311,6 +311,81 @@ fn what_is_asked_of_a_joined_side_is_asked_of_its_rows() {
     }
 }
 
+/// A big table and a small one whose keys, `step` apart, are few enough for a set of them to be worth
+/// a step: a row in 50 of each has none.
+fn of_few_keys(step: i64) -> (Rows, Rows) {
+    let keys = KEYS / 8;
+    let key = |row: i64| (row % 50 != 7).then_some(row % keys * step);
+    let big = (0..BIG_ROWS).map(|row| (key(row), row % 1_000));
+    let small = (0..keys).map(|row| (key(row), row % 10));
+    (big.collect(), small.collect())
+}
+
+/// A side with rows of no key gives every key it has, or its join does without them: of keys near
+/// each other, which its scans may give as bits, and of keys too far apart for that.
+#[test]
+fn a_side_with_null_keys_gives_all_its_keys_or_none() {
+    for step in [3, 10_000] {
+        let rows = of_few_keys(step);
+        let (_paths, tables) = files(&format!("null-keys-{step}"), &rows);
+        let (big, small) = &rows;
+        // Each key of the big table is the small one's whose value is its last digit.
+        let joined = big.iter().filter_map(|(key, _)| *key);
+        let joined = joined.filter(|key| key / step % 10 < 9).count();
+        let late = big.iter().filter(|(_, v)| *v >= 500);
+        let keys: HashSet<_> = late.map(|(key, _)| *key).collect();
+        let found = small
+            .iter()
+            .filter(|(key, v)| *v < 8 && key.is_some() && keys.contains(key));
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*) FROM big JOIN small ON big.k = small.k WHERE small.v < 9",
+                joined,
+            ),
+            (
+                "SELECT COUNT(*) FROM small WHERE small.v < 8 AND EXISTS \
+                 (SELECT 1 FROM big WHERE big.k = small.k AND big.v >= 500)",
+                found.count(),
+            ),
+        ] {
+            for memory in [1 << 30, 256 << 20] {
+                let found = answer(&tables, sql, memory);
+                let expected = serde_json::json!([[expected]]);
+                assert_eq!(found, expected, "{sql}, keys {step} apart, {memory} bytes");
+            }
+        }
+    }
+}
+
+/// A table of a subquery is its own, where a derived table or one that a LEFT JOIN pads has its name
+/// in the query around it.
+#[test]
+fn a_subquerys_table_is_not_its_readers_of_the_same_name() {
+    let (_paths, tables) = files("one-name", &of_few_keys(2));
+    let rows = "FROM big AS twin, big WHERE twin.k = big.k AND twin.k = small.k \
+                AND big.k = small.k AND big.v BETWEEN 500 AND 899";
+    for from in [
+        "(SELECT k, v % 7 AS v FROM big) AS named JOIN small ON named.k = small.k",
+        "big AS read LEFT JOIN small AS named ON named.k = read.k JOIN small ON small.k = read.k",
+    ] {
+        for asked in [
+            format!("EXISTS (SELECT 1 {rows})"),
+            format!("NOT EXISTS (SELECT 1 {rows})"),
+            format!("small.v * 100 < (SELECT AVG(big.v) {rows})"),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*) FROM {from} WHERE named.v = 3 AND small.v < 5 AND {asked}"
+            );
+            let [same, apart] = ["big", "other"].map(|name| {
+                let named = sql.replace("named", name);
+                answer(&tables, &named, 256 << 20)
+            });
+            assert_ne!(apart[0][0], 0, "{sql}");
+            assert_eq!(same, apart, "{sql}");
+        }
+    }
+}
+
 /// What a query writes of a side that is looked up has the types that its own file has.
 #[test]
 fn a_looked_up_column_keeps_its_type() {
@@ -423,4 +498,161 @@ fn groups_made_before_a_join_add_up_to_those_of_its_rows() {
                GROUP BY small.v ORDER BY small.v";
     let none: Vec<_> = (0..10).map(|group| [group, 0]).collect();
     assert_eq!(answer(&tables, sql, 1 << 30), serde_json::json!(none));
+}
+
+/// How a join takes a row that matches none of the other side's.
+struct Kept {
+    from: &'static str,
+    /// Of `big`, and of the rows of `small` that its filter keeps.
+    unmatched: [bool; 2],
+    /// Whether a row of `big` comes once for each match, or once if it has any, or has none.
+    pairs: Pairs,
+    /// Whether the scans of `big` may leave out the rows that match none.
+    drops: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pairs {
+    Each,
+    Any,
+    None,
+}
+
+const KEPT: [Kept; 6] = [
+    Kept {
+        from: "big JOIN {} ON big.k = s.k",
+        unmatched: [false, false],
+        pairs: Pairs::Each,
+        drops: true,
+    },
+    Kept {
+        from: "{} LEFT JOIN big ON big.k = s.k",
+        unmatched: [false, true],
+        pairs: Pairs::Each,
+        drops: true,
+    },
+    Kept {
+        from: "big LEFT JOIN {} ON big.k = s.k",
+        unmatched: [true, false],
+        pairs: Pairs::Each,
+        drops: false,
+    },
+    Kept {
+        from: "big FULL JOIN {} ON big.k = s.k",
+        unmatched: [true, true],
+        pairs: Pairs::Each,
+        drops: false,
+    },
+    Kept {
+        // What holds of every pair, so that it is no set of keys alone.
+        from: "big SEMI JOIN {} ON big.k = s.k AND big.v > s.v - 100",
+        unmatched: [false, false],
+        pairs: Pairs::Any,
+        drops: true,
+    },
+    Kept {
+        from: "big ANTI JOIN {} ON big.k = s.k AND big.v > s.v - 100",
+        unmatched: [true, false],
+        pairs: Pairs::None,
+        drops: false,
+    },
+];
+
+impl Kept {
+    /// How many rows it has of `big` and `small`, and the sum of each side's values in them.
+    fn rows(&self, big: &[Row], small: &[Row]) -> [i64; 3] {
+        let mut of_key = BTreeMap::<i64, [i64; 2]>::new();
+        for (key, value) in small {
+            if let Some(key) = key {
+                let [count, sum] = of_key.entry(*key).or_default();
+                (*count, *sum) = (*count + 1, *sum + value);
+            }
+        }
+        let mut all = [0; 3];
+        let mut add = |rows, big, small| all = [all[0] + rows, all[1] + big, all[2] + small];
+        for (key, value) in big {
+            let found = key.and_then(|key| of_key.get(&key).copied());
+            let [times, sum] = match (found, self.pairs) {
+                (Some(found), Pairs::Each) => found,
+                (Some(_), Pairs::Any) => [1, 0],
+                (Some(_), Pairs::None) => [0, 0],
+                (None, _) => [i64::from(self.unmatched[0]), 0],
+            };
+            add(times, times * value, sum);
+        }
+        let keys: HashSet<_> = big.iter().filter_map(|(key, _)| *key).collect();
+        for (key, value) in small {
+            if self.unmatched[1] && !key.is_some_and(|key| keys.contains(&key)) {
+                add(1, 0, *value);
+            }
+        }
+        all
+    }
+}
+
+/// A join's large side reads only the rows of keys that its small side sent
+/// (`execution_graph/sent_keys.rs`), where the join keeps no others: of a small side that sends a few
+/// keys, each of them, one that is NULL or comes twice, and none. Whatever order the tasks run in, and
+/// however little memory there is, the answer is the join's.
+#[test]
+fn a_join_reads_only_the_keys_its_small_side_sent_where_it_drops_the_others() {
+    let (big, mut small) = tables(-KEYS / 2, 1, true);
+    // Keys that `big` lacks, on either side of its own.
+    small.extend([(Some(-KEYS), 2), (Some(KEYS), 2), (None, 2)]);
+    let rows = (big, small);
+    let (_paths, tables) = files("sent", &rows);
+    let (big, small) = rows;
+
+    // Each is taken to keep a third or fewer, though the second keeps every row.
+    type Keeps = fn(&Row) -> bool;
+    let filters: [(&str, Keeps); 3] = [
+        ("v < 3", |(_, v)| *v < 3),
+        ("t >= 'a'", |_| true),
+        ("t LIKE 'x%'", |_| false),
+    ];
+    let hosts = [
+        (1 << 30, Executor::Threads(Threads::new(THREADS))),
+        (48 << 20, Executor::Single(Order::Tiers)),
+        (48 << 20, Executor::Single(Order::Seeded(1))),
+    ];
+    for (filter, keeps) in filters {
+        let kept: Rows = small.iter().filter(|row| keeps(row)).copied().collect();
+        // What the joins that drop rows of `big` were sent, and those that keep them all.
+        let mut sent = [Vec::new(), Vec::new()];
+        for kind in &KEPT {
+            // A SEMI or ANTI JOIN has no column of its right side's.
+            let (columns, of_small) = match kind.pairs {
+                Pairs::Each => (3, ", COALESCE(SUM(s.v), 0) AS s"),
+                Pairs::Any | Pairs::None => (2, ""),
+            };
+            let side = format!("(SELECT k, v FROM small WHERE {filter}) AS s");
+            let sql = format!(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(big.v), 0) AS b{of_small} FROM {}",
+                kind.from.replace("{}", &side)
+            );
+            let expected = serde_json::json!([kind.rows(&big, &kept)[..columns]]);
+            for (memory, executor) in hosts {
+                let limits = Limits::new(THREADS as u32, memory);
+                let ran = Query::new(Arc::clone(&tables), &*sql, limits).json(0, executor);
+                let ran = ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
+                let found: serde_json::Value = serde_json::from_str(&ran.json).unwrap();
+                assert_eq!(
+                    found["rows"], expected,
+                    "{sql}, {memory} bytes, {executor:?}"
+                );
+                // No set of the small side's keys was found first, by a step of its own.
+                let graph = ran.graphs.last().unwrap();
+                assert!(!kind.drops || ran.graphs.len() == 1, "{sql}");
+                let joins = graph.kinds.iter().zip(&graph.run.tasks);
+                let joins = joins.filter(|(kind, _)| **kind == "join");
+                let bytes: u64 = joins.map(|(_, task)| task.input_bytes).sum();
+                sent[usize::from(!kind.drops)].push(bytes);
+            }
+        }
+        let [most, all] = [sent[0].iter().max(), sent[1].iter().min()].map(Option::unwrap);
+        assert!(
+            filter == "t >= 'a'" || most * 2 < *all,
+            "{filter}: {most} of {all}"
+        );
+    }
 }

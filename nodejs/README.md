@@ -57,6 +57,9 @@ query(tables, sql).arrow();
 
 Leave the loop early, with `break` or an error, and the query stops.
 
+Between two batches Node.js has a turn for your timers and requests, whichever way you read. A batch
+has up to some 60,000 rows, which may take 50 ms to bring into JavaScript.
+
 ### As Arrow
 
 `arrow()` gives the answer as an [Arrow](https://arrow.apache.org) IPC stream, in `Uint8Array`s, a

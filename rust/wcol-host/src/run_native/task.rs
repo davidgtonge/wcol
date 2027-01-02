@@ -14,6 +14,7 @@ use wcol_exec::stream_pool::{
 };
 use wcol_exec::tasks::join::JoinProgram;
 use wcol_exec::tasks::scan::held::HeldTable;
+use wcol_exec::tasks::scan::program::told::Told;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::spill::{GrowPlan, HostAnswer, HostOp, RunOutcome};
 
@@ -133,6 +134,9 @@ pub(super) struct Unopened<W> {
     pub(super) sink: Option<W>,
     /// The table in memory that it scans, if it does.
     pub(super) table: Option<Arc<dyn HeldTable>>,
+    /// What other scans tell it of, if it is one that waits for them: its last predicate tests for
+    /// none until it opens.
+    pub(super) told: Option<Told>,
 }
 
 /// What a task's session opens by.
@@ -169,10 +173,18 @@ impl<W> Unopened<W> {
     /// tasks open in parallel, and a worker starts on its first task as soon as that one is
     /// open. Its floor is reserved, in `room`: where that is memory other tasks freed, the OS has
     /// it back first, with no lock held.
-    pub(super) fn session(&self, room: Room) -> Result<(StreamPoolSession, Measured), NativeError> {
+    pub(super) fn session(
+        &mut self,
+        room: Room,
+    ) -> Result<(StreamPoolSession, Measured), NativeError> {
         match room {
             Room::Freed => alloc_track::give_back_freed(),
             Room::Reserved => {}
+        }
+        // All have been told of by now. They are the host's, as every set is, and no task's own.
+        if let (Some(told), Program::Scan(program)) = (&self.told, &mut self.program) {
+            program.filter.pop();
+            program.filter.push(told.test(told.integers.all()));
         }
         let opening = Instant::now();
         let mut measured = Measured::default();

@@ -281,6 +281,7 @@ fn row_ids_name_rows_of_the_scans_own_row_groups() {
         rows: 50,
         chunks: Vec::new(),
         deleted: Default::default(),
+        constants: Default::default(),
     };
     // The scan reads row groups 7 and 2 of object 1 and 7 of object 0, in that order.
     let scanned = [at(1, 7), at(1, 2), at(0, 7)];

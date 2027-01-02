@@ -19,8 +19,7 @@ use wcol_data::OwnedColumn;
 use wcol_parquet::footer_plan::Plan;
 use wcol_plan::plan::iceberg_table::IcebergTable;
 use wcol_plan::plan::job::{
-    check_table_names, Dialect, IcebergName, Job, JobTime, NamedObject, Params, PlannerHints,
-    TableLocation,
+    check_table_names, Dialect, IcebergName, Job, JobTime, Params, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{answer_types, table_statistics, JobPlan, PlanRequest};
 use wcol_plan::plan::physical_plan::ParquetMetadataCatalog;
@@ -35,7 +34,7 @@ use crate::native_job::{
     Runner, LOCAL_GRAPH_ROWS, NEVER,
 };
 #[doc(hidden)]
-pub use crate::open_file::{check_written_here, is_elsewhere, Lent, RemoteVersion};
+pub use crate::open_file::{check_written_here, is_elsewhere, RemoteVersion};
 use crate::open_file::{OpenFile, Place, ToOpen};
 use wcol_host::run_native::{Executor, RangeRead, Source, Threads, IO_PLACES};
 
@@ -409,8 +408,7 @@ impl Tables {
         })
     }
 
-    #[doc(hidden)]
-    pub fn any_elsewhere(&self) -> bool {
+    fn any_elsewhere(&self) -> bool {
         self.elsewhere().any(|file| file.is_some())
     }
 
@@ -445,18 +443,7 @@ impl Tables {
         self.open_files().map(|open| &open.read)
     }
 
-    /// What planning keeps of each table's files ([`table_statistics`]), table by table.
-    #[doc(hidden)]
-    pub fn statistics(&self) -> impl Iterator<Item = Option<Arc<ParquetMetadataCatalog>>> + '_ {
-        self.tables.iter().map(|table| table.statistics.clone())
-    }
-
     /// The tables as a job names them.
-    #[doc(hidden)]
-    pub fn named_objects(&self) -> impl Iterator<Item = NamedObject> + '_ {
-        self.named().into_iter().map(|table| table.source())
-    }
-
     fn named(&self) -> Vec<NativeTable<'_>> {
         let location = |table: &Named| match &table.iceberg {
             Some((of, _)) => TableLocation::Iceberg(of.clone()),
@@ -647,25 +634,4 @@ impl Query {
         // Not before the files it read are known not to have changed.
         whole.name()
     }
-}
-
-/// What `read` makes of the files of `tables`, which are given as sources here alone, one after
-/// another. What was made of a file that was written to since it was opened, answer or failure, is
-/// refused, as some of it may be the old file's and some the new one's: the error is of that source.
-/// Each read of one that is elsewhere has said so itself, in the same words.
-#[doc(hidden)]
-pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Lent]) -> WcolResult<T>) -> WcolResult<T> {
-    let files = || tables.iter().flat_map(|tables| tables.open_files());
-    let lent: Vec<Lent> = files().map(OpenFile::lent).collect();
-    let made = read(&lent);
-    for (at, open) in files().enumerate() {
-        if open.is_written_to() {
-            let why = WcolError::new(ErrorClass::Retryable, "it changed while a query read it");
-            return Err(match u16::try_from(at) {
-                Ok(at) => why.of_source(at),
-                Err(_) => why,
-            });
-        }
-    }
-    made
 }

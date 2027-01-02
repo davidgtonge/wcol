@@ -64,21 +64,7 @@ pub trait RemoteVersion: RangeRead {
     fn read_until(&self, buf: &mut [u8], offset: u64, until: &Until) -> WcolResult<()>;
 }
 
-/// One of a query's files, while it is read.
-#[derive(Clone, Copy)]
-pub enum Lent<'a> {
-    Here(Source<'a>),
-    Elsewhere(&'a Arc<dyn RemoteVersion>),
-}
-
 impl OpenFile {
-    pub fn lent(&self) -> Lent<'_> {
-        match &self.from {
-            Place::Elsewhere(file) => Lent::Elsewhere(file),
-            Place::Here { .. } | Place::Memory(_) => Lent::Here(self.source()),
-        }
-    }
-
     pub fn source(&self) -> Source<'_> {
         match &self.from {
             Place::Here { file, .. } => Source::File(file),

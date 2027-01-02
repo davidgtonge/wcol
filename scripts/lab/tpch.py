@@ -10,7 +10,8 @@ import json, math, os, re, subprocess, sys, time
 folder, duckdb, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
 wcol = dict(one.split("=", 1) for one in sys.argv[4:])
 TABLES = "lineitem orders customer part partsupp supplier nation region".split()
-THREADS, BYTES = 4, 12 << 30
+GIB = int(os.environ.get("LAB_GIB", "12"))
+THREADS, BYTES = 4, GIB << 30
 queries = [line.strip().rstrip(";") for line in open(f"{folder}/tpch_queries.sql") if line.strip()]
 assert len(queries) == 22
 VIEWS = "".join(f"CREATE VIEW {t} AS SELECT * FROM read_parquet('{folder}/{t}.parquet');\n" for t in TABLES)
@@ -29,7 +30,7 @@ def same(a, b):
 
 
 def duck(sql):
-    script = f"SET memory_limit='12GiB'; SET threads={THREADS}; SET parquet_metadata_cache=true;\n{VIEWS}.mode json\n.once {folder}/answer.json\n{sql};\n.timer on\n" + f".output /dev/null\n{sql};\n" * runs
+    script = f"SET memory_limit='{GIB}GiB'; SET threads={THREADS}; SET parquet_metadata_cache=true;\n{VIEWS}.mode json\n.once {folder}/answer.json\n{sql};\n.timer on\n" + f".output /dev/null\n{sql};\n" * runs
     ran = subprocess.run([duckdb], input=script, capture_output=True, text=True, timeout=900)
     times = [float(t) * 1000 for t in re.findall(r"real (\d+\.\d+)", ran.stdout + ran.stderr)]
     if ran.returncode or len(times) != runs:

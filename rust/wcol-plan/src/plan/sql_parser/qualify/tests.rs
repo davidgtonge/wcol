@@ -127,6 +127,21 @@ fn an_alias_alone_in_order_by_is_its_place() {
     );
 }
 
+/// Of two items of one alias, ORDER BY names the last, as does DISTINCT ON, which reads its rows in
+/// that order.
+#[test]
+fn an_alias_given_twice_is_the_last_ones() {
+    qualifies(
+        "SELECT ak AS n, x AS n, ak AS m FROM a ORDER BY n DESC, m",
+        "SELECT ak AS n, x AS n, ak AS m FROM a ORDER BY 2 DESC, 3",
+    );
+    qualifies(
+        "SELECT DISTINCT ON (n) ak AS n, x AS n FROM a ORDER BY n, ak",
+        "SELECT ak AS n, x AS n FROM a \
+         QUALIFY row_number() OVER (PARTITION BY x ORDER BY x, ak) = 1 ORDER BY 2, ak",
+    );
+}
+
 /// The place counts the columns of a `*` before it, as the table has them.
 #[test]
 fn a_star_before_an_alias_is_counted_by_its_columns() {

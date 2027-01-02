@@ -131,7 +131,7 @@ Refused:
 
 A quantile counts each different value of a group. The groups go to disk where they do not fit in memory, but the different values of any one group must fit, at about 75 bytes each, and 16 to 48 more for each other aggregate beside it: a median of a hundred million different numbers, without `GROUP BY`, is refused in less than some 8 GB. Between two infinities of a `FLOAT`, DuckDB's `QUANTILE_CONT` is NaN; WCOL's is infinity, as both have it of a `DOUBLE`.
 
-`WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone reads the alias, and so does `HAVING` outside an aggregate, unless the query groups by that column. Everything else reads the column.
+`WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone reads the alias, and so does `HAVING` outside an aggregate, unless the query groups by that column. Everything else reads the column. Of an alias given twice, `ORDER BY` of the name alone and `DISTINCT ON` read the last, but the first after a set operation.
 
 ## Expressions
 
@@ -267,7 +267,7 @@ Refused, as the answer would differ or might:
 - `regexp_replace` and `regexp_count` of a pattern that may match nothing, as `x*`, and `regexp_extract` of a group that a match may leave out, as in `(a)?b`.
 - `regexp_split`, `regexp_extract_all` and `regexp_position`.
 - `GROUP BY ALL`, `ORDER BY ALL`, medians, quantiles, `STDDEV` and its kin, `ROLLUP`, `CUBE`, `GROUPING SETS`, `JOIN … USING` and `t.*`.
-- An alias that is also another column's name, or another alias.
+- An alias that is also another column's name, or another alias, and `ORDER BY` of a name that two columns of the `SELECT` have.
 
 The answer still differs from Trino's in these:
 

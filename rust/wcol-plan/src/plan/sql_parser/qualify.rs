@@ -250,7 +250,7 @@ fn spell_aliases<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Exp
     });
 }
 
-/// The place among the results of the one that `expr`, an ORDER BY key, names: of the item of
+/// The place among the results of the one that `expr`, an ORDER BY key, names: of the last item of
 /// `select` with that alias, or of the first column of that name of `set_op`, which its query reads.
 /// A rewrite may give other items that alias, their own names ([`super::unnest::keep_names`]), but
 /// none moves an item. `None` after a `*` whose columns are not known.
@@ -269,7 +269,7 @@ fn place_of(
         }
         None => {
             let is_it = |item: &SelectItem<'_>| is_alias(expr, std::slice::from_ref(item));
-            let at = select.iter().position(is_it)?;
+            let at = select.iter().rposition(is_it)?;
             let has_star = select[..at].iter().any(|item| item.expr.is_star());
             (!has_star).then_some(at)?
         }

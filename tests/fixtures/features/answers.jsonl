@@ -492,6 +492,8 @@
 {"id":"O35","ordered":true,"rows":[[10,8,10,0.001,2.5,"naïve café","a",1,2],[70,7,70,-3.5,-1,"Äpfel",null,0,3],[60,6,60,7.25,1e+300,"apple","c",1,4]]}
 {"id":"O36","ordered":true,"rows":[[8,10,0.001,2.5,1,2],[7,70,-3.5,-1,0,3],[6,60,7.25,1e+300,1,4]]}
 {"id":"O37","ordered":true,"rows":[[70,7],[60,6],[40,4]]}
+{"id":"O38","ordered":true,"rows":[[8,-8],[7,-7],[6,-6]]}
+{"id":"O39","ordered":true,"rows":[[12,"a",3],[7,"b",2],[11,null,2]]}
 {"id":"O06","ordered":true,"rows":[["https://produkty%2Fplata-pr-advert2792963803/country=-1&adTypeSearch?text=шион-Д 10-12.html%3Fhtml","9223369186199968220"],["https://produkty/tructure/char=2013/07/08/21840/D5AEECA-F40EFF20Cw&where=all&filmId=sVNdUKJ1bEY","9223364680153120485"],["https://produkty%2Fpulove.ru/goodannovgorod/houses/Domrat=1&pr","9223356420366067720"],["https://produkty%2Fpulove.ru/kiroverlanet.ru/otdam-soul may new yorks   /en/#lingvoUniver.ru/seasons/?key=5a50290263","9223351018578203403"],["https://produkty%2Fproduct","9223347246352681765"]]}
 {"id":"O07","ordered":true,"rows":[[229],[2],[1],[208],[7]]}
 {"id":"O08","rows":[["https://produkty%2Fsc.chelov.ru/realty/sell"],["https://produkty%2Fsc.chelov.ru/realty/sell"],["https://produkty%2Fplata-pr-advert2792920488363985.php?f=svaro-fominsk/restory.ru/photo/login"],["https://produkty%2Fplata-pr-advert2792920488363985.php?f=svaro-fominsk/restory.ru/photo/login"],["https://produkty%2Fpulove.ru/catalog=on&acce/8da24aa/83406.1057/?item=240620,0.644399#http://loveche.ru&pvid=1"]]}
@@ -1372,6 +1374,7 @@
 {"id":"MT172","ordered":true,"rows":[[4,37,31],[4,37,76],[4,37,166],[4,37,211],[4,37,256]]}
 {"id":"MT173","ordered":true,"rows":[[4,37],[0,36],[6,33],[2,32],[8,29]]}
 {"id":"MT174","rows":[[8,20,35],[8,20,80],[8,20,125],[8,20,170],[8,20,215]]}
+{"id":"MT182","ordered":true,"rows":[[23,299],[16,298],[2,296]]}
 {"id":"MT175","ordered":true,"rows":[["Lima",-31],[null,-30],["Rome",-29]]}
 {"id":"MT176","ordered":true,"rows":[["Norway",219],["Italy",244]]}
 {"id":"MT177","ordered":true,"rows":[["Oslo",1,4],["Oslo",1,7],["Oslo",1,14],["Oslo",1,18],["Oslo",1,21]]}
@@ -1433,6 +1436,7 @@
 {"id":"S908","ordered":true,"rows":[[6,7.25],[null,2.5],[10,1.5],[2,0.2]]}
 {"id":"S909","ordered":true,"rows":[[70,7],[60,6],[40,4]]}
 {"id":"S910","rows":[[17]]}
+{"id":"S911","ordered":true,"rows":[[1,-1],[2,-2],[3,-3]]}
 {"id":"S519","rows":[[1,2],[3,6]]}
 {"id":"S520","ordered":true,"rows":[[4],[6],[7]]}
 {"id":"S521","ordered":true,"rows":[["b",2],[null,2]]}
@@ -1928,6 +1932,7 @@
 {"id":"G99","rows":[[3],[2],[6],[7]]}
 {"id":"G100","ordered":true,"rows":[[null,5],[10,8],[30,3],[40,4],[60,6],[70,7]]}
 {"id":"G903","ordered":true,"rows":[["b",0,2],["a",1,1]]}
+{"id":"G904","ordered":true,"rows":[[1,0,3],[1,1,1],[0,2,2]]}
 {"id":"G101","rows":[[6,12]]}
 {"id":"G102","rows":[["open",1,2],["paid",0,1],["void",4,5]]}
 {"id":"F510","ordered":true,"rows":[[1],[3],[4],[6],[8]]}

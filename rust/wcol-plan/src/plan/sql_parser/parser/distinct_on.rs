@@ -70,11 +70,11 @@ impl<'a> Parser<'a> {
 }
 
 /// `key`, of a DISTINCT ON or an ORDER BY, as a window can have it: what `select` has at its place
-/// or under its name, which goes before a column of that name.
+/// or last under its name, which goes before a column of that name.
 fn selected<'a>(key: &Expr<'a>, select: &[SelectItem<'a>]) -> Result<Expr<'a>, &'static str> {
     let named = |name: Ident<'_>| {
         let is_it = |item: &&SelectItem<'_>| item.alias.is_some_and(|own| same_name(own, name));
-        select.iter().find(is_it)
+        select.iter().rfind(is_it)
     };
     let expr = match key {
         Expr::Int(place) => {

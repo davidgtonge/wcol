@@ -4,9 +4,17 @@ What each release changed for the people who use it. [The releases](https://gith
 
 ## Not released yet
 
+### A wrong answer, now right
+
+- **`ORDER BY` an alias could put the rows in the order of another column, in v0.2.4 and v0.3.0, with no error.** With a `LIMIT`, they could be the wrong rows too. It took an alias that is also the name of an earlier column of the `SELECT`, and `ORDER BY` with that name alone, as in `SELECT city, SUM(pages) AS city … ORDER BY city`. Most such queries of one table were right. Wrong were those with `ROLLUP`, `CUBE`, `GROUPING SETS`, `MEDIAN` or another quantile, `QUALIFY` or `DISTINCT ON`, those that compute with aggregates, such as a `CASE` of a `SUM`, and nested queries with a `LIMIT`. So were joins of three tables or more, and of a table to a query of one row. After an `INTERSECT` or `EXCEPT`, where such a name is the earlier column's, the order was the alias's. Releases before v0.2.4 may have it too: we did not try them. In those releases, give the column an alias that no other column has as its name.
+
 ### More SQL
 
 - **Two tables joined by an equality inside an `OR`,** where every branch has it and the `OR` stands beside other conditions, as in `a.day = 1 AND ((a.k = b.k AND b.x = 2) OR (a.k = b.k AND b.y = 3))`. It ran only where the `OR` was the whole `WHERE` or `ON`. TPC-DS's queries 13 and 48 are written so.
+
+### Changed
+
+- **`ORDER BY` an alias that the `SELECT` gives twice is the last of the two, as in DuckDB.** `SELECT id AS q, -id AS q … ORDER BY q` was in the order of the first. `DISTINCT ON` takes the last too. After an `INTERSECT` or `EXCEPT` the name is still the first's, as it is in DuckDB. In Trino's SQL such an `ORDER BY` is refused, as Trino does.
 
 ## v0.3.0
 

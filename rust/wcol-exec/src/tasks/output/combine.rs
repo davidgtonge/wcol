@@ -517,6 +517,7 @@ fn forward(
         }
         let started = tick();
         let end = keyed.key(combiner.schema(), inputs, columns, row..rows.end)?;
+        keyed.point_at_keys();
         timings.key += since(started);
         let started = tick();
         let stopped = combiner
@@ -587,6 +588,7 @@ pub(super) fn words(rows: Range<usize>) -> impl Iterator<Item = (usize, u32)> {
 
 mod agg_inputs;
 mod build;
+mod few;
 mod hash;
 mod keyed;
 mod least;

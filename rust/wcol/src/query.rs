@@ -13,20 +13,22 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
 use wcol_data::OwnedColumn;
-use wcol_plan::plan::job::{check_table_names, Job, NamedObject, Params, PlannerHints};
-use wcol_plan::plan::job_plan::{table_statistics, PlanRequest};
+use wcol_plan::plan::job::{
+    check_table_names, Dialect, Job, JobTime, NamedObject, Params, PlannerHints,
+};
+use wcol_plan::plan::job_plan::{answer_types, table_statistics, JobPlan, PlanRequest};
 use wcol_plan::plan::physical_plan::ParquetMetadataCatalog;
-use wcol_plan::plan::{ResultType, TableFile};
+use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::arrow_c::ArrowTable;
 use crate::delta::DeltaFolder;
 use crate::export::{self, parquet_job, write_export, Exported, Progress, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    clock, default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner,
-    LOCAL_GRAPH_ROWS, NEVER,
+    clock, default_scans, json_job, plan, remote_scans, run_job_within, JobRun, NativeTable,
+    Runner, LOCAL_GRAPH_ROWS, NEVER,
 };
 #[doc(hidden)]
 pub use crate::open_file::{check_written_here, is_elsewhere, Lent, RemoteVersion};
@@ -121,6 +123,61 @@ pub struct Query {
     /// program that takes none, for which they are refused. WCOL's packages set it.
     #[doc(hidden)]
     pub params: Option<Params>,
+    #[doc(hidden)]
+    pub reading: Reading,
+}
+
+/// How a query's text is read: as DuckDB's SQL, of tables in no schema, at the time it is planned.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct Reading {
+    pub dialect: Dialect,
+    /// The catalog and schema that its tables are all in, or empty.
+    pub home: Vec<String>,
+    /// What it reads the clock as, if that is not for its planning to say. Files of an Iceberg table
+    /// are picked for it by what it reads the clock as, and at another time it may want others.
+    pub now: Option<JobTime>,
+}
+
+/// A query whose answer is JSON, with its first graph planned.
+#[doc(hidden)]
+pub struct PlannedJson<'q> {
+    query: &'q Query,
+    request: PlanRequest,
+    first: JobPlan,
+}
+
+impl PlannedJson<'_> {
+    /// The graph it begins with: its last too, unless another is planned from what this one gives.
+    pub fn first_graph(&self) -> &ExecutionPlan {
+        self.first.exec()
+    }
+
+    /// Run it on `executor` until `stop` is set, its answer of at most `most` bytes. A failure says
+    /// which file it is about by its place alone ([`WcolError::source_index`]).
+    pub fn run(
+        &self,
+        most: u64,
+        executor: Executor,
+        stop: &AtomicBool,
+    ) -> WcolResult<Result<JobRun, TooLarge>> {
+        let ran = self.query.run_unnamed(executor, stop, |on| {
+            let on = Runner {
+                answer: most,
+                ..*on
+            };
+            run_job_within(&on, &self.request, &self.first)
+        })?;
+        Ok(ran.and_then(|ran| match ran.json.len() as u64 <= most {
+            true => Ok(ran),
+            false => Err(TooLarge(most)),
+        }))
+    }
+
+    /// The types of the columns that `ran`, a run of it, gave.
+    pub fn types(&self, ran: &JobRun) -> WcolResult<Vec<ResultType>> {
+        answer_types(&self.request, &ran.columns)
+    }
 }
 
 impl Query {
@@ -131,6 +188,7 @@ impl Query {
             sql: sql.into(),
             limits,
             params: None,
+            reading: Reading::default(),
         }
     }
 }
@@ -347,11 +405,11 @@ impl Tables {
 }
 
 impl Query {
-    /// The hints of its jobs: planned for this host, to run on `executor` within its memory.
-    fn hints(&self, executor: Executor) -> PlannerHints {
+    /// The hints of its jobs: planned for this host, to run on `workers` within its memory.
+    fn hints(&self, workers: usize) -> PlannerHints {
         PlannerHints {
             graph_rows: (!self.tables.any_elsewhere()).then_some(LOCAL_GRAPH_ROWS),
-            threads: u32::try_from(executor.workers()).ok(),
+            threads: u32::try_from(workers).ok(),
             ..PlannerHints::native(Some(self.memory()))
         }
     }
@@ -361,20 +419,23 @@ impl Query {
         self.tables.memory_beside(self.limits.memory)
     }
 
-    /// The job whose answer is its rows, at most `row_cap` of them (0: all), to run on `executor`.
-    fn rows_job(&self, row_cap: u32, executor: Executor) -> Job {
+    /// The job whose answer is its rows, at most `row_cap` of them (0: all), to run on `workers`.
+    fn rows_job(&self, row_cap: u32, workers: usize) -> Job {
         json_job(
             &self.tables.named(),
             &self.sql,
             row_cap,
-            self.hints(executor),
+            self.hints(workers),
         )
     }
 
-    /// `job` as it is asked for now: each run is of its own time.
+    /// `job` as it is asked for now: each run is of its own time, unless the query has one.
     fn request(&self, job: Job, batch_rows: u32) -> PlanRequest {
+        let Reading { dialect, home, now } = self.reading.clone();
         let job = Job {
-            now: clock(),
+            dialect,
+            home,
+            now: now.or_else(clock),
             params: self.params.clone(),
             ..job
         };
@@ -399,25 +460,48 @@ impl Query {
         stop: &AtomicBool,
         run: impl FnOnce(&Runner) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        let ran = read(&[&self.tables], |files| {
+        let ran = self.run_unnamed(executor, stop, run);
+        ran.map_err(|why| self.tables.naming(why))
+    }
+
+    /// [`Self::run`], but a failure says which file it is about by its place alone.
+    fn run_unnamed<T>(
+        &self,
+        executor: Executor,
+        stop: &AtomicBool,
+        run: impl FnOnce(&Runner) -> WcolResult<T>,
+    ) -> WcolResult<T> {
+        read(&[&self.tables], |files| {
             let sources: Vec<Source> = files.iter().map(|file| file.source()).collect();
             run(&Runner {
                 memory: self.memory(),
                 stop,
                 ..Runner::new(&sources, executor)
             })
-        });
-        ran.map_err(|why| self.tables.naming(why))
+        })
+    }
+
+    /// Plan it, to answer in JSON with at most `row_cap` rows (0: all of them), on `workers`, but run
+    /// none of it.
+    #[doc(hidden)]
+    pub fn plan_json(&self, row_cap: u32, workers: usize) -> WcolResult<PlannedJson<'_>> {
+        let request = self.request(self.rows_job(row_cap, workers), BATCH_ROWS);
+        let first = plan(&request)?;
+        Ok(PlannedJson {
+            query: self,
+            request,
+            first,
+        })
     }
 
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them). For
     /// the `wcol` command, which prints it: programs take rows ([`Query::answer`]).
     #[doc(hidden)]
     pub fn json(&self, row_cap: u32, executor: Executor) -> WcolResult<JobRun> {
-        let request = self.request(self.rows_job(row_cap, executor), BATCH_ROWS);
-        self.run(executor, &NEVER, |on| {
-            run_job(on, &request, &plan(&request)?)
-        })
+        let named = |why| self.tables.naming(why);
+        let planned = self.plan_json(row_cap, executor.workers()).map_err(named)?;
+        let ran = planned.run(u64::MAX, executor, &NEVER).map_err(named)?;
+        Ok(ran?)
     }
 
     /// Run it on `threads` until `stop` is set, writing its rows as Parquet to `target`, in row
@@ -450,7 +534,7 @@ impl Query {
             &self.sql,
             &target,
             row_group_rows,
-            self.hints(executor),
+            self.hints(executor.workers()),
         );
         let request = self.request(job, export::BATCH_ROWS);
         let whole = self.run(executor, stop, |on| {

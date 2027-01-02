@@ -24,10 +24,12 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use combine::CombineOutput;
 pub(crate) use memory::{output_bytes, rows_bytes, views_bytes};
+use seen::Seen;
 use topk::{Offered, TopKOp};
 
 pub(crate) mod combine;
 mod memory;
+mod seen;
 mod topk;
 
 /// What a task's write put in a port's slot.
@@ -68,6 +70,8 @@ pub(crate) enum Kept {
     Top(TopKOp),
     /// Those of each batch within this rank's limit, until a batch has few past it.
     First(Window),
+    /// None: the integers they hold, until its end.
+    Bits(Seen),
 }
 
 /// A batch pays for ranking the next where its rank's limit drops at least one row in this many.
@@ -300,7 +304,11 @@ impl Output {
     /// Whether it wants no more rows, whatever its input still holds.
     pub(crate) fn full(&self) -> bool {
         match self {
-            Output::Rows(rows) => matches!(rows.kept, Kept::Any(0)),
+            Output::Rows(rows) => match &rows.kept {
+                Kept::Any(left) => *left == 0,
+                Kept::Bits(seen) => seen.is_past_use(),
+                Kept::All | Kept::Top(_) | Kept::First(_) => false,
+            },
             Output::Combine(_) => false,
         }
     }
@@ -566,6 +574,7 @@ impl RowOutput {
             Keep::All => (Kept::All, string_bytes),
             Keep::Any(n) => (Kept::Any(*n), string_bytes),
             Keep::First(window) => (Kept::First(window.clone()), string_bytes),
+            Keep::Bits(of) => (Kept::Bits(Seen::new(*of, &rows.columns)?), string_bytes),
             Keep::Top(top) => {
                 let keys = top
                     .keys
@@ -648,11 +657,11 @@ impl RowOutput {
         let room = self.room.bytes();
         let copies = match self.kept {
             Kept::First(_) => self.sink.text_copies().max(2),
-            Kept::All | Kept::Any(_) | Kept::Top(_) => self.sink.text_copies(),
+            Kept::All | Kept::Any(_) | Kept::Top(_) | Kept::Bits(_) => self.sink.text_copies(),
         };
         let first = match self.kept {
             Kept::Any(left) => mask::first(selected, batch.row_count, left),
-            Kept::All | Kept::Top(_) | Kept::First(_) => None,
+            Kept::All | Kept::Top(_) | Kept::First(_) | Kept::Bits(_) => None,
         };
         let selected = first.as_deref().or(selected);
         let mut columns = emptied_views(mem::take(&mut self.views));
@@ -662,6 +671,7 @@ impl RowOutput {
                 .select(batch, &mut columns)
                 .and_then(|view| match &mut self.kept {
                     Kept::Top(op) => op.push_batch(&view, selected, room, from),
+                    Kept::Bits(seen) => seen.add(&view, selected).map(|()| Offered::All),
                     kept => match view.text_bytes(selected).saturating_mul(copies) {
                         bytes if bytes > room => Ok(Offered::Needs { bytes, row: 0 }),
                         _ => {
@@ -683,12 +693,19 @@ impl RowOutput {
         Ok(())
     }
 
-    /// The top-k's rows, if any, then the end of every stream.
+    /// The rows it kept until now, if any, then the end of every stream.
     fn end(&mut self) -> WcolResult<()> {
-        if let Kept::Top(top_k) = &mut self.kept {
-            if let Some(batch) = top_k.finish()?.filter(|batch| batch.row_count() > 0) {
-                self.sink.push(batch)?;
+        match &mut self.kept {
+            Kept::Top(top_k) => {
+                if let Some(batch) = top_k.finish()?.filter(|batch| batch.row_count() > 0) {
+                    self.sink.push(batch)?;
+                }
             }
+            Kept::Bits(seen) => {
+                let sink = &mut self.sink;
+                seen.each_batch(|rows| sink.push_selected(rows, None).map(drop))?;
+            }
+            Kept::All | Kept::Any(_) | Kept::First(_) => {}
         }
         self.sink.end()
     }

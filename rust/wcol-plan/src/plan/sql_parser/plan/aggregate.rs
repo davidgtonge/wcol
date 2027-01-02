@@ -2,6 +2,7 @@
 //! from them, and its HAVING.
 
 use super::columns::find_column;
+use super::exact::{decimal, Exact, Scaled};
 use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::output::{output_name, unfiltered};
@@ -12,7 +13,7 @@ use crate::plan::logical::Having;
 use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
 use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
-use wcol_aggregate::CountBound;
+use wcol_aggregate::Bound;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
@@ -30,32 +31,36 @@ pub(in crate::plan::sql_parser) fn has_aggregate(expr: &Expr<'_>) -> bool {
     }
 }
 
-/// Put a grouped query's HAVING in `groups`: a bound on a count, which partial groups can be
-/// held to, or the value that keeps a group.
+/// Put a grouped query's HAVING in `groups`: a bound on a count or a whole-number sum, which a
+/// task of whole groups drops the others by, or the value that keeps a group.
 pub(super) fn plan_having(
     having: &Expr<'_>,
     cols: &mut Columns<'_, '_>,
     groups: &mut Groups,
 ) -> Result<(), PlanError> {
-    let (mut bounded, mut aggregates, mut bound) =
-        (cols.clone(), groups.agg.aggregates.clone(), None);
-    match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
-        Ok(()) => (*cols, groups.agg.aggregates) = (bounded, aggregates),
-        Err(
+    let (mut bounded, mut with) = (cols.clone(), groups.clone());
+    let bound = match bound_of(having, &mut bounded, &mut with) {
+        // A sum's leaves out 0, which a group of no values holds too, and SQL has as NULL.
+        Ok(bound) if with.agg.aggregates[bound.aggregate].is_count() || !bound.holds(0) => {
+            (*cols, *groups) = (bounded, with);
+            Some(bound)
+        }
+        Ok(_)
+        | Err(
             PlanError::Unsupported(_) | PlanError::UnsupportedFor(..) | PlanError::NotNumbers(_),
-        ) => bound = None,
+        ) => None,
         Err(other) => return Err(other),
-    }
+    };
     // Any other HAVING keeps a group by its truth, once the group's values are final. So
     // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
     groups.agg.having = match bound {
-        Some(bound) if !groups.agg.has_distinct() => Having::Count(bound),
+        Some(bound) if !groups.agg.has_distinct() => Having::Bound(bound),
         _ => {
             let Operand::Computed(truth) = group_operand(having, cols, groups)? else {
                 return Err(PlanError::Unsupported("HAVING is not a comparison"));
             };
             match bound {
-                Some(bound) => Having::CountOfPairs { bound, truth },
+                Some(bound) => Having::BoundOfPairs { bound, truth },
                 None => Having::Truth(truth),
             }
         }
@@ -63,81 +68,86 @@ pub(super) fn plan_having(
     Ok(())
 }
 
-/// Narrow `bound` to the groups HAVING `expr` keeps: a conjunction of comparisons of one
-/// COUNT with integers. Its count joins `aggregates` if it is not among them.
-fn count_bound(
-    expr: &Expr,
+/// The bound that keeps the groups HAVING `expr` does: a conjunction of comparisons of one COUNT,
+/// or SUM of whole numbers or DECIMALs, with numbers. Its aggregate joins `groups`' if it is not
+/// among them.
+fn bound_of(
+    expr: &Expr<'_>,
     cols: &mut Columns<'_, '_>,
-    aggregates: &mut Vec<AggExpr>,
-    bound: &mut Option<CountBound>,
-) -> Result<(), PlanError> {
-    let (count, op, value) = match expr {
+    groups: &mut Groups,
+) -> Result<Bound, PlanError> {
+    const OTHER: PlanError = PlanError::Unsupported("HAVING that is no bound on a count or a sum");
+    let (value, op, number) = match expr {
         Expr::And(left, right) => {
-            count_bound(left, cols, aggregates, bound)?;
-            return count_bound(right, cols, aggregates, bound);
+            let left = bound_of(left, cols, groups)?;
+            let right = bound_of(right, cols, groups)?;
+            return match left.aggregate == right.aggregate {
+                true => Ok(Bound {
+                    aggregate: left.aggregate,
+                    min: left.min.max(right.min),
+                    max: left.max.min(right.max),
+                }),
+                false => Err(OTHER),
+            };
         }
         Expr::Compare { op, left, right } => match (left.as_ref(), right.as_ref()) {
-            (count @ Expr::Agg { .. }, value) => (count, *op, value),
-            (value, count @ Expr::Agg { .. }) => (count, op.mirror(), value),
-            _ => {
-                return Err(PlanError::Unsupported(
-                    "HAVING compares a count with an integer",
-                ))
-            }
+            (value @ Expr::Agg { .. }, number) => (value, *op, number),
+            (number, value @ Expr::Agg { .. }) => (value, op.mirror(), number),
+            _ => return Err(OTHER),
         },
-        _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
+        _ => return Err(OTHER),
     };
-    let (
-        Expr::Agg {
-            func,
-            arg,
-            distinct,
-        },
-        Some(Literal::Int(value)),
-    ) = (count, expr_to_literal(value))
+    let Expr::Agg {
+        func,
+        arg,
+        distinct,
+    } = value
     else {
-        return Err(PlanError::Unsupported(
-            "HAVING compares a count with an integer",
-        ));
+        return Err(OTHER);
+    };
+    let number = match expr_to_literal(number) {
+        Some(Literal::Int(number)) => Exact::integer(number),
+        _ => decimal(number).ok_or(OTHER)?,
     };
     let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
-    if !aggregate.is_count() {
-        return Err(PlanError::Unsupported(
-            "HAVING over an aggregate other than COUNT",
-        ));
+    let whole_sum = matches!(
+        aggregate,
+        AggExpr::Of {
+            kind: AggKind::Sum,
+            offset: 0,
+            ..
+        }
+    );
+    if !(aggregate.is_count() || whole_sum && !distinct) {
+        return Err(OTHER);
     }
-    let index = add_new(aggregates, aggregate) as usize;
-    let (min, max) = counts_where(op, value)?;
-    *bound = Some(match *bound {
-        None => CountBound {
-            aggregate: index,
-            min,
-            max,
-        },
-        Some(had) if had.aggregate == index => CountBound {
-            min: had.min.max(min),
-            max: had.max.min(max),
-            ..had
-        },
-        Some(_) => return Err(PlanError::Unsupported("HAVING over more than one count")),
-    });
-    Ok(())
+    let aggregate = add_new(&mut groups.agg.aggregates, aggregate);
+    let scale = match groups.held(Operand::Aggregate(aggregate), cols)? {
+        Held::Int => 0,
+        Held::Decimal(scale) => scale,
+        Held::Float | Held::Date | Held::Truth => return Err(OTHER),
+    };
+    let (min, max) = whole_where(op, number.at(scale)).ok_or(OTHER)?;
+    Ok(Bound {
+        aggregate: aggregate as usize,
+        min,
+        max,
+    })
 }
 
-/// The counts `count op value` holds for, inclusive: `(1, 0)`, none, when no count does.
-fn counts_where(op: CmpOp, value: i64) -> Result<(u64, u64), PlanError> {
-    const NONE: (u64, u64) = (1, 0);
-    let count = u64::try_from(value);
-    Ok(match op {
-        CmpOp::Gt => (count.map_or(0, |count| count + 1), u64::MAX),
-        CmpOp::GtEq => (count.unwrap_or(0), u64::MAX),
-        CmpOp::Lt => count
-            .ok()
-            .and_then(|count| count.checked_sub(1))
-            .map_or(NONE, |below| (0, below)),
-        CmpOp::LtEq => count.map_or(NONE, |count| (0, count)),
-        CmpOp::Eq => count.map_or(NONE, |count| (count, count)),
-        CmpOp::NotEq => return Err(PlanError::Unsupported("HAVING count <> n")),
+/// The whole numbers `x op number` holds for, the least and the greatest: `(1, 0)`, none, when no
+/// number does. `None` for `<>`, which leaves numbers on both sides.
+fn whole_where(op: CmpOp, number: Scaled) -> Option<(i128, i128)> {
+    let Scaled { floor, exact } = number;
+    let (above, below) = (floor.saturating_add(1), floor.saturating_sub(1));
+    Some(match (op, exact) {
+        (CmpOp::Gt, _) | (CmpOp::GtEq, false) => (above, i128::MAX),
+        (CmpOp::GtEq, true) => (floor, i128::MAX),
+        (CmpOp::Lt, true) => (i128::MIN, below),
+        (CmpOp::Lt, false) | (CmpOp::LtEq, _) => (i128::MIN, floor),
+        (CmpOp::Eq, true) => (floor, floor),
+        (CmpOp::Eq, false) => (1, 0),
+        (CmpOp::NotEq, _) => return None,
     })
 }
 

@@ -104,13 +104,35 @@ const WASM_FEATURES = [
   "--enable-sign-ext",
 ];
 
+/** The stack each module has had from the start: Rust's default. */
+const STACK_BYTES = 1 << 20;
+/**
+ * `--low-memory-unused` lets wasm-opt move a constant added to an address into the offset of the
+ * load or store, where the sum may not wrap. It takes it that no address under this is used
+ * (Binaryen's own number), so that one which a module does use cannot have wrapped.
+ */
+const LOW_MEMORY = 1024;
+/** The linker's symbol for where static data starts: it puts the stack under that, and nothing else. */
+const DATA_START = "__global_base";
+
+/** Fail unless the module linked at `file` has its data, and all of its stack, past `LOW_MEMORY`. */
+function checkLowMemory(file) {
+  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(file)));
+  const start = exports[DATA_START]?.value;
+  if (start >= LOW_MEMORY + STACK_BYTES) return;
+  console.error(`${which} wasm has its data from ${start}, which leaves no stack of ${STACK_BYTES} bytes past ${LOW_MEMORY}`);
+  process.exit(1);
+}
+
 /**
  * Take `zstd-sys`'s C library out of the module's exports, and with it what nothing calls: its
  * `qsort`, about 35 KB, is for building dictionaries. rustc exports all of it, as each function
- * is `#[no_mangle]`, but no host reads one. libzstd's own calls keep the rest.
+ * is `#[no_mangle]`, but no host reads one. libzstd's own calls keep the rest. `DATA_START` goes
+ * too, as only `checkLowMemory` reads it.
  */
 function dropZstdExports(from, to) {
-  const kept = wasmExportNames(fs.readFileSync(from)).filter((name) => !name.startsWith(ZSTD_LIBC));
+  const names = wasmExportNames(fs.readFileSync(from));
+  const kept = names.filter((name) => !name.startsWith(ZSTD_LIBC) && name !== DATA_START);
   const graph = `${to}.exports.json`;
   fs.writeFileSync(graph, JSON.stringify([
     { name: "host", root: true, reaches: kept },
@@ -131,15 +153,19 @@ execFileSync("cargo", cargo, {
     ...process.env,
     ...wasmC(),
     CFLAGS_wasm32_unknown_unknown: ZSTD_CFLAGS,
-    RUSTFLAGS: '-C panic=abort -C target-feature=+simd128',
+    RUSTFLAGS: [
+      "-C panic=abort -C target-feature=+simd128",
+      `-C link-arg=--export=${DATA_START} -C link-arg=-zstack-size=${LOW_MEMORY + STACK_BYTES}`,
+    ].join(" "),
   },
 });
 // The result takes the place of cargo's own.
 const optTemp = `${built}.opt`;
+checkLowMemory(built);
 dropZstdExports(built, optTemp);
 execFileSync(
   "wasm-opt",
-  ["-O3", "--strip-debug", "--strip-producers", ...WASM_FEATURES, optTemp, "-o", optTemp],
+  ["-O3", "--low-memory-unused", "--strip-debug", "--strip-producers", ...WASM_FEATURES, optTemp, "-o", optTemp],
   { stdio: "inherit" },
 );
 fs.renameSync(optTemp, built);
@@ -163,16 +189,16 @@ if (missing.length) {
 }
 
 if (which === "node") {
-  // The user approves each raise. The last was on 2026-12-23, when CI measured 1,909,028 /
-  // 717,073 with ZSTD in every build. The gzip build, which CI does not make, has as much more
-  // as its decoder took then.
+  // The user approves each raise. The last was on 2027-01-02, for the joins that look a small table
+  // up in the scan, which take some 10,600 gzipped. The gzip build, which CI does not make, has as
+  // much more as its decoder took on 2026-12-23.
   //
   // CI's figure decides, from Binaryen 108 on Linux. A Mac with a newer one makes the module some
   // 11,000 bytes smaller. For a figure within 300 bytes of CI's, run this file's cargo,
   // `wasm-metadce` and `wasm-opt` commands in a Debian 12 container with the pinned Rust
   // (`apt-get install binaryen clang llvm`). Measure a change by the whole module: inlining moves
   // code between functions, so their own sizes do not add up to it.
-  const [budget, gzipBudget] = option === "gzip" ? [2_006_000, 769_000] : [1_960_000, 740_000];
+  const [budget, gzipBudget] = option === "gzip" ? [2_006_000, 779_000] : [1_960_000, 750_000];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);

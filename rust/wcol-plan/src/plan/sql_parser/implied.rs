@@ -9,9 +9,8 @@ use super::lower::same_name;
 use super::nest_join::reads_only;
 use super::order_joins::{is_plain, keeps, JoinGraph, Leaf, Link};
 use super::walk::{children, exprs, exprs_mut, nested, nested_mut, visit_mut};
-use super::{Expr, Ident, KeyKind, MostValues, Source, Subquery, Written};
+use super::{Expr, Ident, KeyKind, MostValues, Source, Subquery, TableShape, Written};
 use std::ops::Range;
-use wcol_predicate::CmpOp;
 
 /// The rows a set has to keep from the join for each row its steps read, beside what waiting for
 /// those steps is worth, where its values lie close enough to be bits: a row sent to a join costs
@@ -85,25 +84,17 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
     let leaves = &joins.leaves;
     let around = [before, &[at]].concat();
     let set = |link: &Link<'a>| -> Option<Set<'a>> {
-        let Expr::Compare {
-            op: CmpOp::Eq,
-            left,
-            right,
-        } = &link.on
-        else {
+        // A scan that looks its rows up keeps only those it finds.
+        if link.looked_up && before.is_empty() {
             return None;
-        };
-        let (own, key, other) = match link.leaves {
-            [a, b] if a == at => (left, right, b),
-            [a, b] if b == at => (right, left, a),
-            _ => return None,
-        };
+        }
+        let (other, own, key) = link.from(at)?;
         let small = leaves.get(other).filter(|_| !around.contains(&other))?;
         let Source::Named(table) = small.joined.source else {
             return None;
         };
-        let (kind, spread) = column(own, &leaves[at])?;
-        let (key_kind, key_spread) = column(key, small)?;
+        let (kind, spread) = key_column(own, &leaves[at])?;
+        let (key_kind, key_spread) = key_column(key, small)?;
         if kind != key_kind || kind == KeyKind::Other {
             return None;
         }
@@ -135,14 +126,14 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
         if tests.is_empty() || keys > most {
             return None;
         }
-        let is_near = key_spread.is_some_and(|spread| spread <= NEAR * small.rows);
+        let is_near = key_spread.is_some_and(|spread| is_near(spread, small));
         let rows = Written {
             alias: small.joined.alias,
             where_: conjunction(tests),
-            ..Written::plain(vec![(**key).clone()], Source::Named(table))
+            ..Written::plain(vec![key.clone()], Source::Named(table))
         };
         let test = Expr::InQuery {
-            left: own.clone(),
+            left: Box::new(own.clone()),
             query: Subquery {
                 // Not `keys`: that is a guess, and far above what a LIKE or `=` of a text often
                 // keeps.
@@ -165,32 +156,42 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
             },
         })
     };
-    joins.links.iter().filter_map(set).collect()
+    (joins.links.iter().chain(&joins.equated))
+        .filter_map(set)
+        .collect()
+}
+
+/// Whether integers `between` of a key of `leaf`'s, from its least to its greatest, are few enough
+/// to hold as bits.
+pub(super) fn is_near(between: f64, leaf: &Leaf<'_, '_>) -> bool {
+    between <= NEAR * leaf.rows
 }
 
 /// What `expr` is as a join's key, and how many values there are from its least to its greatest where
 /// that is known, if it is a column of the table that `leaf` is.
-fn column(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> Option<(KeyKind, Option<f64>)> {
-    let (Expr::Qualified { column, .. }, Some(shape)) = (expr, leaf.shape) else {
-        return None;
-    };
-    let named = |name: &&str| same_name(Ident(name), *column);
-    let at = shape.columns.iter().position(named)?;
+pub(super) fn key_column(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> Option<(KeyKind, Option<f64>)> {
+    let (shape, at) = column_of(expr, leaf)?;
     Some((
         (shape.key)(at)?,
         (shape.values)(at).map(|values| values as f64),
     ))
 }
 
+/// The table that `leaf` is, and the place of its column that `expr` is.
+pub(super) fn column_of<'s>(
+    expr: &Expr<'_>,
+    leaf: &Leaf<'_, 's>,
+) -> Option<(&'s TableShape<'s>, usize)> {
+    let (Expr::Qualified { column, .. }, Some(shape)) = (expr, leaf.shape) else {
+        return None;
+    };
+    let named = |name: &&str| same_name(Ident(name), *column);
+    Some((shape, shape.columns.iter().position(named)?))
+}
+
 /// [`Subquery::most`] of nested query `id` of `query`: `None` of one that no join implies.
 pub fn implied_most(query: &Written<'_>, id: usize) -> Option<MostValues> {
     most_of(query, &|set| set.id == id)
-}
-
-/// Whether `query` tests for a set that a join implies.
-#[cfg(feature = "native")]
-pub fn implies_sets(query: &Written<'_>) -> bool {
-    most_of(query, &|_| true).is_some()
 }
 
 /// [`Subquery::most`] of the first set in `query` that a join implies and that is one `of` those.

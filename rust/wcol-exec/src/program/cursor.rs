@@ -36,6 +36,10 @@ impl<'a> Cursor<'a> {
         self.array().map(u64::from_le_bytes)
     }
 
+    pub fn i128(&mut self) -> Result<i128, Malformed> {
+        self.array().map(i128::from_le_bytes)
+    }
+
     pub fn i32(&mut self) -> Result<i32, Malformed> {
         self.array().map(i32::from_le_bytes)
     }

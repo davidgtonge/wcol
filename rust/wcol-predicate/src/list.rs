@@ -36,6 +36,12 @@ const BITS_NUMBER_BYTES: usize = 16;
 pub(crate) const BITS_BYTES: usize = 128 << 10;
 
 impl Bits {
+    /// Of no number.
+    pub fn none() -> Self {
+        let words = Arc::from([]);
+        Self { least: 0, words }
+    }
+
     /// `numbers`, more than none, where they lie close enough for `most_bytes` to hold them.
     pub fn of(numbers: impl Iterator<Item = i64> + Clone, most_bytes: usize) -> Option<Self> {
         let (least, most) = (numbers.clone().min()?, numbers.clone().max()?);
@@ -51,6 +57,25 @@ impl Bits {
             own[bit as usize / 64] |= 1 << (bit % 64);
         }
         Some(Self { least, words })
+    }
+
+    /// Of the `span` numbers from `least` on, those whose bits `words` have, each 32 of them and how
+    /// many such are before those: of some more than once, all that any has.
+    pub fn joined(
+        least: i64,
+        span: u64,
+        mut words: impl Iterator<Item = (u32, u32)>,
+    ) -> Option<Self> {
+        let mut joined: Arc<[u64]> = (0..span.div_ceil(64)).map(|_| 0).collect();
+        let own = Arc::make_mut(&mut joined);
+        words.try_for_each(|(at, bits)| {
+            *own.get_mut(at as usize / 2)? |= u64::from(bits) << (at % 2 * 32);
+            Some(())
+        })?;
+        Some(Self {
+            least,
+            words: joined,
+        })
     }
 
     /// What they hold.

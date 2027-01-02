@@ -4,6 +4,7 @@ use super::super::{
     parse_query, unnest, Expr, Ident, Join, Joined, KeyKind, PlanError, SelectItem, SetOpKind,
     Source, TableShape, Written,
 };
+use wcol_data::catalog::PhysicalType;
 
 /// `sql` of a table `t`, parsed and rewritten, no name a rewrite makes up among its result's
 /// columns.
@@ -15,7 +16,11 @@ pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
         #[cfg(feature = "trino")]
         alike: Vec::new(),
         key: Box::new(|at| [Some(KeyKind::Integer), None, Some(KeyKind::Text)][at]),
-        is_bytes: vec![false, false, true],
+        stored: vec![
+            PhysicalType::Int64,
+            PhysicalType::Double,
+            PhysicalType::ByteArray,
+        ],
         rows: 1,
         values: Box::new(|_| None),
     };

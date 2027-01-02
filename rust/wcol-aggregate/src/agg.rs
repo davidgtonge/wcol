@@ -31,6 +31,7 @@ use crate::sketch;
 use crate::text::{self, Side};
 
 mod input;
+mod listing;
 mod runs;
 mod update;
 
@@ -38,8 +39,11 @@ pub(crate) use input::{by_width, same, sketched, text_at};
 pub use input::{
     check_inputs, FloatEntries, FloatRows, Input, IntEntries, IntRows, TextEntries, TextRows,
 };
-pub use runs::{KeptRows, Runs};
-pub(crate) use update::{codeviations, count, floats, fold, present_count, Ints, Need, NO_INTS};
+pub(crate) use listing::{Listing, CHUNK};
+pub use runs::{Kept, KeptRows, Runs};
+pub(crate) use update::{
+    all_present, codeviations, count, floats, fold, present_count, Ints, Need, NO_INTS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agg {

@@ -416,6 +416,7 @@ impl<'a> Parser<'a> {
                 on: None,
                 using: Vec::new(),
                 swapped: false,
+                looked_up: false,
             }));
             alias = None;
         }
@@ -465,6 +466,7 @@ impl<'a> Parser<'a> {
                 on,
                 using,
                 swapped,
+                looked_up: false,
             }));
             alias = None;
         }

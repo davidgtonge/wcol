@@ -7,7 +7,7 @@ use crate::plan::query_dispatch::computed_catalog_column;
 use crate::plan::refusal::Refusal;
 use core::ops::Range;
 use hash_layout::{HashLayout, HashShape, Join};
-use wcol_aggregate::{CountBound, Cut};
+use wcol_aggregate::{Bound, Cut};
 use wcol_exec::program::compute::{ColumnExpr, Computed, Type};
 use wcol_exec::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::scan::program::{scan_computations, ScanOutput};
@@ -71,7 +71,7 @@ fn add_reducers(
 struct Kept {
     cut: Cut,
     ties: Vec<u32>,
-    having: Option<CountBound>,
+    having: Option<Bound>,
 }
 
 impl Kept {
@@ -392,7 +392,7 @@ pub(super) fn key_order(merge: &Merge) -> Option<Vec<u32>> {
 /// groups tied on it ([`tie_parts`]), of a hash exchange on `keys`.
 ///
 /// Only a descending `Count` or `CountStar` first, with a limit, its ties ordered by group
-/// keys, no `COUNT(DISTINCT)` hiding in the same aggregate, and no HAVING but a count's bound,
+/// keys, no `COUNT(DISTINCT)` hiding in the same aggregate, and no HAVING but a bound,
 /// which a reducer runs before it ranks. Anything else still emits every group.
 pub(super) fn rank_count_aggregate(keys: HashKeys, merge: &Merge) -> Option<(u32, Vec<u32>)> {
     if merge.aggregate.having.truth().is_some() {

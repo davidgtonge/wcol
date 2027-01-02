@@ -182,11 +182,8 @@ fn a_groups_decimals_are_computed_by_their_digits() {
         ]
     );
     let agg = planned.aggregate().unwrap();
-    let Some(GroupValue::Apply(kept)) = agg.having.truth().map(|at| agg.computed[at as usize])
-    else {
-        panic!("{agg:?}");
-    };
-    assert_eq!(kept.right, Operand::Int(30_000));
+    let kept = agg.having.bound().map(|bound| (bound.min, bound.max));
+    assert_eq!(kept, Some((30_001, i128::MAX)));
 }
 
 /// How `sql`, whose one subquery gave `answer`, prints its first column, and as what number.

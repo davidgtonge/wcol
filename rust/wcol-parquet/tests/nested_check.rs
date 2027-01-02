@@ -246,3 +246,14 @@ fn what_is_decoded_is_kept_within_the_room_given() {
     let file = file_of(&page(&two_rows(), false, 0), 2);
     assert_eq!(read(&file, 100).unwrap_err(), NestedError::Room);
 }
+
+/// Values that share their starts are far more once decoded than the page that has them.
+#[test]
+fn values_longer_than_their_page_are_kept_within_the_room_given() {
+    let text = || Some(Truth::Bytes(vec![b'a'; 1000]));
+    let rows: Vec<List> = (0..10_000).map(|_| Some(vec![text()])).collect();
+    let file = file_of(&page(&rows, true, support::DELTA_BYTE_ARRAY), rows.len());
+    assert!(file.len() < 50_000);
+    assert_eq!(read(&file, ROOM).unwrap().slots().count(), rows.len());
+    assert_eq!(read(&file, 5 << 20).unwrap_err(), NestedError::Room);
+}

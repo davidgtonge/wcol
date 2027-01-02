@@ -54,6 +54,9 @@ for await (const { rows, columns } of query(tables, sql).columns()) {
 
 Leave the loop early, with `break` or an error, and the query stops.
 
+Between two batches Node.js has a turn for your timers and requests, whichever way you read. A batch
+has up to some 60,000 rows, which may take 50 ms to bring into JavaScript.
+
 ## Parameters
 
 Give the values of a query beside its SQL. Never write into the SQL what came from a user.

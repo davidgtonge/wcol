@@ -33,11 +33,17 @@ type Graph = Extract<ExecutionPlan, { kind: "graph" }>;
 type Containers = ReturnType<typeof nativeContainers>;
 type Container = ReturnType<Containers["container"]>;
 
-/** A container reducer object: its container, alarm and `waitUntil`, with `OUTPUT` for exports. */
+/** A container reducer object: its container, storage, alarm and `waitUntil`, with `OUTPUT` for exports. */
 function containerReducer(container: Container, output: MemoryR2SpillBucket): WcolReducer {
+  const rows = new Map<string, unknown>();
   const state = {
     container,
-    storage: { async setAlarm() {}, async deleteAlarm() {} },
+    storage: {
+      get: async (key: string) => rows.get(key),
+      put: async (key: string, value: unknown) => void rows.set(key, value),
+      async setAlarm() {},
+      async deleteAlarm() {},
+    },
     waitUntil() {},
   };
   return new WcolReducer(state as unknown as DurableObjectState, { OUTPUT: output } as unknown as ConstructorParameters<typeof WcolReducer>[1]);

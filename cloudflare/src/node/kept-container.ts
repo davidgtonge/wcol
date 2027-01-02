@@ -70,7 +70,8 @@ export class KeptContainer {
     const image = container.images[REDUCER_IMAGE];
     if (!image) throw new WcolError("bug", `no container image named ${REDUCER_IMAGE}`);
     container.start({ image, instance, enableInternet: false });
-    this.ctx.waitUntil(container.monitor().catch(exited));
+    // Not for `waitUntil`: it settles with the container, which outlives its reducer.
+    container.monitor().catch(exited);
     return this.hold(instance);
   }
 

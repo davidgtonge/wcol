@@ -22,7 +22,7 @@ import { sinkTarget } from "./iceberg-append.ts";
 import { graphNodeStub, type GraphTaskEnv } from "../node/node.ts";
 import { reducerStub, type ReducerRuntime } from "../node/session.ts";
 import { readScanReceipt, readUploadReceipt, type ScanReceipt } from "../node/receipts.ts";
-import type { PreparedOutput } from "../node/types.ts";
+import type { PreparedOutput, ReducerNode } from "../node/types.ts";
 import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import type { TaskFacts } from "./live.ts";
@@ -65,16 +65,26 @@ const ABORT_TIMEOUT_MS = 5_000;
  * abort that fails or times out is logged and the next attempt goes ahead.
  */
 export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, plan: JobPlan, attempt: number, reason: string): Promise<void> {
-  const limit = createLimiter(ABORT_CONCURRENCY);
   const runtimes: readonly ReducerRuntime[] = job.reducerRuntime === "container" ? ["node", "container"] : ["node"];
   const objects = Array.from({ length: knownNodes(job, plan) }, (_, slot) => runtimes.map((runtime) => reducerStub(env, job.jobId, attempt, slot, runtime))).flat();
-  const outcomes = await Promise.all(
-    objects.map((object) =>
-      limit(() => raceTimeout(object.abortAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS)),
-    ),
-  );
+  await abortObjects(objects, { jobId: job.jobId, executionAttempt: attempt, error: reason });
+}
+
+/**
+ * End the nodes at `slots` once `attempt` is committed: nothing asks them again, and a node that
+ * is left keeps its memory in an isolate that the next job's nodes may share.
+ */
+export async function endNodes(env: GraphTaskEnv, job: GraphJobRecord, attempt: number, slots: readonly number[]): Promise<void> {
+  const nodes = slots.map((slot) => graphNodeStub(env, job.jobId, attempt, slot));
+  await abortObjects(nodes, { jobId: job.jobId, executionAttempt: attempt, error: "the attempt is committed" });
+}
+
+async function abortObjects(objects: readonly Pick<ReducerNode, "abortAttempt">[], params: Parameters<ReducerNode["abortAttempt"]>[0]): Promise<void> {
+  const limit = createLimiter(ABORT_CONCURRENCY);
+  const outcomes = await Promise.all(objects.map((object) => limit(() => raceTimeout(object.abortAttempt(params), ABORT_TIMEOUT_MS))));
   const missed = outcomes.filter((outcome) => outcome.kind !== "ok").length;
-  if (missed > 0) console.warn(JSON.stringify({ event: "abort_attempt_incomplete", jobId: job.jobId, attempt, missed, objects: objects.length }));
+  if (missed === 0) return;
+  console.warn(JSON.stringify({ event: "abort_attempt_incomplete", jobId: params.jobId, attempt: params.executionAttempt, missed, objects: objects.length }));
 }
 
 type RpcTarget = { taskId: number; slot: number };

@@ -1,6 +1,7 @@
 /** The job record's node count, from the slots an attempt uses. */
-import { COORDINATOR_SLOT } from "../../../src/runtime/execution-graph.ts";
+import { COORDINATOR_SLOT, type TaskKind } from "../../../src/runtime/execution-graph.ts";
 import type { JobPlan } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import type { ReducerRuntime } from "../node/session.ts";
 import { updateAttempt } from "./ledger.ts";
 import type { GraphJobContext } from "./context.ts";
 import { nodeTasks } from "./plan.ts";
@@ -17,6 +18,12 @@ export function nodesReached(slots: readonly number[]): number {
  */
 export function knownNodes(job: Pick<GraphJobRecord, "nodeCount">, plan: JobPlan): number {
   return Math.max(job.nodeCount, nodesReached(nodeTasks(plan).map((task) => task.slot)));
+}
+
+/** The slots at which `tasks` ran on nodes: not on the coordinator, nor in a reducer's container. Pure. */
+export function nodeSlots(tasks: readonly { readonly slot: number; readonly kind: TaskKind }[], reducers: ReducerRuntime): number[] {
+  const onNodes = tasks.filter((task) => task.slot !== COORDINATOR_SLOT && (task.kind !== "reducer" || reducers === "node"));
+  return [...new Set(onNodes.map((task) => task.slot))];
 }
 
 /** Records how many nodes `attempt` uses, one that runs wholly on the coordinator using one: whether it still held the job. */

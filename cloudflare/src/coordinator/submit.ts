@@ -35,7 +35,8 @@ import { type Committed, finishPrepared, readResult, resultFields, SUPERSEDED } 
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
 import { type AttemptTiming, readAttemptTiming } from "./attempt-timing.ts";
-import { type GraphRun, runPrepared } from "./run.ts";
+import { endNodes } from "./node-remote.ts";
+import { type AttemptRun, runPrepared } from "./run.ts";
 import type { GraphJobContext } from "./context.ts";
 import {
   ALARM_MS,
@@ -110,11 +111,14 @@ async function runClaimedAttempt(
   try {
     const latest = await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, state: "running" as const, leaseUntil: Date.now() + LEASE_MS }));
     if (!latest) return SUPERSEDED;
-    const ran =
+    const { ran, nodes } =
       (await survivingRun(ctx, latest, prepared)) ??
       (await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, options.planSpan));
     await options.beforeCommit?.();
-    return await finishPrepared(ctx, latest, prepared, ran, attempt, options.deliverInline());
+    const committed = await finishPrepared(ctx, latest, prepared, ran, attempt, options.deliverInline());
+    // Only now: the finish may join an export's files on one of them.
+    ctx.waitUntil(endNodes(ctx.env, latest, attempt, nodes));
+    return committed;
   } finally {
     renewal.stop();
     // The attempt's coordinator sessions die with it, and a trap must not reach the next one.
@@ -165,7 +169,7 @@ async function verifiedOutputs(bucket: R2OutputBucket, outputs: ReadonlyMap<numb
  * and are still in R2 at their recorded size: the attempt commits them, through the same
  * finish, rather than running the graph again. A job of steps always runs again.
  */
-async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepared): Promise<GraphRun | undefined> {
+async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepared): Promise<AttemptRun | undefined> {
   const { plan } = prepared;
   const graph = graphOf(plan);
   if (!graph || plan.kind !== "parquet") return undefined;
@@ -176,7 +180,7 @@ async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepar
   const survivors = await verifiedOutputs(store, await durableOutputs(ctx, job));
   if (sinksToReplay(graph, new Set(survivors.keys())).length > 0) return undefined;
   const outputs = sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 })));
-  return { kind: "objects", outputs, graph };
+  return { ran: { kind: "objects", outputs, graph }, nodes: [] };
 }
 
 /**

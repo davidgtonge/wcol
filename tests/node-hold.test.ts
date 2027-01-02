@@ -340,6 +340,6 @@ describe("an aborted node", () => {
   it("answers the abort, and is then destroyed with the calls still open on it", async () => {
     const held = await nodeOverTable();
     assert.equal(await held.node.abortAttempt({ ...attempt, error: "superseded" }), undefined);
-    assert.equal(await held.io.destroyed.promise, "attempt 1 of job was aborted");
+    assert.equal(await held.io.destroyed.promise, "attempt 1 of job was aborted: superseded");
   });
 });

@@ -1,6 +1,6 @@
 //! The logical plan: what a query asks of one table, without storage.
 
-use wcol_aggregate::CountBound;
+use wcol_aggregate::Bound;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, GroupValue, SortKey, Window};
 use wcol_predicate::Predicate;
@@ -51,30 +51,30 @@ pub struct Aggregate {
 pub enum Having {
     /// Every group: the query has no HAVING.
     Every,
-    /// Those one of whose counts is in the bound: a task of whole groups may drop the others.
-    Count(CountBound),
+    /// Those one of whose counts or sums is in the bound: a task of whole groups may drop the
+    /// others.
+    Bound(Bound),
     /// Those whose computed value of this index is true, once their values are final.
     Truth(u32),
-    /// A bound on a count beside a COUNT(DISTINCT), whose partials are pairs that no bound is
-    /// for: the truth of it, `truth`, keeps their groups, and `bound` those of the reducers'
+    /// A bound beside a COUNT(DISTINCT), whose partials are pairs that no bound is for: the truth of it, `truth`, keeps their groups, and `bound` those of the reducers'
     /// output, where each group is one row ([`Aggregate::folded`]).
-    CountOfPairs { bound: CountBound, truth: u32 },
+    BoundOfPairs { bound: Bound, truth: u32 },
 }
 
 impl Having {
     /// The bound a group's partials are held to.
-    pub fn bound(self) -> Option<CountBound> {
+    pub fn bound(self) -> Option<Bound> {
         match self {
-            Self::Count(bound) => Some(bound),
-            Self::Every | Self::Truth(_) | Self::CountOfPairs { .. } => None,
+            Self::Bound(bound) => Some(bound),
+            Self::Every | Self::Truth(_) | Self::BoundOfPairs { .. } => None,
         }
     }
 
     /// The computed value that keeps a group once its values are final.
     pub fn truth(self) -> Option<u32> {
         match self {
-            Self::Truth(truth) | Self::CountOfPairs { truth, .. } => Some(truth),
-            Self::Every | Self::Count(_) => None,
+            Self::Truth(truth) | Self::BoundOfPairs { truth, .. } => Some(truth),
+            Self::Every | Self::Bound(_) => None,
         }
     }
 }
@@ -86,12 +86,12 @@ impl Aggregate {
     }
 
     /// The aggregate of its reducers' output: each COUNT(DISTINCT) folded to a COUNT, so that a
-    /// HAVING that bounds a count needs no truth.
+    /// HAVING that is a bound needs no truth.
     pub fn folded(&self) -> Self {
         Self {
             aggregates: wcol_exec::tasks::reduce::folded(&self.aggregates),
             having: match self.having {
-                Having::CountOfPairs { bound, .. } => Having::Count(bound),
+                Having::BoundOfPairs { bound, .. } => Having::Bound(bound),
                 having => having,
             },
             ..self.clone()

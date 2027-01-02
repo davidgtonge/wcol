@@ -81,7 +81,7 @@ pub struct Limit {
     /// The output's key parts that order groups of one count, each ascending with NULLs last,
     /// as the query's ORDER BY does; groups they leave tied go by canonical key.
     pub ties: Vec<usize>,
-    pub having: Option<CountBound>,
+    pub having: Option<Bound>,
 }
 
 /// Which groups a reducer outputs under a LIMIT. A cut drops groups, so the planner gives one
@@ -103,13 +103,21 @@ pub enum Cut {
     Least,
 }
 
-/// A HAVING over one COUNT of a grouped query, which has no COUNT(DISTINCT): the groups whose
-/// count of aggregate `aggregate` is within `min..=max`. None are when `min > max`.
+/// A HAVING over one COUNT or integer SUM of a grouped query, which has no COUNT(DISTINCT): the
+/// groups whose value of aggregate `aggregate` is within `min..=max`. None are when `min > max`.
+/// A SUM's must leave out 0, which a group of no values holds too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CountBound {
+pub struct Bound {
     pub aggregate: usize,
-    pub min: u64,
-    pub max: u64,
+    pub min: i128,
+    pub max: i128,
+}
+
+impl Bound {
+    /// Whether it keeps a group whose value is `value`.
+    pub fn holds(&self, value: i128) -> bool {
+        (self.min..=self.max).contains(&value)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

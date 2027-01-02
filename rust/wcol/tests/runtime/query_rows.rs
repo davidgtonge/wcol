@@ -24,6 +24,7 @@ use wcol_exec::tasks::finalise::json::write_value;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_host::run_native::{Executor, Order, Threads};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+use wcol_plan::plan::job::JobTime;
 use wcol_plan::plan::ResultType;
 
 /// One, so that of rows that tie, a query's two runs keep the same.
@@ -362,6 +363,17 @@ fn an_answers_types_do_not_depend_on_a_subquerys_rows() {
             assert_eq!(boolean, value == "gift", "{sql}");
         }
     }
+}
+
+/// What picks a lake's files for a query reads the clock before its planning does.
+#[test]
+fn a_query_given_a_time_is_of_it() {
+    let sql = "SELECT CURRENT_DATE::VARCHAR AS day FROM hits LIMIT 1";
+    let mut query = open(ORDERS, sql).unwrap();
+    query.reading.now = JobTime::of_micros(11_356 * 86_400_000_000);
+    let day = serde_json::json!([["2001-02-03"]]);
+    assert_eq!(json(&query).unwrap()["rows"], day);
+    assert_eq!(Value::from(rows(&query).unwrap().1), day);
 }
 
 /// Its digits are not known where only a double holds it, as the message says.

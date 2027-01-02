@@ -13,6 +13,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
+use crate::open_file::is_elsewhere;
 use crate::query::{Limits, Query, Table, Tables};
 use wcol_host::run_native::Threads;
 use wcol_host::usable_memory::usable_memory;
@@ -77,13 +78,16 @@ impl Files {
     }
 }
 
-/// Tables that queries read one after the other, their files open in between. A query opens them
-/// on its own thread, unless one before it did and their files are still the same. Those elsewhere
-/// are opened for each query: to ask whether they are the same would be as many requests.
+/// Tables that queries read, one after the other or several at once, their files open in between. A
+/// query opens them on its own thread, unless one before it did and their files are still the same.
+/// Those elsewhere are opened for each query: to ask whether they are the same would be as many
+/// requests.
 pub struct Connection {
     named: Vec<Named>,
     files: Files,
     open: Mutex<Option<Arc<Tables>>>,
+    /// Held while files here are opened, so that queries that start together open them once.
+    opening: Mutex<()>,
 }
 
 impl Connection {
@@ -92,23 +96,26 @@ impl Connection {
             named,
             files,
             open: Mutex::new(None),
+            opening: Mutex::new(()),
         }
     }
 
     /// Its tables as they are now, a file elsewhere waited for `until` then.
     fn tables(&self, until: &Until) -> WcolResult<Arc<Tables>> {
-        // Not held as files are opened: a server may take long to answer, and `close` waits for
-        // no one.
+        let mut files = self.named.iter().flat_map(|(_, files, _)| files);
+        // A server may take long to answer, which is no other query's wait.
+        let here = !files.any(|file| is_elsewhere(file));
+        let _opening = here.then(|| self.opening.lock().unwrap_or_else(PoisonError::into_inner));
+        // Not held as files are opened: `close` waits for no one.
         let open = || self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = open().clone();
+        if let Some(tables) = kept.filter(|tables| tables.current()) {
+            return Ok(tables);
+        }
         // Let go first, so that a failure leaves nothing of the old files.
-        let kept = open().take().filter(|tables| tables.current());
-        let tables = match kept {
-            Some(tables) => tables,
-            None => {
-                let tables = self.named.iter().map(table);
-                Arc::new((self.files).open(tables.collect::<WcolResult<_>>()?, until)?)
-            }
-        };
+        *open() = None;
+        let named = self.named.iter().map(table);
+        let tables = Arc::new((self.files).open(named.collect::<WcolResult<_>>()?, until)?);
         *open() = Some(Arc::clone(&tables));
         Ok(tables)
     }

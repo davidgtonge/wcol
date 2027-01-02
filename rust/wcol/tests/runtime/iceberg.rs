@@ -4,6 +4,8 @@
 #[path = "../common/jobs.rs"]
 mod jobs;
 
+use std::sync::Arc;
+
 use compact_parquet_thrift::encode::{
     scratch_len, write_file, ChunkPlace, Codec, Column, ColumnValues,
 };
@@ -51,7 +53,7 @@ fn answer(tables: &[(&str, &JobTable)], sql: &str, nodes: u32) -> Value {
             JobTable::NoFiles => None,
         })
         .collect();
-    let no_files = || IcebergTable::parse(NO_FILES.as_bytes()).unwrap();
+    let no_files = || Arc::new(IcebergTable::parse(NO_FILES.as_bytes()).unwrap());
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows: 1024,

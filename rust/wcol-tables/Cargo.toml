@@ -1,0 +1,25 @@
+[package]
+name = "wcol-tables"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Tables held open between queries, of files here and elsewhere and of a catalog, with one cache of what is read of them"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Iceberg tables, and the catalogs that say where they are.
+iceberg = ["dep:wcol-lake", "wcol/iceberg", "wcol-plan/iceberg"]
+
+[dependencies]
+wcol = { path = "../wcol", default-features = false, features = ["remote"] }
+wcol-cache = { path = "../wcol-cache" }
+wcol-data = { path = "../wcol-data" }
+wcol-exec = { path = "../wcol-exec" }
+wcol-host = { path = "../wcol-host" }
+wcol-lake = { path = "../wcol-lake", optional = true }
+wcol-parquet = { path = "../wcol-parquet", default-features = false }
+wcol-plan = { path = "../wcol-plan" }
+wcol-remote = { path = "../wcol-remote" }

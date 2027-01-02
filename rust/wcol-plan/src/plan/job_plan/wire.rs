@@ -110,7 +110,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let files = take_footers(&mut cur)?.into_iter().map(TableFile::Parquet);
     let files = files.collect();
     let iceberg = (take_byte_list(&mut cur)?.into_iter())
-        .map(IcebergTable::parse)
+        .map(|table| IcebergTable::parse(table).map(Arc::new))
         .collect::<WcolResult<_>>()?;
     let append = take_bytes(&mut cur)?;
     let append = (!append.is_empty())

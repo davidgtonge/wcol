@@ -18,8 +18,8 @@ may change has to say which version it is.
 
 It starts empty in each process: nothing reads what an earlier one left on the disk.
 
-It is built on `wcol-data`, for its errors and for when to stop. [`wcol-lake`](../wcol-lake) and
-[`wcol-server`](../wcol-server) use it.
+It is built on `wcol-data`, for its errors and for when to stop. [`wcol-lake`](../wcol-lake),
+[`wcol-tables`](../wcol-tables) and [`wcol-server`](../wcol-server) use it.
 
 ## Tests
 

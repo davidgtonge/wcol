@@ -63,20 +63,74 @@ const turn = async (/** @type {AbortSignal | undefined} */ signal) => {
   signal?.throwIfAborted();
 };
 
-/** Tables, and the queries that read them, one at a time. */
+/**
+ * Places for so many queries at once, given in order. Apart from the connection, as the add-on holds
+ * what gives a query's place back until its thread has ended: the files of a forgotten query would
+ * stay open until then, and on to the next garbage collection.
+ */
+class Places {
+  #most;
+  /** How many are taken. */
+  #taken = 0;
+  /**
+   * The queries that wait for one, in order, and those of them that were aborted since.
+   * @type {{ signal: AbortSignal | undefined, wake: () => void }[]}
+   */
+  #waiting = [];
+  /** Called once none is taken: `empty` waits for it. */
+  #idle = () => {};
+
+  constructor(/** @type {number} */ most) {
+    this.#most = most;
+  }
+
+  /**
+   * Take one, after those who wait for one.
+   * @param {AbortSignal | undefined} signal
+   */
+  async take(signal) {
+    if (this.#taken < this.#most) {
+      this.#taken++;
+      return;
+    }
+    await wait(signal, (wake) => this.#waiting.push({ signal, wake }));
+  }
+
+  /** Give one back, to the first who still waits. */
+  leave() {
+    for (let next = this.#waiting.shift(); next; next = this.#waiting.shift()) {
+      if (next.signal?.aborted) continue;
+      next.wake();
+      return;
+    }
+    this.#taken--;
+    if (this.#taken === 0) this.#idle();
+  }
+
+  /** Wait until none is taken. */
+  empty() {
+    return wait(undefined, (wake) => {
+      if (this.#taken === 0) wake();
+      else this.#idle = wake;
+    });
+  }
+}
+
+/** Tables, and the queries that read them, so many at a time. */
 export class Connection {
   #native;
-  /** Settles once every query so far has ended. */
-  #ended = Promise.resolve();
+  #places;
   /** @type {Promise<void> | undefined} */
   #closed;
 
   /**
    * @param {unknown[]} tables each a `Named` of `rust/wcol/src/package.rs`
    * @param {boolean} remote whether their files may be in S3 and at URLs
+   * @param {number} places the most queries that run at once
    */
-  constructor(tables, remote) {
+  constructor(tables, remote, places) {
     this.#native = addon.connect(JSON.stringify(tables), JSON.stringify(remote));
+    this.#places = new Places(places);
   }
 
   /**
@@ -90,19 +144,15 @@ export class Connection {
   async *events(request, signal) {
     signal?.throwIfAborted();
     if (this.#closed) throw new WcolError('WCOL_CLOSED', 'The connection is closed.');
-    const before = this.#ended;
+    const places = this.#places;
     /** @type {Inbox} */
-    const inbox = { events: [], end: () => {} };
-    this.#ended = new Promise((resolve) => {
-      inbox.end = resolve;
-    });
+    const inbox = { events: [], end: () => places.leave() };
+    await places.take(signal);
     let query;
     try {
-      await wait(signal, (go) => before.then(go));
       query = addon.start(this.#native, JSON.stringify(request), into(inbox));
     } catch (cause) {
-      // It never ran, so the next one waits for those before it.
-      void before.then(inbox.end);
+      places.leave();
       throw cause;
     }
     let batches = 0;
@@ -145,8 +195,7 @@ export class Connection {
 
   /** Take no more queries, and close the files once those that were read so far have ended. */
   close() {
-    const ended = this.#ended;
-    this.#closed ??= wait(undefined, (go) => ended.then(go)).then(() => addon.close(this.#native));
+    this.#closed ??= this.#places.empty().then(() => addon.close(this.#native));
     return this.#closed;
   }
 }

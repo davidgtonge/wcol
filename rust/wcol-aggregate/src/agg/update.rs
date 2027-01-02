@@ -4,7 +4,8 @@ use core::ops::Range;
 
 use super::input::fixed;
 use super::{
-    by_width, float_key, Agg, AggError, Codeviation, Input, IntEntries, IntRows, Runs, MAX_COUNT,
+    by_width, float_key, Agg, AggError, Codeviation, Input, IntEntries, IntRows, Kept, Runs,
+    MAX_COUNT,
 };
 
 /// A run's present values of one input, which its COUNTs and integer SUMs, MINs and MAXes share,
@@ -53,8 +54,13 @@ pub(crate) fn fold(
     runs: Runs,
     folds: &mut [(usize, Ints)],
 ) -> Result<(), AggError> {
+    // A listed run's rows lie apart, so whether they are present is found at once for every run's.
+    let present = input.present().filter(|present| match runs.kept {
+        Kept::Listed { from, to, .. } => !all_present(&present[from..to]),
+        Kept::All | Kept::Bits(_) => true,
+    });
     match input {
-        Input::Int { values, present } => {
+        Input::Int { values, .. } => {
             let narrow = !matches!(values, IntRows::I64(_));
             by_width!(IntRows, values, |v| {
                 fold_runs(runs, folds, |rows| {
@@ -63,11 +69,7 @@ pub(crate) fn fold(
                 })
             })
         }
-        Input::IntDict {
-            ids,
-            entries,
-            present,
-        } => {
+        Input::IntDict { ids, entries, .. } => {
             let narrow = !matches!(entries, IntEntries::Int64(_));
             by_width!(IntEntries, entries, |entry| {
                 fold_runs(runs, folds, |rows| {
@@ -120,11 +122,11 @@ pub(crate) fn present_count(runs: Runs, rows: Range<usize>, present: &[u8]) -> u
     n as u64
 }
 
-/// An integer input's rows: whether each is `present`, and what its value is read from, its
-/// own or its dictionary id. Taken apart before a run's rows are read ([`fold_ints`]).
+/// An integer input's rows: whether each is `present`, or none when all are, and what its value
+/// is read from, its own or its dictionary id. Taken apart before a run's rows are read ([`fold_ints`]).
 #[derive(Clone, Copy)]
 struct Values<'a, T> {
-    present: &'a [u8],
+    present: Option<&'a [u8]>,
     raw: &'a [T],
 }
 
@@ -162,7 +164,7 @@ pub(crate) const NO_INTS: Ints = Ints {
 /// has one. A run of fewer rows is said not to be, unchecked: its rows cost no more tested as
 /// they fold, and a keyed scan of many groups, whose runs are mostly of a row, would pay for a
 /// check every row.
-fn all_present(present: &[u8]) -> bool {
+pub(crate) fn all_present(present: &[u8]) -> bool {
     let (chunks, rest) = present.as_chunks::<16>();
     present.len() >= 16
         && chunks
@@ -182,13 +184,21 @@ fn fold_ints<const SUM: bool, const MIN_MAX: bool, const NARROW: bool, T>(
 ) -> Ints {
     let Values { present, raw } = values;
     if !runs.all_kept(rows.clone()) {
-        let kept = runs.kept_rows(rows).map(|r| (present[r] != 0, &raw[r]));
-        return fold_kept::<SUM, MIN_MAX, NARROW, _>(kept, value);
+        let at = |r: usize| (present.is_none_or(|present| present[r] != 0), &raw[r]);
+        return match runs.kept {
+            Kept::Listed { rows: listed, .. } => {
+                let rows = listed[rows].iter().map(|&r| at(r as usize));
+                fold_kept::<SUM, MIN_MAX, NARROW, _>(rows, value)
+            }
+            Kept::All | Kept::Bits(_) => {
+                fold_kept::<SUM, MIN_MAX, NARROW, _>(runs.kept_rows(rows).map(at), value)
+            }
+        };
     }
-    let (present, raw) = (&present[rows.clone()], &raw[rows]);
-    match all_present(present) {
-        true => fold_kept::<SUM, MIN_MAX, NARROW, _>(raw.iter().map(|r| (true, r)), value),
-        false => {
+    let (present, raw) = (present.map(|present| &present[rows.clone()]), &raw[rows]);
+    match present.filter(|present| !all_present(present)) {
+        None => fold_kept::<SUM, MIN_MAX, NARROW, _>(raw.iter().map(|r| (true, r)), value),
+        Some(present) => {
             let rows = present.iter().map(|&p| p != 0).zip(raw);
             fold_kept::<SUM, MIN_MAX, NARROW, _>(rows, value)
         }

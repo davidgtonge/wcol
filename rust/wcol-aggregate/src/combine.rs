@@ -33,7 +33,7 @@
 //! hash on, and tables index by bits the reducer does not choose by, so a reducer's groups do
 //! not crowd its table's slots.
 
-use crate::agg::{Input, Runs};
+use crate::agg::{Input, Kept, Runs};
 use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::frame;
@@ -583,7 +583,7 @@ impl KeyGroups<'_> {
         let runs = Runs {
             groups: self.ids,
             heads: rows.heads,
-            kept: Some(rows.kept),
+            kept: Kept::Bits(rows.kept),
             start: rows.start,
             end: rows.end,
         };

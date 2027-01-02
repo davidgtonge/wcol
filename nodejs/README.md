@@ -257,7 +257,7 @@ A query that fails throws a `WcolError` with a `code`:
 Node.js 22.12 or later, on:
 
 - Linux x64 and arm64, with glibc 2.28 or later, or on Alpine 3.22 or later.
-- macOS on Apple silicon.
+- macOS, on Apple silicon and Intel.
 - Windows x64.
 
 On x64 the CPU needs AVX2: Intel since 2013, AMD since 2015. Electron does not work, as it does not

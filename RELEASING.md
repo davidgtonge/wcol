@@ -42,7 +42,7 @@ gh workflow run pypi.yml -f tag=v0.2.2
 
 ## A new platform for the npm package
 
-npm takes a package's first version only from a person, not from a workflow. `@wcol/node` needs a package for each platform in `PLATFORMS` of `nodejs/platforms.js`, and is published after them. So a new one's package goes on npm before the pull request that adds it is merged, or the next release stops half way. These steps are for `linux-x64-musl` and `linux-arm64-musl`, which the branch `node-platforms` adds.
+npm takes a package's first version only from a person, not from a workflow. `@wcol/node` needs a package for each platform in `PLATFORMS` of `nodejs/platforms.js`, and is published after them. So a new one's package goes on npm before the pull request that adds it is merged, or the next release stops half way. These steps are for `linux-x64-musl`, `linux-arm64-musl` and `darwin-x64`, which the branch `node-platforms` adds.
 
 1. Build and test every platform of the branch. This publishes nothing:
 
@@ -51,17 +51,17 @@ npm takes a package's first version only from a person, not from a workflow. `@w
    gh run list --workflow npm.yml --branch node-platforms --event workflow_dispatch
    ```
 
-2. Once that run has passed, download the two packages from it, by its number in the list. Their version is `0.0.0`, which nobody gets by installing `@wcol/node`, as that asks for its own version:
+2. Once that run has passed, download the three packages from it, by its number in the list. Their version is `0.0.0`, which nobody gets by installing `@wcol/node`, as that asks for its own version:
 
    ```bash
-   gh run download 12345678901 --pattern 'npm-linux-*-musl' --dir first
+   gh run download 12345678901 --pattern 'npm-linux-*-musl' --pattern npm-darwin-x64 --dir first
    ```
 
 3. Publish them, signed in to npm as an owner of the `wcol` organisation:
 
    ```bash
    npm login
-   for platform in linux-x64-musl linux-arm64-musl; do
+   for platform in linux-x64-musl linux-arm64-musl darwin-x64; do
      npm publish --access public "./first/npm-$platform/wcol-$platform-0.0.0.tgz"
    done
    ```
@@ -70,7 +70,7 @@ npm takes a package's first version only from a person, not from a workflow. `@w
 5. At the next release, before you approve the `npm` environment, let the workflow publish them. Not sooner: npm drops a [trusted publisher](https://docs.npmjs.com/trusted-publishers) that has published nothing within two days. It asks for your second factor:
 
    ```bash
-   for platform in linux-x64-musl linux-arm64-musl; do
+   for platform in linux-x64-musl linux-arm64-musl darwin-x64; do
      npx npm@11 trust github "@wcol/$platform" --file npm.yml --repo davidgtonge/wcol --env npm --allow-publish
    done
    npm logout

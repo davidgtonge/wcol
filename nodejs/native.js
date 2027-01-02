@@ -51,7 +51,7 @@ function load() {
     throw unsupported(why, undefined);
   }
   if (!PLATFORMS.includes(platform)) {
-    const runs = 'WCOL runs on Linux x64 and arm64, macOS arm64 and Windows x64';
+    const runs = 'WCOL runs on Linux and macOS, each x64 and arm64, and on Windows x64';
     throw unsupported(`${runs}, not on ${platform}.`, undefined);
   }
   try {

@@ -11,6 +11,7 @@ export const PLATFORMS = [
   'linux-x64-musl',
   'linux-arm64-musl',
   'darwin-arm64',
+  'darwin-x64',
   'win32-x64',
 ];
 

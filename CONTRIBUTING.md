@@ -26,7 +26,7 @@ Bug reports, questions and pull requests are welcome.
 
 To work on the Rust engine alone you need only the first two rows.
 
-On Linux x86-64, every native build is for CPUs with AVX2 (x86-64-v3, 2013 and later), as `rust/.cargo/config.toml` says. On an older CPU, set `RUSTFLAGS='-C target-cpu=x86-64'`.
+On x86-64 Linux and macOS, every native build is for CPUs with AVX2 (x86-64-v3, 2013 and later), as `rust/.cargo/config.toml` says. On an older CPU, set `RUSTFLAGS='-C target-cpu=x86-64'`.
 
 ## Build and test
 

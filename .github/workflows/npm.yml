@@ -42,8 +42,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "linux-arm64", "linux-x64-musl", "win32-x64"]' || '["linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl", "win32-x64", "darwin-arm64"]') }}
-    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","linux-x64-musl":"ubuntu-24.04","linux-arm64-musl":"ubuntu-24.04-arm","win32-x64":"windows-2022","darwin-arm64":"macos-15"}')[matrix.platform] }}
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "linux-arm64", "linux-x64-musl", "win32-x64"]' || '["linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl", "win32-x64", "darwin-arm64", "darwin-x64"]') }}
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","linux-x64-musl":"ubuntu-24.04","linux-arm64-musl":"ubuntu-24.04-arm","win32-x64":"windows-2022","darwin-arm64":"macos-15","darwin-x64":"macos-26-intel"}')[matrix.platform] }}
     timeout-minutes: 45
     defaults:
       run:

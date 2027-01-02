@@ -59,7 +59,7 @@ The examples in these pages are for a Unix shell. The queries are the same on Wi
 
 ## Node.js
 
-With Node.js 22.12 or newer, on 64-bit Linux (Alpine too) and Windows or a Mac with Apple silicon:
+With Node.js 22.12 or newer, on 64-bit Linux (Alpine too), Windows or macOS:
 
 ```sh
 npm install @wcol/node
@@ -84,7 +84,7 @@ The Python package is not on PyPI yet. [Python](python.md) shows how to build it
 | `wcol-macos-aarch64.tar.gz` | Apple silicon, macOS 11 or newer |
 | `wcol-windows-x86_64.zip` | a CPU with AVX2 |
 
-Most x86-64 CPUs sold since 2015 have AVX2. For an older one, an Intel Mac, or Alpine Linux, [build from source](#from-source). On Alpine, [the Node.js package](#nodejs) has the command too.
+Most x86-64 CPUs sold since 2015 have AVX2. For an older one, an Intel Mac, or Alpine Linux, [build from source](#from-source). On an Intel Mac with AVX2 and on Alpine, [the Node.js package](#nodejs) has the command too.
 
 WCOL needs little memory, and writes to temporary files what does not fit: see [memory and threads](command.md#memory-and-threads).
 

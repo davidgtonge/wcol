@@ -16,7 +16,9 @@ use datafusion::datasource::listing::{
     ListingTable, ListingTableConfig, ListingTableConfigExt, ListingTableUrl,
 };
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{
+    FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool,
+};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::Compression;
@@ -30,9 +32,9 @@ use futures::StreamExt;
 
 use super::{beside, least_rows, Kind};
 
-/// `context` with a WCOL that is given all that it is faster at, of tables of any size.
+/// `context` with a WCOL that is given all that it can do, of tables of any size.
 fn accelerated(context: SessionContext) -> SessionContext {
-    beside(context, |kind| least_rows(kind).map(|_| 0))
+    beside(context, |_| Some(0))
 }
 
 /// A directory of a test's own, which goes when it ends.
@@ -293,7 +295,8 @@ async fn every_type_is_the_same() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_left_says_why() {
     let folder = Folder::new("left");
-    let [_, beside] = both(&folder.file("t.parquet", &rows(500))).await;
+    let [alone, _] = both(&folder.file("t.parquet", &rows(500))).await;
+    let beside = beside(alone, |kind| least_rows(kind).map(|_| 0));
     for (sql, why) in [
         ("SELECT id FROM t", "it reads no groups"),
         (
@@ -309,8 +312,16 @@ async fn what_is_left_says_why() {
             "at FirstBySmallKey(Sums)",
         ),
         (
-            "SELECT text, SUM(i32) FROM t GROUP BY text LIMIT 100000",
+            "SELECT text, SUM(i32) FROM t GROUP BY text LIMIT 10",
             "at FirstGroups(Sums)",
+        ),
+        (
+            "SELECT DISTINCT text FROM t LIMIT 10",
+            "at FirstUncut(None)",
+        ),
+        (
+            "SELECT text, MAX(i32) AS m FROM t GROUP BY text ORDER BY m DESC LIMIT 10",
+            "at FirstUncut(Counts)",
         ),
         (
             "SELECT text, COUNT(DISTINCT i32), COUNT(*) FROM t GROUP BY text",
@@ -343,7 +354,7 @@ async fn what_is_left_says_why() {
             "filter the same by t.f64 > ",
         ),
         (
-            "SELECT u32, COUNT(*) FROM t GROUP BY u32 LIMIT 100000",
+            "SELECT u32, COUNT(*) FROM t GROUP BY u32 LIMIT 10",
             "the column u32",
         ),
         (
@@ -353,6 +364,39 @@ async fn what_is_left_says_why() {
     ] {
         let said = left(&beside, sql).await.expect(sql);
         assert!(said.contains(why), "{sql}: {said}");
+    }
+}
+
+/// Of a table that it knows to be in the order asked for, DataFusion reads the first rows alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_rows_of_a_sorted_table_are_left() {
+    let folder = Folder::new("ordered");
+    let path = folder.file("t.parquet", &rows(5_000));
+    let beside = accelerated(SessionContext::new());
+    let order = vec![vec![datafusion::prelude::col("id").sort(true, false)]];
+    let options = ParquetReadOptions::default().file_sort_order(order);
+    let path = path.to_str().unwrap();
+    beside.register_parquet("t", path, options).await.unwrap();
+    let early = Some("DataFusion need not read the whole table");
+    for (sql, why) in [
+        (
+            "SELECT id, text FROM t WHERE i32 > 3 ORDER BY id LIMIT 3",
+            early,
+        ),
+        (
+            "SELECT id, COUNT(*) FROM t GROUP BY id ORDER BY id LIMIT 3",
+            early,
+        ),
+        (
+            "SELECT id, text FROM t WHERE i32 > 3 ORDER BY text LIMIT 3",
+            None,
+        ),
+        (
+            "SELECT text, COUNT(*) FROM t GROUP BY text ORDER BY text LIMIT 3",
+            None,
+        ),
+    ] {
+        assert_left(&beside, sql, why).await;
     }
 }
 
@@ -544,7 +588,9 @@ async fn no_rows_and_odd_floats_are_the_same() {
             "SELECT COUNT(DISTINCT n) FROM t",
             "SELECT COUNT(*), MIN(n) FROM t WHERE n >= 0",
         ] {
-            assert_eq!(left(&beside, sql).await, None, "{count} {sql}");
+            // Of no rows, DataFusion may answer without reading the file.
+            let why = left(&beside, sql).await;
+            assert!(why.is_none() || count == 0, "{sql}: {why:?}");
             assert_eq!(
                 answer(&beside, sql).await,
                 answer(&alone, sql).await,
@@ -700,8 +746,36 @@ async fn memory_is_the_sessions() {
     neighbour.try_grow(100 << 20).unwrap();
     // There is too little now, so DataFusion's own plan runs, in what there is.
     assert_eq!(sorted(&beside, sql).await, expected);
-    assert_refused(&beside, sql, "bytes left for WCOL").await;
+    assert_refused(&beside, sql, "of what the memory pool has left").await;
     assert_eq!(pool.reserved(), 1000 << 20);
+}
+
+/// Each query leaves the next some of the pool, and what is above its part, which needs some too.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_at_once_share_the_pool() {
+    let folder = Folder::new("shared");
+    let path = folder.file("t.parquet", &rows(20_000));
+    let sql = "SELECT text, i32, id, COUNT(*) AS c FROM t GROUP BY text, i32, id ORDER BY c DESC, id LIMIT 1000";
+    let [alone, _] = both(&path).await;
+    let expected = answer(&alone, sql).await;
+    assert!(expected.is_ok());
+
+    let greedy: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let fair: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(256 << 20));
+    for pool in [greedy, fair] {
+        let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool));
+        let beside = accelerated(context(&path, runtime.build().unwrap()).await);
+        assert_left(&beside, sql, None).await;
+        for _ in 0..3 {
+            let at_once = (0..12).map(|_| {
+                let beside = beside.clone();
+                tokio::spawn(async move { answer(&beside, sql).await })
+            });
+            for given in futures::future::join_all(at_once).await {
+                assert_eq!(given.unwrap(), expected, "{pool}");
+            }
+        }
+    }
 }
 
 /// That WCOL refuses `sql` as it runs, saying `why`, which `EXPLAIN ANALYZE` shows.

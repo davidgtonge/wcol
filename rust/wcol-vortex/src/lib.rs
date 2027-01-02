@@ -22,7 +22,7 @@ mod segment;
 mod types;
 
 pub use footer::{open, Footer, Opening};
-pub use layout::Column;
+pub use layout::{Chunk, Column, Dictionary, Span};
 pub use scanner::{Action, Batch, Config, Event, Scanner};
 pub use types::{PType, Type};
 

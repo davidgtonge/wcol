@@ -9,9 +9,11 @@ pub mod held;
 pub mod ingest;
 pub mod scanner;
 pub mod told;
+#[cfg(feature = "vortex")]
+pub mod vortex;
 mod wire;
 
-#[cfg(any(feature = "csv", feature = "native"))]
+#[cfg(any(feature = "csv", feature = "native", feature = "vortex"))]
 use wire::read_source;
 pub(crate) use wire::{decode_output, encode_output};
 pub use wire::{decode_scan_program, encode_scan_program};
@@ -51,6 +53,8 @@ impl ScanSource {
             ScanInput::Csv(csv) => shift_source(&mut csv.source, start),
             #[cfg(feature = "native")]
             ScanInput::Held(held) => shift_source(&mut held.source, start),
+            #[cfg(feature = "vortex")]
+            ScanInput::Vortex(vortex) => shift_source(&mut vortex.source, start),
         }
     }
 }
@@ -71,6 +75,8 @@ pub enum ScanInput {
     Csv(csv::CsvInput),
     #[cfg(feature = "native")]
     Held(held::HeldInput),
+    #[cfg(feature = "vortex")]
+    Vortex(vortex::VortexInput),
 }
 
 /// Row groups' chunks, of one Parquet file or several, and the settings the scanner was sized with.
@@ -89,6 +95,8 @@ impl ScanInput {
             Self::Csv(csv) => Some(csv.source),
             #[cfg(feature = "native")]
             Self::Held(held) => Some(held.source),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => Some(vortex.source),
         }
     }
 
@@ -100,6 +108,8 @@ impl ScanInput {
             Self::Csv(csv) => csv.columns.clone(),
             #[cfg(feature = "native")]
             Self::Held(held) => held.columns.clone(),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => vortex.columns(),
         }
     }
 
@@ -120,6 +130,8 @@ impl ScanInput {
             Self::Csv(_) => None,
             #[cfg(feature = "native")]
             Self::Held(_) => None,
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => None,
         }
     }
 
@@ -130,6 +142,8 @@ impl ScanInput {
             Self::Csv(_) => None,
             #[cfg(feature = "native")]
             Self::Held(_) => None,
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => None,
         }
     }
 
@@ -142,6 +156,8 @@ impl ScanInput {
             Self::Csv(_) => csv::BUDGETS,
             #[cfg(feature = "native")]
             Self::Held(held) => held.budgets(),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => vortex::BUDGETS,
         }
     }
 
@@ -152,6 +168,8 @@ impl ScanInput {
             Self::Csv(csv) => vec_bytes(&csv.columns) + vec_bytes(&csv.splits),
             #[cfg(feature = "native")]
             Self::Held(held) => vec_bytes(&held.columns) + vec_bytes(&held.parts),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => vortex.heap_bytes(),
         }
     }
 }

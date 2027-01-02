@@ -44,7 +44,7 @@ impl Text {
     /// Takes room for `more` bytes of values, which the caller is to append.
     fn reserve(&mut self, more: u64, room: &Room) -> WcolResult<()> {
         let more = usize::try_from(more).unwrap_or(usize::MAX);
-        room.take(more, "more text than the budget holds")?;
+        room.take(more, "text")?;
         self.bytes.reserve(more);
         Ok(())
     }
@@ -154,9 +154,7 @@ pub(crate) fn text<'a>(
             if !cache.contains_key(&node.key()) {
                 // An offset and a presence for each entry, before its bytes.
                 let fixed = len.saturating_mul(5);
-                decoder
-                    .room
-                    .take(fixed, "a dictionary larger than the budget")?;
+                decoder.room.take(fixed, "a dictionary")?;
                 let mut values = Text::default();
                 let of = Shape { len, ..shape };
                 let child = decoder.child(node, 1)?;
@@ -474,7 +472,7 @@ fn on_pair<'a>(
     }
     // A value and a presence for each code while they are turned into their tokens.
     let held = usize_of(to - from)?.saturating_mul(3);
-    decoder.room.take(held, "more text than the budget holds")?;
+    decoder.room.take(held, "text")?;
     let mut codes = super::Out::<u16>::default();
     let of = Shape {
         len: count,

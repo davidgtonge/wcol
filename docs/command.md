@@ -90,6 +90,8 @@ WCOL finds the delimiter, the names and the types from samples of the file. If a
 
 [CSV files](csv.md) says what is read and what is refused, and how to [turn a CSV file into Parquet](transform.md#from-csv).
 
+A command built with the feature `vortex` reads [Vortex files](vortex.md) too. The released one does not have it.
+
 ## Options
 
 Options come before or after the file and the query, which are always in that order. Put a space between an option and its value, not `=`. `wcol --help` lists them, and `wcol --version` names the release.

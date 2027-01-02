@@ -14,5 +14,7 @@ pub(crate) mod source;
 pub(crate) mod split_combine;
 pub mod task;
 pub mod timings;
+#[cfg(feature = "vortex")]
+pub mod vortex;
 
 pub use scan_memory::ScanMemory;

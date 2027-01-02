@@ -1379,6 +1379,7 @@ dependencies = [
  "wcol-data",
  "wcol-parquet",
  "wcol-predicate",
+ "wcol-vortex",
 ]
 
 [[package]]
@@ -1482,6 +1483,7 @@ dependencies = [
  "wcol-parquet",
  "wcol-plan",
  "wcol-predicate",
+ "wcol-vortex",
 ]
 
 [[package]]

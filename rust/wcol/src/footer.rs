@@ -1,4 +1,4 @@
-//! What planning reads of a file: a Parquet file's footer, or samples of a CSV file.
+//! What planning reads of a file: a Parquet or Vortex file's footer, or samples of a CSV file.
 
 use std::fs::File;
 use std::ops::Range;
@@ -11,12 +11,14 @@ use wcol_parquet::footer::metadata_range;
 use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]
 use wcol_plan::plan::csv::CsvFile;
+#[cfg(feature = "vortex")]
+use wcol_plan::plan::vortex::VortexFile;
 use wcol_plan::plan::TableFile;
 
 use wcol_host::file_at::{read_exact_at, storage_failed};
 
-/// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or
-/// else a Parquet file's footer.
+/// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or else
+/// a Parquet file's footer or a Vortex file's.
 pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
     #[cfg(feature = "csv")]
     if is_csv(path) {
@@ -34,7 +36,35 @@ pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
     }
     #[cfg(not(feature = "csv"))]
     let _ = path;
-    Ok(TableFile::Parquet(footer(file)?))
+    match footer(file) {
+        Ok(footer) => Ok(TableFile::Parquet(footer)),
+        Err(_) if starts_as_vortex(|first| read_exact_at(file, first, 0)) => vortex_file(file),
+        Err(why) => Err(why),
+    }
+}
+
+/// Whether a file that is not of Parquet is a Vortex file, by its first bytes, which `read` reads.
+pub(crate) fn starts_as_vortex<E>(read: impl FnOnce(&mut [u8]) -> Result<(), E>) -> bool {
+    let mut first = [0; 4];
+    read(&mut first).is_ok() && first == *b"VTXF"
+}
+
+#[cfg(feature = "vortex")]
+fn vortex_file(file: &File) -> WcolResult<TableFile> {
+    let failed = |err| storage_failed("Vortex", err);
+    let bytes = file.metadata().map_err(failed)?.len();
+    let vortex = VortexFile::open(bytes, |offset, len| {
+        let mut bytes = vec![0; len];
+        read_exact_at(file, &mut bytes, offset).map_err(failed)?;
+        Ok(bytes)
+    })?;
+    Ok(TableFile::Vortex(Arc::new(vortex)))
+}
+
+#[cfg(not(feature = "vortex"))]
+fn vortex_file(_: &File) -> WcolResult<TableFile> {
+    let why = "a Vortex file, which this build does not read: its feature `vortex` is off";
+    Err(WcolError::new(ErrorClass::Refused, why))
 }
 
 /// Whether `path` names a CSV file, or a compressed one, which is then refused as such.

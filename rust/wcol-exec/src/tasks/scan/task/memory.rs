@@ -17,6 +17,8 @@ use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{scan_bytes, RowGroupAt};
 use crate::tasks::scan::program::{predicates_bytes, RowGroups, ScanInput, ScanProgram};
 use crate::tasks::scan::source::skipping_bytes;
+#[cfg(feature = "vortex")]
+use crate::tasks::scan::vortex::VortexScan;
 use crate::transport::port_budget::Slots;
 
 /// Everything a scan of `program` holds, the floor a host reserves, with its pool's `outputs`
@@ -106,7 +108,7 @@ pub(super) fn fused_bytes(fused: &[Predicate]) -> usize {
 }
 
 /// What a scan holds of its source as it runs: a unit's groups or splits, by claim unit, and
-/// what its reader holds ([`parquet_bytes`], [`CsvScan::bytes_for`]).
+/// what its reader holds ([`parquet_bytes`], `bytes_for` of any other).
 fn source_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
     let units = &program.source.claim_units;
     let grouped: usize = units.iter().map(|unit| unit.members.len()).sum();
@@ -117,6 +119,8 @@ fn source_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
         ScanInput::Csv(csv) => CsvScan::bytes_for(csv, program.batch_rows as usize),
         #[cfg(feature = "native")]
         ScanInput::Held(held) => HeldScan::bytes_for(held, program.batch_rows as usize),
+        #[cfg(feature = "vortex")]
+        ScanInput::Vortex(vortex) => VortexScan::bytes_for(vortex, program.batch_rows as usize),
     };
     Ok(claims.saturating_add(read))
 }

@@ -161,6 +161,8 @@ fn scan_program(
         }
         #[cfg(feature = "native")]
         ScanInput::Held(_) => Ok(ScannerSettings::default()),
+        #[cfg(feature = "vortex")]
+        ScanInput::Vortex(_) => Ok(ScannerSettings::default()),
     };
     // The planner sized the scan from footers it checked: what is left is what the scanner
     // cannot scan.
@@ -309,6 +311,8 @@ pub(crate) fn node_programs(
                     TableFiles::Csv(csv) => ScanInput::Csv(csv.input(&plan.columns)),
                     #[cfg(feature = "native")]
                     TableFiles::Held(held) => ScanInput::Held(held.input(&plan.columns)?),
+                    #[cfg(feature = "vortex")]
+                    TableFiles::Vortex(vortex) => ScanInput::Vortex(vortex.input(&plan.columns)),
                 },
                 claim_units: scan.claim_units,
             };
@@ -319,6 +323,9 @@ pub(crate) fn node_programs(
             };
             let mut program =
                 scan_program(plan, node, source, &computed, &catalog, sizing, results)?;
+            #[cfg(feature = "vortex")]
+            size_vortex(&mut program, memory)
+                .map_err(|err| err.context(format_args!("node {}", node.0)))?;
             top_k_ranges(&mut program, &table.metadata.objects);
             best_first(&mut own_units, &mut program);
             // Planned over its table's objects alone, it reads them where they stand in the job.
@@ -340,6 +347,27 @@ pub(crate) fn node_programs(
             })
         })
         .collect()
+}
+
+/// Say what `program`'s scanner may hold, if its source is a Vortex file: its segments, a batch and
+/// room for text and dictionaries, or as much of that as its floor has in `memory`. An error says
+/// which column's segment does not fit, as the host would know of the whole floor alone.
+#[cfg(feature = "vortex")]
+fn size_vortex(program: &mut ScanProgram, memory: Option<usize>) -> WcolResult<()> {
+    use wcol_exec::tasks::scan::program::vortex::{batch_rows, values_room};
+    let ScanInput::Vortex(input) = &program.source.input else {
+        return Ok(());
+    };
+    program.batch_rows = batch_rows(input.file.columns.len(), program.batch_rows);
+    let beside = scan_floor(program)?;
+    let rows = program.batch_rows as usize;
+    let ScanInput::Vortex(input) = &mut program.source.input else {
+        return Ok(());
+    };
+    let has = memory.map_or(usize::MAX, |memory| memory.saturating_sub(beside));
+    let least = input.file.least_bytes(rows, has)?;
+    input.memory_bytes = least.saturating_add(values_room(&input.file)).min(has) as u64;
+    Ok(())
 }
 
 #[cfg(test)]

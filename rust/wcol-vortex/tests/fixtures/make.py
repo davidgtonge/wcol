@@ -1,5 +1,5 @@
 """Writes the fixtures: `.vortex` files by the official library, and for each a `.digests` file of
-what DuckDB reads from the same rows in Parquet. The Vortex library is used only here.
+what DuckDB reads from the same rows in Parquet, which is kept for some. The Vortex library is used only here.
 
     python3 -m venv venv && venv/bin/pip install vortex-data==0.99.0 duckdb==2.0.1 pyarrow
     venv/bin/python make.py                          # the fixtures, beside this script
@@ -136,13 +136,42 @@ def strings(rng):
     return pa.table(table)
 
 
-def write(here, name, table, edition=EDITION):
+def long(rng):
+    """Rows enough that several scans share them, in runs, so that the file is small."""
+    rows = 300_000
+    words = ["", "one", "two", "three", "a value that is longer than a view holds", None]
+
+    def spread(value):
+        out = []
+        while len(out) < rows:
+            out += [value()] * rng.randrange(1, 2000)
+        return out[:rows]
+
+    some = lambda value: lambda: None if rng.random() < 0.2 else value()
+    return pa.table(
+        {
+            "minute": pa.array([i // 60 for i in range(rows)], pa.int64()),
+            "day": pa.array([15_000 + i // 10_000 for i in range(rows)], pa.uint16()),
+            "code": pa.array(spread(some(lambda: rng.randrange(40))), pa.int16()),
+            "amount": pa.array(spread(some(lambda: rng.randrange(-(2**40), 2**40))), pa.int64()),
+            "price": pa.array(spread(some(rng.random)), pa.float64()),
+            "paid": pa.array(spread(some(lambda: rng.random() < 0.5)), pa.bool_()),
+            "word": pa.array(spread(lambda: rng.choice(words)), pa.string()),
+            "page": pa.array(spread(some(lambda: f"https://example.com/{rng.randrange(10**6)}")), pa.string()),
+        }
+    )
+
+
+def write(here, name, table, edition=EDITION, keep=False):
+    """`keep`: the rows as Parquet too, for the queries that `wcol`'s tests ask of both."""
     import vortex.io
 
     with tempfile.TemporaryDirectory() as scratch:
         parquet = pathlib.Path(scratch) / "rows.parquet"
         pq.write_table(table, parquet)
         (here / f"{name}.digests").write_text(digests(parquet))
+        if keep:
+            pq.write_table(table, here / f"{name}.parquet", compression="zstd")
     reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
     options = vortex.io.VortexWriteOptions.default().with_edition(edition)
     options.write(reader, str(here / f"{name}.vortex"))
@@ -162,7 +191,8 @@ def main():
     text = strings(random.Random(6)).slice(0, 1100)
     for name in text.column_names:
         small = small.append_column(f"text_{name}", text[name])
-    write(here, "small", small)
+    write(here, "small", small, keep=True)
+    write(here, "long", long(random.Random(7)), keep=True)
     write(here, "empty", numbers(random.Random(3)).slice(0, 0))
     write(here, "one_row", strings(random.Random(4)).slice(0, 1))
 

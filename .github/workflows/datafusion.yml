@@ -18,6 +18,7 @@ on:
       - rust/wcol-plan/**
       - rust/wcol-predicate/**
       - rust/wcol-snappy/**
+      - rust/wcol-vortex/**
       - rust/Cargo.toml
   pull_request:
     paths: *paths

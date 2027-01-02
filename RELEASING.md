@@ -42,7 +42,7 @@ gh workflow run pypi.yml -f tag=v0.2.2
 
 ## The Rust crates
 
-`wcol-datafusion` is built on thirteen more crates of this repository, and crates.io takes a crate only if all that it is built on are there too, optional ones included. So fourteen go up together, twelve of them since v0.3.0, and `wcol-delta` and `wcol-snappy` from the release after: `wcol-data`, `wcol-predicate`, `wcol-aggregate`, `wcol-snappy`, `wcol-parquet`, `wcol-exec`, `wcol-iceberg`, `wcol-delta`, `wcol-plan`, `wcol-host`, `wcol-remote`, `wcol`, `wcol-arrow` and `wcol-datafusion`.
+`wcol-datafusion` is built on fourteen more crates of this repository, and crates.io takes a crate only if all that it is built on are there too, optional ones included. So fifteen go up together, twelve of them since v0.3.0, and `wcol-delta`, `wcol-snappy` and `wcol-vortex` from the release after: `wcol-data`, `wcol-predicate`, `wcol-aggregate`, `wcol-snappy`, `wcol-parquet`, `wcol-vortex`, `wcol-exec`, `wcol-iceberg`, `wcol-delta`, `wcol-plan`, `wcol-host`, `wcol-remote`, `wcol`, `wcol-arrow` and `wcol-datafusion`.
 
 - **Four are for others to use:** `wcol`, `wcol-arrow`, `wcol-datafusion` and `wcol-snappy`. The rest say that they are internal and promise nothing. Each one's page there is the `README.md` in its folder.
 - **`wcol` needs another name there,** as `wcol` is another project's. `MAIN` in `scripts/crates.ts` is the only place that says it. The library is `wcol` whatever it is, so code says `use wcol::`.

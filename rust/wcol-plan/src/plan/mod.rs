@@ -40,6 +40,8 @@ mod sql_parser;
 mod subquery;
 mod table_files;
 mod union_table;
+#[cfg(feature = "vortex")]
+pub mod vortex;
 
 pub use execution_graph::{
     ExecutionGraph, ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram,

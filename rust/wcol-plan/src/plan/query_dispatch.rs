@@ -10,7 +10,7 @@ use crate::plan::execution_graph::{
     TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
-#[cfg(any(feature = "csv", feature = "native"))]
+#[cfg(any(feature = "csv", feature = "native", feature = "vortex"))]
 use crate::plan::physical_plan::lower_splits;
 #[cfg(feature = "csv")]
 use crate::plan::physical_plan::split_nodes;
@@ -265,6 +265,11 @@ pub(crate) fn lower(
         #[cfg(feature = "native")]
         TableFiles::Held(held) => {
             WcolPhysicalPlan::Scans(lower_splits(logical, held.splits(), metadata, config)?)
+        }
+        #[cfg(feature = "vortex")]
+        TableFiles::Vortex(vortex) => {
+            let splits = vortex.splits(&logical.columns);
+            WcolPhysicalPlan::Scans(lower_splits(logical, splits, metadata, config)?)
         }
     })
 }

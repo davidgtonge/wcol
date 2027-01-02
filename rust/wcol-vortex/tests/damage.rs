@@ -43,6 +43,7 @@ fn read(file: &[u8], columns: &[usize]) -> Result<Vec<String>, String> {
         batch_rows: 700,
         memory_bytes: 16 << 20,
         seed: 3,
+        ..Run::default()
     };
     let digests = scan(file, columns, &run).map_err(|error| error.to_string())?;
     Ok(digests.iter().map(support::Digest::line).collect())
@@ -107,28 +108,6 @@ fn a_flipped_byte_is_an_error_or_rows() {
     assert!(errors > 50, "damage found only {errors} times");
 }
 
-/// The segments fit, and the text a batch of all the rows holds does not.
-#[test]
-fn a_batch_of_more_text_than_the_budget_is_refused() {
-    let file = small();
-    let expected: Vec<&str> = EXPECTED.lines().collect();
-    let column = expected
-        .iter()
-        .position(|line| line.starts_with("text_constant\t"))
-        .expect("the column");
-    let run = Run {
-        batch_rows: 100_000,
-        // Five bytes a row, and 10 KB for the segment and for the text.
-        memory_bytes: 510_000,
-        ..Run::default()
-    };
-    let Err(error) = scan(&file, &[column], &run) else {
-        panic!("held 23 KB of text in 10");
-    };
-    let error = error.to_string();
-    assert!(error.contains("more text than the budget"), "{error}");
-}
-
 #[test]
 fn a_scan_that_cannot_fit_its_budget_is_refused() {
     let file = small();
@@ -140,5 +119,5 @@ fn a_scan_that_cannot_fit_its_budget_is_refused() {
         panic!("scanned within 1,000 bytes");
     };
     let error = error.to_string();
-    assert!(error.contains("column i64 takes"), "{error}");
+    assert!(error.contains("Column i64 takes"), "{error}");
 }

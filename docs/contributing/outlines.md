@@ -19,7 +19,7 @@ An aggregate has more parts than a scalar function, because its state travels: a
 
 ## A file format
 
-WCOL reads Parquet, CSV and Iceberg tables. CSV is the nearest example of adding one, as it was added beside Parquet.
+WCOL reads Parquet, CSV and Iceberg tables, and [Vortex files](../vortex.md) under a feature. CSV is the nearest example of adding one, as it was added beside Parquet.
 
 1. **Read first**: [csv.md](../csv.md), which says what the CSV reader accepts and refuses, and why.
 2. **The table, as the planner sees it**: `rust/wcol-plan/src/plan/csv.rs` works out a file's dialect, columns, types and splits from samples. `rust/wcol-plan/src/plan/table_files.rs` and `job_plan/` are where a job's tables and their files are described.

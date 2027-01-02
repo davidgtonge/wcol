@@ -6,6 +6,8 @@ use std::num::NonZeroU64;
 use super::csv;
 #[cfg(feature = "native")]
 use super::held;
+#[cfg(feature = "vortex")]
+use super::vortex;
 use super::{
     BitsOf, Combine, Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram,
     ScanSource, TopK,
@@ -92,6 +94,11 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
             out.push(2);
             held.encode(out);
         }
+        #[cfg(feature = "vortex")]
+        ScanInput::Vortex(vortex) => {
+            out.push(3);
+            vortex.encode(out);
+        }
     }
 }
 
@@ -108,6 +115,8 @@ fn decode_source(cur: &mut Cursor<'_>) -> Result<ScanSource, Malformed> {
         1 => ScanInput::Csv(csv::CsvInput::decode(cur)?),
         #[cfg(feature = "native")]
         2 => ScanInput::Held(held::HeldInput::decode(cur)?),
+        #[cfg(feature = "vortex")]
+        3 => ScanInput::Vortex(vortex::VortexInput::decode(cur)?),
         tag => return unknown("scan input", tag),
     };
     Ok(ScanSource { input, claim_units })

@@ -8,6 +8,8 @@ use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::refusal::{bad_input, refused};
 use crate::plan::sources::Sources;
 use crate::plan::table_files::TableFile;
+#[cfg(feature = "vortex")]
+use crate::plan::vortex::VortexFile;
 use std::sync::Arc;
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
@@ -99,6 +101,8 @@ fn alone(file: &TableFile) -> Option<&'static str> {
         TableFile::Csv(_) => Some("of CSV"),
         #[cfg(feature = "native")]
         TableFile::Held(_) => Some("in memory"),
+        #[cfg(feature = "vortex")]
+        TableFile::Vortex(_) => Some("of Vortex"),
     }
 }
 
@@ -124,6 +128,11 @@ fn typed_file(file: &TableFile, types: &[(String, Logical)]) -> WcolResult<Table
         TableFile::Held(held) if types.is_empty() => TableFile::Held(Arc::clone(held)),
         #[cfg(feature = "native")]
         TableFile::Held(_) => return Err(bad_input("a table in memory has its own types")),
+        #[cfg(feature = "vortex")]
+        TableFile::Vortex(vortex) => TableFile::Vortex(Arc::new(VortexFile {
+            columns: typed_footer(&vortex.columns, types)?,
+            footer: Arc::clone(&vortex.footer),
+        })),
     })
 }
 

@@ -1,5 +1,5 @@
-//! The files of a job's tables, as planning reads them: Parquet footers, what samples say of a
-//! CSV file, or what a table in memory is in place of a file.
+//! The files of a job's tables, as planning reads them: Parquet and Vortex footers, what samples say
+//! of a CSV file, or what a table in memory is in place of a file.
 
 use crate::plan::refusal::{bad_input, Unread};
 use std::sync::Arc;
@@ -14,6 +14,8 @@ use crate::plan::csv::CsvFile;
 #[cfg(feature = "native")]
 use crate::plan::held::HeldFile;
 use crate::plan::physical_plan::ParquetMetadataCatalog;
+#[cfg(feature = "vortex")]
+use crate::plan::vortex::VortexFile;
 
 /// One of a job's files, shared, as a long-lived host keeps what it read of them between jobs.
 #[derive(Clone, Debug)]
@@ -23,6 +25,8 @@ pub enum TableFile {
     Csv(Arc<CsvFile>),
     #[cfg(feature = "native")]
     Held(Arc<HeldFile>),
+    #[cfg(feature = "vortex")]
+    Vortex(Arc<VortexFile>),
 }
 
 impl TableFile {
@@ -34,6 +38,8 @@ impl TableFile {
             Self::Csv(_) => None,
             #[cfg(feature = "native")]
             Self::Held(_) => None,
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => None,
         }
     }
 
@@ -44,6 +50,8 @@ impl TableFile {
             Self::Csv(csv) => &csv.leaves,
             #[cfg(feature = "native")]
             Self::Held(held) => held.leaves(),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => vortex.leaves(),
         }
     }
 
@@ -55,6 +63,8 @@ impl TableFile {
             Self::Csv(csv) => Self::Csv(Arc::new(Arc::unwrap_or_clone(csv).uncut())),
             #[cfg(feature = "native")]
             Self::Held(held) => Self::Held(held),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => Self::Vortex(vortex),
         }
     }
 
@@ -66,6 +76,8 @@ impl TableFile {
             Self::Csv(csv) => csv.rows(),
             #[cfg(feature = "native")]
             Self::Held(held) => held.rows(),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => vortex.rows(),
         }
     }
 }
@@ -79,6 +91,8 @@ pub(crate) enum TableFiles<'a> {
     Csv(&'a CsvFile),
     #[cfg(feature = "native")]
     Held(&'a HeldFile),
+    #[cfg(feature = "vortex")]
+    Vortex(&'a VortexFile),
 }
 
 impl<'a> TableFiles<'a> {
@@ -93,6 +107,10 @@ impl<'a> TableFiles<'a> {
         if let [(_, TableFile::Held(held))] = files {
             return Self::Held(held);
         }
+        #[cfg(feature = "vortex")]
+        if let [(_, TableFile::Vortex(vortex))] = files {
+            return Self::Vortex(vortex);
+        }
         let footer = |(id, file): &'a (String, TableFile)| Some((id.as_str(), file.footer()?));
         Self::Parquet(files.iter().filter_map(footer).collect())
     }
@@ -105,6 +123,8 @@ impl<'a> TableFiles<'a> {
             Self::Csv(_) => &[],
             #[cfg(feature = "native")]
             Self::Held(_) => &[],
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => &[],
         }
     }
 
@@ -122,6 +142,8 @@ impl<'a> TableFiles<'a> {
             Self::Csv(_) => None,
             #[cfg(feature = "native")]
             Self::Held(held) => held.unread(column).map(|ty| Unread::Held { ty: ty.into() }),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => None,
         }
     }
 
@@ -133,6 +155,8 @@ impl<'a> TableFiles<'a> {
             Self::Csv(csv) => return Ok(&csv.leaves),
             #[cfg(feature = "native")]
             Self::Held(held) => return Ok(held.leaves()),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => return Ok(vortex.leaves()),
         };
         let [(_, first), rest @ ..] = objects.as_slice() else {
             return Err(bad_input("a table needs at least one object"));
@@ -163,6 +187,12 @@ impl<'a> TableFiles<'a> {
             Self::Csv(_) => vec![false; leaves.len()],
             #[cfg(feature = "native")]
             Self::Held(held) => held.null_free().collect(),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => vortex
+                .leaves()
+                .iter()
+                .map(|leaf| leaf.max_def == 0)
+                .collect(),
         };
         let column = |(leaf, null_free): (&Leaf, bool)| CatalogColumn {
             name: leaf.name.clone(),
@@ -184,6 +214,8 @@ impl<'a> TableFiles<'a> {
             Self::Csv(csv) => csv.rows(),
             #[cfg(feature = "native")]
             Self::Held(held) => held.rows(),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => vortex.rows(),
         }
     }
 
@@ -202,6 +234,8 @@ impl<'a> TableFiles<'a> {
             }
             #[cfg(feature = "native")]
             Self::Held(held) => held.bytes(read),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => vortex.bytes(read),
         }
     }
 
@@ -214,6 +248,8 @@ impl<'a> TableFiles<'a> {
             Self::Csv(csv) => ParquetMetadataCatalog::without_statistics(&csv.leaves),
             #[cfg(feature = "native")]
             Self::Held(held) => ParquetMetadataCatalog::without_statistics(held.leaves()),
+            #[cfg(feature = "vortex")]
+            Self::Vortex(vortex) => ParquetMetadataCatalog::without_statistics(vortex.leaves()),
         }
     }
 }

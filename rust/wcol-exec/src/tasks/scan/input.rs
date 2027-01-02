@@ -1,5 +1,5 @@
-//! What a scan task reads: Parquet row groups, CSV splits or the parts of a table in memory, any
-//! of which lends batches.
+//! What a scan task reads: Parquet row groups, splits of a CSV or Vortex file, or the parts of a
+//! table in memory, any of which lends batches.
 
 #[cfg(feature = "native")]
 use std::sync::Arc;
@@ -17,10 +17,12 @@ use super::program::scanner::Dictionaries;
 use super::program::{ScanInput, ScanProgram};
 use super::scan_memory::ScanMemory;
 use super::source::{Lent, Next, ParquetScan};
+#[cfg(feature = "vortex")]
+use super::vortex::VortexScan;
 use crate::transport::spill::{Grant, GrowPlan};
 
 #[cfg_attr(
-    any(feature = "csv", feature = "native"),
+    any(feature = "csv", feature = "native", feature = "vortex"),
     expect(clippy::large_enum_variant, reason = "one a task, and moved once")
 )]
 pub enum Input {
@@ -29,6 +31,8 @@ pub enum Input {
     Csv(CsvScan),
     #[cfg(feature = "native")]
     Held(HeldScan),
+    #[cfg(feature = "vortex")]
+    Vortex(VortexScan),
 }
 
 /// `$call` of whichever scan `$input` is.
@@ -40,6 +44,8 @@ macro_rules! of_each {
             Input::Csv($scan) => $call,
             #[cfg(feature = "native")]
             Input::Held($scan) => $call,
+            #[cfg(feature = "vortex")]
+            Input::Vortex($scan) => $call,
         }
     };
 }
@@ -60,6 +66,8 @@ impl Input {
             ScanInput::Csv(csv) => Self::Csv(CsvScan::open(program, csv)?),
             #[cfg(feature = "native")]
             ScanInput::Held(_) => return Err("a table in memory that its host did not give".into()),
+            #[cfg(feature = "vortex")]
+            ScanInput::Vortex(vortex) => Self::Vortex(VortexScan::open(program, vortex)?),
         })
     }
 
@@ -81,6 +89,8 @@ impl Input {
             Self::Csv(_) => None,
             #[cfg(feature = "native")]
             Self::Held(_) => None,
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => None,
         }
     }
 
@@ -91,6 +101,8 @@ impl Input {
             Self::Csv(_) => None,
             #[cfg(feature = "native")]
             Self::Held(_) => None,
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => None,
         }
     }
 

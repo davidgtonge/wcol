@@ -3,7 +3,6 @@
 
 pub mod compute;
 pub mod filter;
-pub(crate) mod integers;
 #[cfg(feature = "kmeans")]
 pub mod kmeans;
 pub(crate) mod print_time;

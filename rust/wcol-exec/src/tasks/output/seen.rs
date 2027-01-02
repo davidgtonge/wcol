@@ -6,7 +6,6 @@
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
 
-use crate::kernels::integers::each_integer;
 use crate::tasks::scan::program::{BitsOf, INTEGERS_A_ROW};
 
 /// The rows of each batch it ends with.
@@ -67,7 +66,7 @@ impl Seen {
             ..
         } = self;
         let mut is_outside = false;
-        each_integer(*column, batch.row_count, selected, |_, value| {
+        column.each_int(batch.row_count, selected, |_, value| {
             let Some(value) = value else {
                 *null = true;
                 return;

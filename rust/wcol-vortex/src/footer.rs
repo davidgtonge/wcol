@@ -1,7 +1,7 @@
 //! The end of a file: the postscript, which says where the schema, the layouts and the segment
 //! map lie, and those three.
 
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::flat::{bytes, utf8, Table, Vector};
 use crate::layout::{Column, Layouts, Span};
@@ -19,7 +19,61 @@ const MAX_METADATA: u64 = 64 << 20;
 const MAX_IDS: usize = 1024;
 const MAX_ID: usize = 64;
 
-/// What a scan needs to know of a file, or of some of its columns.
+/// What a file's end says of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub rows: u64,
+    /// All of its columns, in order.
+    pub columns: Vec<Listed>,
+    /// As [`Footer::arrays`].
+    pub arrays: Vec<String>,
+}
+
+/// A column that a file lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listed {
+    Read(Column),
+    /// Of a type or in a layout that is not read, as `why` says.
+    Unread {
+        name: String,
+        why: String,
+    },
+}
+
+impl Listed {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Read(column) => &column.name,
+            Self::Unread { name, .. } => name,
+        }
+    }
+
+    pub fn read(&self) -> WcolResult<&Column> {
+        match self {
+            Self::Read(column) => Ok(column),
+            Self::Unread { name, why } => {
+                let why = format!("column {name}: {why}");
+                Err(WcolError::new(ErrorClass::Refused, why))
+            }
+        }
+    }
+}
+
+impl File {
+    /// What a scan of the columns at `places`, in that order, needs to know.
+    pub fn only(&self, places: &[usize]) -> WcolResult<Footer> {
+        let listed = places.iter().filter_map(|&place| self.columns.get(place));
+        Ok(Footer {
+            rows: self.rows,
+            columns: listed
+                .map(|listed| listed.read().cloned())
+                .collect::<WcolResult<_>>()?,
+            arrays: self.arrays.clone(),
+        })
+    }
+}
+
+/// What a scan needs to know of a file and of the columns it reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Footer {
     pub rows: u64,
@@ -28,25 +82,12 @@ pub struct Footer {
     pub arrays: Vec<String>,
 }
 
-impl Footer {
-    /// The same of the columns at `places` alone, in that order.
-    pub fn only(&self, places: &[usize]) -> Self {
-        Self {
-            rows: self.rows,
-            columns: (places.iter())
-                .filter_map(|&place| self.columns.get(place).cloned())
-                .collect(),
-            arrays: self.arrays.clone(),
-        }
-    }
-}
-
 pub enum Opening {
     /// The footer starts before the bytes given: give the file's from `offset` to its end.
     More {
         offset: u64,
     },
-    Footer(Footer),
+    Footer(File),
 }
 
 /// Reads the footer of a file of `file_len` bytes from `tail`, its last bytes: 64 KiB and a
@@ -112,23 +153,25 @@ pub fn open(file_len: u64, tail: &[u8]) -> WcolResult<Opening> {
     read(file_len, dtype, layout, footer).map(Opening::Footer)
 }
 
+/// An ID the file names something by, whose bytes other names may share.
+pub(crate) fn id(id: &[u8]) -> WcolResult<&str> {
+    if id.len() > MAX_ID {
+        return Err(refused("an ID of more than 64 bytes"));
+    }
+    utf8(id)
+}
+
 /// The IDs a footer lists in `specs`.
 fn ids(specs: Vector<'_>) -> WcolResult<Vec<&str>> {
     if specs.len > MAX_IDS {
         return Err(refused("a file that lists more than 1,024 IDs"));
     }
     (0..specs.len)
-        .map(|i| {
-            let id = specs.table(i)?.bytes(0)?;
-            if id.len() > MAX_ID {
-                return Err(refused("an ID of more than 64 bytes"));
-            }
-            utf8(id)
-        })
+        .map(|i| id(specs.table(i)?.bytes(0)?))
         .collect()
 }
 
-fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult<Footer> {
+fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult<File> {
     let footer = Table::root(footer)?;
     let arrays = (ids(footer.vector(0, 4)?)?.into_iter())
         .map(str::to_string)
@@ -193,26 +236,32 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
             .checked_sub(name.len())
             .ok_or_else(|| damaged("column names longer than the schema"))?;
         let name = utf8(name)?.to_string();
-        let (ty, nullable) = types::column(dtypes.table(i)?)
-            .map_err(|e| e.context(format_args!("column {name}")))?;
-        let mut column = Column {
-            id: i as u32,
-            name,
-            ty,
-            nullable,
-            chunks: Vec::new(),
-            dictionaries: Vec::new(),
-            zones: None,
-        };
-        let held = layouts
-            .chunks(children.table(i)?, &mut column, None, 0)
-            .map_err(|e| e.context(format_args!("column {}", column.name)))?;
-        if held != rows {
-            return Err(damaged("a column of another length than the file"));
-        }
-        columns.push(column);
+        let read = types::column(dtypes.table(i)?).and_then(|(ty, nullable)| {
+            let mut column = Column {
+                id: i as u32,
+                name: name.clone(),
+                ty,
+                nullable,
+                chunks: Vec::new(),
+                dictionaries: Vec::new(),
+                zones: None,
+            };
+            let held = layouts.chunks(children.table(i)?, &mut column, None, 0)?;
+            if held != rows {
+                return Err(damaged("a column of another length than the file"));
+            }
+            Ok(column)
+        });
+        columns.push(match read {
+            Ok(column) => Listed::Read(column),
+            Err(why) if why.class() == ErrorClass::Refused => Listed::Unread {
+                name,
+                why: why.to_string(),
+            },
+            Err(why) => return Err(why.context(format_args!("column {name}"))),
+        });
     }
-    Ok(Footer {
+    Ok(File {
         rows,
         columns,
         arrays,

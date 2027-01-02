@@ -304,3 +304,44 @@ fn a_footer_may_list_so_many_ids_of_so_many_bytes_and_no_more() {
         assert_refused(open(set, ids, 1024, 65), "an ID of more than 64 bytes");
     }
 }
+
+/// A file of two columns, `c` of `ty` in the layout `column` and `d` of text.
+fn beside(ty: Fb, column: Fb) -> Vec<u8> {
+    let mut file = one_segment(letters(0), &[LETTERS, OFFSETS]);
+    file.names = Fb::Vector(vec![Fb::Bytes(b"c".to_vec()), Fb::Bytes(b"d".to_vec())]);
+    file.types = Fb::Vector(vec![ty, make::utf8()]);
+    file.columns = Fb::Vector(vec![column, make::flat(ROWS as u64, 0)]);
+    file.bytes()
+}
+
+/// A column that is not read does not keep the others from being, and a damaged one does.
+#[test]
+fn a_column_not_read_is_refused_alone() {
+    let read = |file: &[u8], column| {
+        let read = support::scan(file, &[column], &Run::default());
+        read.map(|read| read[0].rows).map_err(|e| e.to_string())
+    };
+    let flat = || make::flat(ROWS as u64, 0);
+    let other = make::layout(make::OTHER, ROWS as u64, Vec::new(), Fb::Vector(Vec::new()));
+    for (ty, column, what) in [
+        (
+            make::extension(b"a.type"),
+            flat(),
+            "a column of the extension type a.type",
+        ),
+        (
+            make::extension(&[b'x'; 65]),
+            flat(),
+            "an ID of more than 64 bytes",
+        ),
+        (make::utf8(), other, "the layout vortex.other"),
+    ] {
+        let file = beside(ty, column);
+        let why = format!("column c: Vortex: {what} is not read");
+        assert_eq!(read(&file, 0), Err(why));
+        assert_eq!(read(&file, 1), Ok(ROWS as u64));
+    }
+    // Both columns' rows in one segment.
+    let why = "column d: damaged Vortex file: a segment in two layouts";
+    assert_eq!(read(&beside(make::utf8(), flat()), 0), Err(why.into()));
+}

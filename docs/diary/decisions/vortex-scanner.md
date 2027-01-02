@@ -49,6 +49,8 @@ What a file claims of its rows is believed, as Parquet's runs are: a column of o
 
 **The edition** is `core2026.08.1`. A file does not name one, so the reader goes by IDs: each layout, array and type that it does not read is refused by its ID.
 
+**What is not read is refused column by column.** `open` lists every column, each read or with why it is not, and a scan is made of columns that are read. Planning refuses a query that uses another, by its name, as it does one of a Parquet file or of a table in memory. An encoding is known only once a segment is read, so it is refused then.
+
 ## In a query
 
 Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file is a third source of the scan task, beside Parquet and CSV ([vortex.md](../../vortex.md)). There is one graph, one scan task and one budget, and the reducers do not know which it was. The program carries what the footer says of the columns it reads, so a scan reads no footer.

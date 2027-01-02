@@ -129,8 +129,8 @@ impl<'a> TableFiles<'a> {
     }
 
     /// Why no query reads `column` whatever its leaf says, if none does: one whose value a file
-    /// leaves to a partition that does not tell it, or of a table in memory, whose types may be none
-    /// of a file's.
+    /// leaves to a partition that does not tell it, or of a table in memory or a Vortex file, whose
+    /// types may be none of a Parquet file's.
     pub fn unread(&self, column: u32) -> Option<Unread> {
         match self {
             Self::Parquet(objects) => {
@@ -143,7 +143,9 @@ impl<'a> TableFiles<'a> {
             #[cfg(feature = "native")]
             Self::Held(held) => held.unread(column).map(|ty| Unread::Held { ty: ty.into() }),
             #[cfg(feature = "vortex")]
-            Self::Vortex(_) => None,
+            Self::Vortex(vortex) => {
+                (vortex.unread(column)).map(|why| Unread::Vortex { why: why.into() })
+            }
         }
     }
 

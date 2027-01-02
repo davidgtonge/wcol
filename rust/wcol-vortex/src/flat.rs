@@ -127,10 +127,6 @@ impl<'a> Table<'a> {
         let vector = self.vector(n, 1)?;
         Ok(&vector.buf[vector.at..vector.at + vector.len])
     }
-
-    pub fn string(self, n: usize) -> WcolResult<&'a str> {
-        utf8(self.bytes(n)?)
-    }
 }
 
 impl<'a> Vector<'a> {

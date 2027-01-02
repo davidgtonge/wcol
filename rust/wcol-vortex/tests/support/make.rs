@@ -167,12 +167,15 @@ pub const FLAT: u16 = 1;
 pub const CHUNKED: u16 = 2;
 pub const DICTIONARY: u16 = 3;
 pub const ZONED: u16 = 4;
-const LAYOUTS: [&str; 5] = [
+/// One that is not read.
+pub const OTHER: u16 = 5;
+const LAYOUTS: [&str; 6] = [
     "vortex.struct",
     "vortex.flat",
     "vortex.chunked",
     "vortex.dict",
     "vortex.zoned",
+    "vortex.other",
 ];
 
 /// An array's node.
@@ -236,6 +239,12 @@ pub fn nullable_utf8() -> Fb {
 
 pub fn u8_type() -> Fb {
     number_type(0)
+}
+
+/// An extension type of the ID `id`, over numbers of eight bits.
+pub fn extension(id: &[u8]) -> Fb {
+    let of = Fb::Table(vec![(0, Fb::Bytes(id.to_vec())), (1, u8_type())]);
+    Fb::Table(vec![(0, Fb::U8(9)), (1, of)])
 }
 
 pub fn i8_type() -> Fb {

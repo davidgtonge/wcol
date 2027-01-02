@@ -7,7 +7,7 @@ mod support;
 
 use std::collections::{HashMap, HashSet};
 
-use support::{batches, filtered, footer, Run};
+use support::{batches, columns, filtered, footer, Run};
 use wcol_data::mask::{each_row, is_set};
 use wcol_data::{DictEntries, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -181,12 +181,12 @@ fn the_rows_lent_are_those_of_all_that_pass() {
 fn rows_of_every_encoding_are_decoded_alone() {
     for name in ["numbers", "strings", "fsst", "small"] {
         let file = fixture(name);
-        let columns = footer(&file, 1 << 16).expect("a footer").columns.len();
-        let all: Vec<usize> = (0..columns).collect();
+        let typed = columns(&file);
+        let all: Vec<usize> = (0..typed.len()).collect();
         let (whole, ..) = read(&file, &all, &Run::default());
         for at in all.iter().copied() {
             // A value of the column itself that few rows have, and so a test of any type.
-            let typed = &footer(&file, 1 << 16).expect("a footer").columns[at];
+            let typed = &typed[at];
             let held = whole.iter().skip(700).find_map(|row| row[at].clone());
             let (Some(held), true) = (held, typed.name != "text_binary" && typed.name != "binary")
             else {
@@ -403,7 +403,8 @@ fn zones_that_cannot_pass_are_not_decoded() {
         // With no room for a zone map the same rows come, all decoded.
         let (mut kept, mut decoded) = (Vec::new(), Vec::new());
         for memory_bytes in [256 << 20, 0] {
-            let alone = footer(&file, 1 << 16).expect("a footer").only(&[column]);
+            let whole = footer(&file, 1 << 16).expect("a footer");
+            let alone = whole.only(&[column]).expect("a column read");
             let text = ["text", "long", "cut", "binary"].contains(&ZONES[column]);
             let least = alone.least_bytes(1000, usize::MAX).expect("its bytes");
             let run = Run {
@@ -495,7 +496,7 @@ fn a_zone_whose_greatest_is_null_is_read() {
 #[test]
 fn a_damaged_zone_map_is_an_error_or_rows() {
     let mut file = fixture("zones");
-    let columns = footer(&file, 1 << 16).expect("a footer").columns;
+    let columns = columns(&file);
     for (predicate, _) in zone_cases() {
         let column = predicate.column().expect("of one column") as usize;
         let run = Run {
@@ -598,7 +599,7 @@ fn dictionaries_are_lent_once() {
 fn a_large_dictionary_is_not_lent() {
     for name in ["long", "strings", "zones"] {
         let file = fixture(name);
-        let columns = footer(&file, 1 << 16).expect("a footer").columns;
+        let columns = columns(&file);
         let text = |at: &usize| matches!(columns[*at].ty, Type::Utf8 | Type::Binary);
         for at in (0..columns.len()).filter(text) {
             for filter in [
@@ -710,7 +711,7 @@ fn a_code_past_its_dictionary_is_an_error() {
 #[test]
 fn what_a_filter_finds_of_a_dictionary_is_counted() {
     let file = &coded(&[0, 2])[0];
-    let segment = footer(file, 1 << 16).expect("a footer").columns[0].chunks[0].segment;
+    let segment = columns(file)[0].chunks[0].segment;
     let reads = |tests: usize, spare: usize| {
         let run = Run {
             batch_rows: 2,

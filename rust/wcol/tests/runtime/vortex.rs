@@ -252,6 +252,35 @@ fn what_is_not_read_is_refused_by_name() {
     assert!(why.to_string().contains(message), "{why}");
 }
 
+/// A file opens whatever its columns are: one of a type that is not read is refused where a query
+/// uses it, by its name.
+#[test]
+fn a_column_of_a_type_not_read_is_refused_where_it_is_used() {
+    for sql in [
+        "SELECT COUNT(*) FROM t",
+        "SELECT word, COUNT(*), SUM(id) FROM t GROUP BY word ORDER BY word",
+        "SELECT id FROM t WHERE word = 'two' ORDER BY id DESC LIMIT 5",
+    ] {
+        assert_same("mixed", sql, &untyped(2));
+    }
+    for (sql, column, ty) in [
+        ("SELECT * FROM t", "tags", "the list type"),
+        ("SELECT id, place FROM t", "place", "the struct type"),
+        (
+            "SELECT COUNT(big) FROM t",
+            "big",
+            "unsigned 64-bit integers",
+        ),
+        ("SELECT id FROM t WHERE half > 1", "half", "16-bit floats"),
+        ("SELECT SUM(wide) FROM t", "wide", "the decimal type"),
+    ] {
+        let why = table_answer(&fixture("mixed.vortex"), sql, &untyped(1)).unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Refused, "{sql}: {why}");
+        let message = format!("column {column}: Vortex: a column of {ty} is not read");
+        assert!(why.to_string().ends_with(&message), "{sql}: {why}");
+    }
+}
+
 /// A budget that a column's segment does not fit says so, and which column's.
 #[test]
 fn a_budget_too_small_names_the_column_that_needs_more() {

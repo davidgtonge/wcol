@@ -10,8 +10,8 @@
 //!
 //! [`Config::memory_bytes`] bounds the segments held, the dictionaries decoded, the batch and
 //! the text on the way to it. Not counted: the numbers a decoder holds on its way (run ends,
-//! offsets, patches, the parts of a time), which are eight bytes for each row of the batch, or entry of a dictionary,
-//! and each level of an array; and what a vector holds past its length.
+//! offsets, patches, the parts of a time), which are eight bytes for each row of the batch, or
+//! entry of a dictionary, and each level of an array; and what a vector holds past its length.
 
 use std::mem;
 use std::ops::Range;

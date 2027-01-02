@@ -159,8 +159,10 @@ fn scan_program(
             program.batch_rows = csv::batch_rows(input.columns.len(), batch_rows);
             Ok(ScannerSettings::default())
         }
-        #[cfg(any(feature = "native", feature = "vortex"))]
-        _ => Ok(ScannerSettings::default()),
+        #[cfg(feature = "native")]
+        ScanInput::Held(_) => Ok(ScannerSettings::default()),
+        #[cfg(feature = "vortex")]
+        ScanInput::Vortex(_) => Ok(ScannerSettings::default()),
     };
     // The planner sized the scan from footers it checked: what is left is what the scanner
     // cannot scan.

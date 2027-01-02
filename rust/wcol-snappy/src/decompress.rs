@@ -196,13 +196,13 @@ fn elements(
                 (rest, pos) = numbers(rest, pos, out);
             }
             let near = rest.len().min(stretch + SLOP);
-            if let Some((&tag, after)) = rest[..near].split_first() {
-                let (left, end) = quick(usize::from(tag), after, pos, out);
+            if near > SLOP {
+                let (left, end) = quick(usize::from(rest[0]), &rest[1..near], pos, out);
                 (rest, pos) = (&rest[near - left..], end);
-            }
-            // Where the stretch ended within a number, the next round finds the one after it.
-            if !is_apart(rest) {
-                (rest, pos) = numbers(rest, pos, out);
+                // Where the stretch ended within a number, the next round finds the one after it.
+                if !is_apart(rest) {
+                    (rest, pos) = numbers(rest, pos, out);
+                }
             }
             stretch = match before - rest.len() > stretch + SLOP {
                 true => SHORT,
@@ -222,7 +222,11 @@ fn elements(
         match element(tag, value, pos, out)? {
             Element::Literal(len) => {
                 let n = len.min(rest.len());
-                out[pos..pos + n].copy_from_slice(&rest[..n]);
+                // A short one as 16 bytes where it can, as its own length would be a call.
+                match (n, rest.first_chunk(), out[pos..].first_chunk_mut::<PIECE>()) {
+                    (..=PIECE, Some(bytes), Some(room)) => *room = *bytes,
+                    _ => out[pos..pos + n].copy_from_slice(&rest[..n]),
+                }
                 (pos, rest) = (pos + n, &rest[n..]);
                 if n < len {
                     break Stage::Literal { left: len - n };
@@ -259,8 +263,14 @@ fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (us
     // place comes from this tag alone, not the table, and `rest` starts past the tag, so that
     // the place is an offset to load from, with no sum to wait for. The next tag is read before
     // the element moves, so that a branch mispredicted there does not hold it up.
+    //
+    // `last` is the last place with room, so that one comparison with it is the only check of `pos`
+    // (`pos + SLOP` could overflow, which would take more).
+    let Some(last) = out.len().checked_sub(SLOP) else {
+        return (rest.len() + 1, pos);
+    };
     while let Some(next) = rest.first_chunk::<SLOP>() {
-        if out[pos..].len() < SLOP {
+        if pos > last {
             break;
         }
         let form = FAST[tag] as usize;
@@ -270,14 +280,16 @@ fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (us
         let literal = tag & 3 == 0;
         let skip = select_unpredictable(literal, (tag >> 2) + 1, tag & 3);
         let next_tag = usize::from(next[skip]);
-        if offset >= len && offset <= pos {
-            let from = pos - offset;
+        // At `pos` or past it if the offset is 0 or reaches before the output's start.
+        let from = pos.wrapping_sub(offset);
+        if from >= pos {
+            break;
+        }
+        if offset >= len {
             piece(out, pos, literal, next, from);
             if len > 32 {
                 piece(out, pos + 32, literal, &next[32..], from + 32);
             }
-        } else if literal || offset == 0 || offset > pos {
-            break;
         } else {
             copy_back(out, pos, offset, len);
         }
@@ -295,34 +307,56 @@ fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (us
 /// the literal's tag holds the copy's too; and it writes them as one word, which is what the
 /// next number like it reads. But it finds each number by a branch, which strings would
 /// mispredict, so it is only tried between stretches of [`quick`].
+///
+/// A number that is a copy alone, as one seen shortly before is, costs a mispredicted branch here,
+/// but several if the run ends at it. So it is taken if the last was [`APART`] bytes ago or more;
+/// where they are closer, [`quick`] is faster.
 // Out of line, as `quick`.
 #[inline(never)]
 fn numbers<'a>(mut rest: &'a [u8], mut pos: usize, out: &mut [u8]) -> (&'a [u8], usize) {
-    while let (Some(&head), true) = (rest.first_chunk::<8>(), out.len() - pos >= 8) {
+    let mut last_alone = pos;
+    while let Some(&head) = rest.first_chunk::<8>() {
+        // No output is longer, and the compiler then sees that no sum below overflows, so that this
+        // is the one check of `pos`.
+        pos &= u32::MAX as usize;
+        if pos + 8 > out.len() {
+            break;
+        }
         let word = u64::from_le_bytes(head);
-        let tag = (word & 0xff) as usize;
-        // Past the literal: its tag is four times its length less one, so twice it is that in
-        // bits. The shift takes only the low 6 bits of `word` doubled, which saves masking it.
-        let after = (word >> 16).wrapping_shr((word as u32) << 1);
+        let tag = (word & 0xff) as u32;
+        let (literal, past_tags, after) = if tag & 0xf3 == 0 {
+            // Past the literal: its tag is four times its length less one, so twice it is that in
+            // bits. The shift takes only the low 6 bits of `word` doubled, which saves masking it.
+            let after = (word >> 16).wrapping_shr((word as u32) << 1);
+            ((tag >> 2) + 1, (tag >> 2) as usize + 3, after)
+        } else if pos - last_alone >= APART {
+            last_alone = pos;
+            (0, 1, word)
+        } else {
+            break;
+        };
         let copy = (after & 0xff) as usize;
-        let form = usize::from(TAGS[copy]);
+        let form = u32::from(TAGS[copy]);
         // 0 if it is not a copy, or is a four-byte one.
-        let offset = form & 0x700 | (after >> 8) as usize & MASKS[copy & 3] as usize;
-        let len = (tag >> 2) + 1 + (form & 0xff);
-        if tag & 0xf3 != 0 || len > 8 || !(8..=pos).contains(&offset) {
+        let offset = (form & 0x700 | (after >> 8) as u32 & MASKS[copy & 3]) as usize;
+        let len = literal + (form & 0xff);
+        if len > 8 || offset < 8 || offset > pos {
             break;
         }
         let Some(&earlier) = out[pos - offset..].first_chunk::<8>() else {
             break;
         };
-        let low = u64::MAX >> (56 - 2 * tag);
-        let number = word >> 8 & low | u64::from_le_bytes(earlier) & !low;
+        let high = u64::MAX << (8 * literal);
+        let number = word >> 8 & !high | u64::from_le_bytes(earlier) & high;
         out[pos..][..8].copy_from_slice(&number.to_le_bytes());
         // Two offsets, as the first is known sooner.
-        (rest, pos) = (&rest[(tag >> 2) + 3..][copy & 3..], pos + len);
+        (rest, pos) = (&rest[past_tags..][copy & 3..], pos + len as usize);
     }
     (rest, pos)
 }
+
+/// Bytes of output from one number of a run that is a copy alone to the next, at least.
+const APART: usize = 64;
 
 /// How much of the input [`quick`] takes before [`numbers`] is tried again: little after a run of
 /// numbers, which a few other elements may only interrupt, and twice as much after each try that
@@ -450,9 +484,9 @@ const PIECE: usize = 16;
 #[inline(always)]
 fn piece(out: &mut [u8], to: usize, literal: bool, input: &[u8], from: usize) {
     let input: &[u8; 32] = input[..32].try_into().unwrap();
-    let earlier: &[u8; 32] = out[from..][..32].try_into().unwrap();
+    let earlier: &[u8; 32] = out[from..from + 32].try_into().unwrap();
     let bytes = *select_unpredictable(literal, input, earlier);
-    out[to..][..32].copy_from_slice(&bytes);
+    out[to..to + 32].copy_from_slice(&bytes);
 }
 
 /// Copy `len` bytes, at most 64, from `offset` back in `out` to `pos`, `offset` less than
@@ -478,10 +512,9 @@ fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
 /// nothing it has just written.
 #[inline(always)]
 fn repeat<const N: usize>(out: &mut [u8], pos: usize) {
-    let (before, after) = out.split_at_mut(pos);
-    if let Some(value) = before.last_chunk::<N>() {
-        for bytes in after[..64].chunks_exact_mut(N) {
-            bytes.copy_from_slice(value);
+    if let Some(&value) = out[..pos].last_chunk::<N>() {
+        for bytes in out[pos..pos + 64].chunks_exact_mut(N) {
+            bytes.copy_from_slice(&value);
         }
     }
 }
@@ -514,12 +547,15 @@ fn expand(out: &mut [u8], pos: usize, from: usize, len: usize) {
     forward::<8>(out, to, from, end.saturating_sub(to));
 }
 
-/// `copy_back` exactly, near the output's end: one byte is a fill, and longer patterns are
-/// copied a whole period at a time, each from the same source.
+/// `copy_back` near the output's end, in `out` from `pos` on: a short one as 16 bytes where there
+/// are as many, since its own length would be a call; else exactly. One byte is a fill, and longer
+/// patterns are copied a whole period at a time, each from the same source.
 #[inline(never)]
 fn copy_back_exact(out: &mut [u8], pos: usize, offset: usize, len: usize) {
     let from = pos - offset;
-    if offset >= len {
+    if offset >= PIECE / 2 && len <= PIECE && out.len() - pos >= PIECE {
+        forward::<{ PIECE / 2 }>(out, pos, from, PIECE);
+    } else if offset >= len {
         out.copy_within(from..from + len, pos);
     } else if offset == 1 {
         let byte = out[from];

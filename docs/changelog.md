@@ -45,12 +45,12 @@ What each release changed for the people who use it. [The releases](https://gith
 
 - **[`wcol-snappy`](https://crates.io/crates/wcol-snappy)** is new: Snappy in safe Rust, with no dependencies. [How it works](https://wcol.dev/how-it-works/snappy/) ([#986](https://github.com/davidgtonge/wcol/pull/986), [#1000](https://github.com/davidgtonge/wcol/pull/1000))
 - **`wcol-datafusion`.** Several queries at once share the session's memory. Before, two could leave the others none, and those failed. More of the queries for the first few groups are now left to DataFusion, where WCOL would have sorted every group. Joins are planned as they are without WCOL. [How to use it](datafusion.md) ([#934](https://github.com/davidgtonge/wcol/pull/934))
-- **Delta Lake, as a first version.** With the feature `delta`, which is off by default, a Delta table in a folder on your machine takes the place of a file. Partitions, checkpoints and deleted rows are read. Tables with timestamps of the old `INT96` kind, which many that Spark wrote have, are refused. ([#936](https://github.com/davidgtonge/wcol/pull/936), [#1003](https://github.com/davidgtonge/wcol/pull/1003), [#1007](https://github.com/davidgtonge/wcol/pull/1007))
+- **Delta Lake, as a first version.** With the feature `delta`, which is off by default, a Delta table in a folder on your machine takes the place of a file. Partitions and checkpoints are read, and the rows that the table has deleted are left out. Tables with timestamps of the old `INT96` kind, which many that Spark wrote have, are refused. ([#936](https://github.com/davidgtonge/wcol/pull/936), [#1003](https://github.com/davidgtonge/wcol/pull/1003), [#1007](https://github.com/davidgtonge/wcol/pull/1007))
 
 ### Before you upgrade
 
 - **An alias given twice,** as above, may now keep other rows, or be refused where the last of the two has a type that the clause can't take.
-- **Products and sums past 32 bits in a join.** `MAX(d.id * 1000000)`, where `id` is a 32-bit column, fails if a result does not fit in 32 bits, as it does in a query of one table and in DuckDB. ([#937](https://github.com/davidgtonge/wcol/pull/937))
+- **Products and sums past 32 bits in a join** may now fail, as they do in a query of one table and in DuckDB. v0.3.0 answers `SELECT MAX(d.id * 1000000) FROM f JOIN d ON f.fk = d.id` where `d.id` is a 32-bit column that holds 5,000, and this version says that it overflows. Write `CAST(d.id AS BIGINT) * 1000000`. ([#937](https://github.com/davidgtonge/wcol/pull/937))
 - **Cloudflare.** Deploy both Workers together.
 - **Rust programs.** Ask for `0.4.0`. The crates ask for exactly each other's version, so move them together.
 

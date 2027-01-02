@@ -12,6 +12,7 @@ use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
+use wcol_exec::tasks::join::JoinProgram;
 use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::spill::{GrowPlan, HostAnswer, HostOp, RunOutcome};
@@ -137,14 +138,18 @@ pub(super) struct Unopened<W> {
 /// What a task's session opens by.
 pub(super) enum Program {
     Encoded(Vec<u8>),
-    /// A scan's as planned, which shares the sets its filter tests for with the other scans'.
+    /// A scan's as planned, which shares the sets its filter tests for, and the tables it looks rows
+    /// up in, with the other scans'.
     Scan(Box<ScanProgram>),
+    /// A join's as planned, which shares such tables too.
+    Join(Box<JoinProgram>),
 }
 
 impl Program {
     pub(super) fn of(program: &TaskProgram) -> Self {
         match program {
             TaskProgram::Scan(scan) => Self::Scan(Box::new(scan.clone())),
+            TaskProgram::Join(join) => Self::Join(Box::new(join.clone())),
             program => Self::Encoded(program.encode()),
         }
     }
@@ -154,6 +159,7 @@ impl Program {
         match self {
             Self::Encoded(program) => program.capacity(),
             Self::Scan(program) => size_of::<ScanProgram>() + program.heap_bytes(),
+            Self::Join(program) => size_of::<JoinProgram>() + program.heap_bytes(),
         }
     }
 }
@@ -180,6 +186,9 @@ impl<W> Unopened<W> {
                 match &self.program {
                     Program::Scan(program) => {
                         StreamPoolSession::open_scan(program, ports, self.table.clone())
+                    }
+                    Program::Join(program) => {
+                        StreamPoolSession::open_join(program, ports, run_parts)
                     }
                     Program::Encoded(program) => {
                         StreamPoolSession::open_graph(program, ports, budget_share, run_parts)

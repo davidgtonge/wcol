@@ -87,9 +87,10 @@ On 2026-12-23 the default's gzipped budget was raised to 655,000, with the user'
 measured 646,400 on CI, before scans that stop at a `LIMIT` and grow their page room.
 
 Later that day ZSTD pages went into every build, so the default took the budget of its ZSTD build,
-1,912,000 / 690,000, and the gzip build 1,958,000 / 719,000. The budgets are now
-1,960,000 / 740,000 and 2,006,000 / 769,000, with the user's approval. The coordinator, which runs the scan
-of a job of one, has ZSTD too. Built with nightly-2026-05-01, not the pinned toolchain:
+1,912,000 / 690,000, and the gzip build 1,958,000 / 719,000. They were then raised to
+1,960,000 / 740,000 and 2,006,000 / 769,000. On 2027-01-02 the gzipped ones became 750,000 and
+779,000, for joins that look a small table up in the scan. The user approved each raise. The
+coordinator, which runs the scan of a job of one, has ZSTD too. Built with nightly-2026-05-01, not the pinned toolchain:
 
 | Build | Without ZSTD | With ZSTD |
 |---|---:|---:|

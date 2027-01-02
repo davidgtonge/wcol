@@ -6,9 +6,11 @@ mod temp;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use temp::TempPath;
+use wcol::export::Target;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::{OwnedColumn, OwnedWcolBatch};
@@ -21,28 +23,62 @@ const KEYS: i64 = 160_000;
 const BATCH: usize = 8_192;
 const THREADS: usize = 2;
 
-/// `key` and a value of each row.
-type Rows = Vec<(Option<i64>, i64)>;
+/// `key` and a value.
+type Row = (Option<i64>, i64);
+type Rows = Vec<Row>;
 
-fn write(path: &Path, rows: &Rows) {
-    let column = |name: &str, optional| ParquetSinkColumn {
+/// `rows` as a file, of each value `v` too `t`, whether it is odd, `f`, a tenth of it as `tenths`,
+/// `i`, it as an INT32, and `n`, it as a text, or one that is no number where the key is below 0.
+fn write(path: &Path, rows: &Rows, tenths: PhysicalType) {
+    let column = |name: &str, optional, physical, logical| ParquetSinkColumn {
         name: name.into(),
         optional,
-        physical: PhysicalType::Int64,
+        physical,
         type_length: 0,
-        logical: Logical::None,
+        logical,
         field_id: None,
     };
-    let schema = vec![column("k", true), column("v", false)];
+    let schema = vec![
+        column("k", true, PhysicalType::Int64, Logical::None),
+        column("v", false, PhysicalType::Int64, Logical::None),
+        column("t", false, PhysicalType::ByteArray, Logical::String),
+        column("f", false, tenths, Logical::None),
+        column("i", false, PhysicalType::Int32, Logical::None),
+        column("n", false, PhysicalType::ByteArray, Logical::String),
+    ];
     let mut encode = ParquetEncode::open_typed(schema, ParquetEncodeConfig::default()).unwrap();
     let mut file = Vec::new();
     for rows in rows.chunks(BATCH) {
         let keys = rows.iter().map(|(key, _)| key.unwrap_or(0)).collect();
         let present = rows.iter().map(|(key, _)| u8::from(key.is_some()));
         let values = rows.iter().map(|(_, value)| *value).collect();
+        let text = |id, of: &dyn Fn(&Row) -> String| {
+            let (mut ends, mut bytes) = (vec![0], String::new());
+            for row in rows {
+                bytes += &of(row);
+                ends.push(bytes.len() as u32);
+            }
+            OwnedColumn::utf8(id, ends, bytes.into(), vec![1; rows.len()])
+        };
+        let tenth = rows
+            .iter()
+            .map(|(_, value)| f64::from(*value as f32 / 10.0));
         let columns = vec![
             OwnedColumn::i64(0, keys, present.collect()),
             OwnedColumn::i64(1, values, vec![1; rows.len()]),
+            text(2, &|(_, value)| {
+                ["even", "odd"][(value & 1) as usize].into()
+            }),
+            OwnedColumn::f64(3, tenth.collect(), vec![1; rows.len()]),
+            OwnedColumn::i64(
+                4,
+                rows.iter().map(|(_, value)| *value).collect(),
+                vec![1; rows.len()],
+            ),
+            text(5, &|(key, value)| match key.is_some_and(|key| key < 0) {
+                true => "none".into(),
+                false => value.to_string(),
+            }),
         ];
         encode
             .push_rows(&OwnedWcolBatch::of_columns(columns).unwrap())
@@ -64,6 +100,25 @@ fn tables(least: i64, step: i64, repeated: bool) -> (Rows, Rows) {
     (big.collect(), small.chain(again).collect())
 }
 
+/// Files of a big table's rows and a small one's, whose tenths are FLOATs, and the two as a query's.
+fn files(name: &str, (big, small): &(Rows, Rows)) -> ([TempPath; 2], Arc<Tables>) {
+    let paths = ["big", "small"].map(|table| TempPath::new(&format!("{name}-{table}.parquet")));
+    write(&paths[0], big, PhysicalType::Double);
+    write(&paths[1], small, PhysicalType::Float);
+    let named = |at: usize, table| Table::new(table, vec![paths[at].to_path_buf()]);
+    let tables = Tables::open(vec![named(0, "big"), named(1, "small")]).unwrap();
+    (paths, Arc::new(tables))
+}
+
+/// The rows of `sql`'s answer, in `memory`.
+fn answer(tables: &Arc<Tables>, sql: &str, memory: u64) -> serde_json::Value {
+    let limits = Limits::new(THREADS as u32, memory);
+    let query = Query::new(Arc::clone(tables), sql, limits);
+    let ran = query.json(0, Executor::Threads(Threads::new(THREADS)));
+    let ran = ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
+    serde_json::from_str::<serde_json::Value>(&ran.json).unwrap()["rows"].take()
+}
+
 /// `SELECT COUNT(*), SUM(big.v)` over `big` joined as `sql` says to the rows of `small` whose `v` is
 /// less than `less`: how the join takes the number of matches a row has.
 struct Case {
@@ -79,10 +134,16 @@ struct Side {
     has_null: bool,
 }
 
-const CASES: [Case; 7] = [
+const CASES: [Case; 10] = [
     Case {
         name: "INNER",
         from: "big JOIN small ON big.k = small.k WHERE small.v < {}",
+        times: |_, matches, _| matches,
+    },
+    // Without a NULL key, and where none is repeated, a scan of `big` may look each row's up.
+    Case {
+        name: "INNER, of its keys",
+        from: "big JOIN small ON big.k = small.k WHERE small.v < {} AND small.k IS NOT NULL",
         times: |_, matches, _| matches,
     },
     Case {
@@ -118,6 +179,17 @@ const CASES: [Case; 7] = [
             u64::from(side.is_empty || matches == 0 && known)
         },
     },
+    // Of no row, as only reading them tells: no key is in that, one that is NULL too.
+    Case {
+        name: "NOT IN, of none",
+        from: "big WHERE big.k NOT IN (SELECT small.k FROM small WHERE small.v < {} AND v + 1 < 1)",
+        times: |_, _, _| 1,
+    },
+    Case {
+        name: "IN, of none, known",
+        from: "big WHERE (big.k IN (SELECT k FROM small WHERE v < {} AND v + 1 < 1)) IS NOT NULL",
+        times: |_, _, _| 1,
+    },
 ];
 
 /// Of keys below 0 and above, at either end of 64 bits, near each other and far apart, of a small
@@ -143,15 +215,11 @@ fn a_filtered_sides_keys_drop_no_row_that_a_join_keeps() {
 /// Every one of [`CASES`] over the files numbered `at`, of [`tables`] of `least`, `step` and
 /// `repeated`.
 fn answers_are_the_joins(at: usize, least: i64, step: i64, repeated: bool) {
-    let (big, small) = tables(least, step, repeated);
-    let [big_path, small_path] =
-        ["big", "small"].map(|name| TempPath::new(&format!("joined-{at}-{name}.parquet")));
-    write(&big_path, &big);
-    write(&small_path, &small);
-    let named = |name, path: &TempPath| Table::new(name, vec![path.to_path_buf()]);
-    let tables = vec![named("big", &big_path), named("small", &small_path)];
-    let tables = Arc::new(Tables::open(tables).unwrap());
-    for less in [5, 1, 0] {
+    let rows = tables(least, step, repeated);
+    let (_paths, tables) = files(&format!("joined-{at}"), &rows);
+    let (big, small) = rows;
+    // The rows without a key have a 7.
+    for less in [8, 5, 1, 0] {
         let mut matches = BTreeMap::<i64, u64>::new();
         let kept = || small.iter().filter(|(_, value)| *value < less);
         for key in kept().filter_map(|(key, _)| *key) {
@@ -178,6 +246,11 @@ fn answers_are_the_joins(at: usize, least: i64, step: i64, repeated: bool) {
                     Limits::new(THREADS as u32, memory),
                 );
                 let ran = query.json(0, Executor::Threads(Threads::new(THREADS)));
+                // No row is kept, which a query of its own can say sooner.
+                if case.name == "NOT IN" && side.has_null {
+                    assert!(ran.is_err(), "{sql}");
+                    continue;
+                }
                 let ran = ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
                 let answer: serde_json::Value = serde_json::from_str(&ran.json).unwrap();
                 let case = (case.name, least, step, less, memory);
@@ -185,4 +258,169 @@ fn answers_are_the_joins(at: usize, least: i64, step: i64, repeated: bool) {
             }
         }
     }
+}
+
+/// What a query asks of a side of its join that is looked up, or grouped first, is as its file types
+/// it, and fails on no row that the join drops: as it asks the same of the values those are made of.
+#[test]
+fn what_is_asked_of_a_joined_side_is_asked_of_its_rows() {
+    // Each of the big table's keys comes ten times, and one key of each table is in no other.
+    let key = |row: i64, of: i64| Some(row * 7_919 % of * 2);
+    let big = (0..BIG_ROWS).map(|row| (key(row, KEYS / 4), row % 1_000));
+    let small = (0..KEYS).map(|row| (key(row, KEYS), row % 10));
+    let rows = (
+        big.chain([(Some(-5), 1)]).collect(),
+        small.chain([(Some(-7), 1)]).collect(),
+    );
+    let (_paths, tables) = files("asked", &rows);
+    let all = "COUNT(*), SUM(big.v) FROM big JOIN small ON big.k = small.k WHERE small.v < 9";
+    let by_group = "FROM small JOIN big ON small.k = big.k GROUP BY small.v ORDER BY small.v";
+    for (asked, same) in [
+        // 0.3 is the FLOAT nearest it, beside a FLOAT.
+        (
+            format!("{all} AND (small.f = 0.3 OR big.v = 1)"),
+            format!("{all} AND (small.v = 3 OR big.v = 1)"),
+        ),
+        (
+            format!("SUM(CASE WHEN small.f > 0.1 THEN 1 ELSE 0 END), {all}"),
+            format!("SUM(CASE WHEN small.v > 1 THEN 1 ELSE 0 END), {all}"),
+        ),
+        // The key that no other table has is of a row whose text is no number.
+        (
+            format!("{all} AND CAST(small.n AS BIGINT) < 5"),
+            format!("{all} AND small.v < 5"),
+        ),
+        (
+            format!("small.v, SUM(CAST(big.n AS BIGINT)) {by_group}"),
+            format!("small.v, SUM(big.v) {by_group}"),
+        ),
+        (
+            "small.v, COUNT(*) AS found FROM big JOIN small ON big.k = small.k GROUP BY small.v \
+             HAVING found > 1 ORDER BY found + 1, small.v"
+                .into(),
+            "small.v, COUNT(*) AS found FROM big JOIN small ON big.k = small.k GROUP BY small.v \
+             HAVING COUNT(*) > 1 ORDER BY COUNT(*) + 1, small.v"
+                .into(),
+        ),
+    ] {
+        let [asked, same] = [asked, same].map(|sql| format!("SELECT {sql}"));
+        for memory in [1 << 30, 48 << 20] {
+            let [asked_of, same_of] = [&asked, &same].map(|sql| answer(&tables, sql, memory));
+            assert_eq!(asked_of, same_of, "{asked}, {memory} bytes");
+        }
+    }
+}
+
+/// What a query writes of a side that is looked up has the types that its own file has.
+#[test]
+fn a_looked_up_column_keeps_its_type() {
+    let (_paths, tables) = files("typed", &tables(1, 2, false));
+    let sql = "SELECT big.v, small.f, small.i, small.t, small.v AS w \
+               FROM big JOIN small ON big.k = small.k WHERE small.v < 5 AND small.k IS NOT NULL";
+    let (limits, threads) = (Limits::new(THREADS as u32, 1 << 30), Threads::new(THREADS));
+    let written = TempPath::new("typed-written.parquet");
+    let target = Target::File(written.to_path_buf());
+    let exported = Query::new(Arc::clone(&tables), sql, limits).export(
+        target,
+        None,
+        threads,
+        &AtomicBool::new(false),
+    );
+    assert!(exported.unwrap().written.rows > 0);
+    let written = Tables::open(vec![Table::new("t", vec![written.to_path_buf()])]).unwrap();
+    // Planned alone, neither has a step that looks anything up.
+    let columns = |tables, sql: &str| {
+        let planned = Query::new(tables, sql, limits).planned(threads);
+        planned.unwrap().columns().unwrap().to_vec()
+    };
+    assert_eq!(
+        columns(Arc::new(written), "SELECT * FROM t"),
+        columns(tables, sql)
+    );
+}
+
+/// A side of which no row is kept has columns of its own types still, for the query to ask of them
+/// what it would of any row's.
+#[test]
+fn a_side_of_no_rows_has_columns_of_their_own_types() {
+    let (_paths, tables) = files("unkept", &tables(1, 1, false));
+    let sql = "SELECT COUNT(*), SUM(CASE WHEN small.t = 'even' THEN 1 ELSE 0 END), MAX(small.t) \
+               FROM big JOIN small ON big.k = small.k WHERE small.v < 0";
+    let found = answer(&tables, sql, 1 << 30);
+    assert_eq!(found, serde_json::json!([[0, null, null]]));
+}
+
+/// Each of `big`'s keys comes eight times, so a grouped join's rows are grouped by it first
+/// (`plan/sql_parser/group_first.rs`): as many of `small`'s rows as have a key meet its group, and
+/// the rows of no key, or of one that the other side lacks, none.
+#[test]
+fn groups_made_before_a_join_add_up_to_those_of_its_rows() {
+    const BIG_KEYS: i64 = KEYS / 4;
+    let value = |row: i64| (row * 31 % 2_001) - 1_000;
+    let key = |row: i64, of: i64| (row % 50 != 7).then_some(row * 7_919 % of);
+    let big: Rows = (0..BIG_ROWS)
+        .map(|row| (key(row, BIG_KEYS), value(row)))
+        .collect();
+    // From the middle of `big`'s keys on, and some of them twice.
+    let least = BIG_KEYS / 2;
+    let small = (0..KEYS)
+        .chain(0..1_000)
+        .map(|row| (key(row, KEYS).map(|key| key + least), row % 10));
+    let rows = (big, small.collect());
+    let (_paths, tables) = files("grouped", &rows);
+    let (big, small) = rows;
+
+    let mut of_key = BTreeMap::<i64, Vec<i64>>::new();
+    for (key, value) in &big {
+        of_key.entry(key.unwrap_or(-1)).or_default().push(*value);
+    }
+    for join in ["JOIN", "LEFT JOIN"] {
+        let mut groups = BTreeMap::<i64, Vec<i64>>::new();
+        for (key, group) in &small {
+            let found = key.and_then(|key| of_key.get(&key));
+            if found.is_some() || join == "LEFT JOIN" {
+                let values = &mut groups.entry(*group).or_default();
+                values.extend(found.into_iter().flatten());
+            }
+        }
+        let rows = groups.iter().map(|(group, values)| {
+            serde_json::json!([
+                group,
+                values.len(),
+                values.iter().sum::<i64>(),
+                values.iter().min(),
+                values.iter().max(),
+            ])
+        });
+        let expected = serde_json::Value::Array(rows.collect());
+        let sql = format!(
+            "SELECT small.v, COUNT(big.v), SUM(big.v), MIN(big.v), MAX(big.v) \
+             FROM small {join} big ON small.k = big.k GROUP BY small.v ORDER BY small.v"
+        );
+        let answers = |sql: &str, expected: &serde_json::Value| {
+            for memory in [1 << 30, 48 << 20] {
+                let found = answer(&tables, sql, memory);
+                assert_eq!(found, *expected, "{sql}, {memory} bytes");
+            }
+        };
+        answers(&sql, &expected);
+
+        // A part of all the rows, which the groups add up to (`plan/sql_parser/groups_once.rs`).
+        let all: usize = groups.values().map(Vec::len).sum();
+        let many = groups.iter().filter(|(_, values)| values.len() * 10 > all);
+        let many = many.map(|(group, values)| serde_json::json!([group, values.len()]));
+        let from = format!("FROM small {join} big ON small.k = big.k");
+        let sql = format!(
+            "SELECT small.v, COUNT(big.v) AS n {from} GROUP BY small.v \
+             HAVING COUNT(big.v) * 10 > (SELECT COUNT(big.v) {from}) ORDER BY small.v"
+        );
+        answers(&sql, &many.collect());
+    }
+
+    // No row passes the ON's test of the left side alone, so each is padded, and finds no group.
+    let sql = "SELECT small.v, COUNT(big.v) FROM small JOIN small AS twin ON small.k = twin.k \
+               LEFT JOIN big ON small.k = big.k AND small.k = twin.v \
+               GROUP BY small.v ORDER BY small.v";
+    let none: Vec<_> = (0..10).map(|group| [group, 0]).collect();
+    assert_eq!(answer(&tables, sql, 1 << 30), serde_json::json!(none));
 }

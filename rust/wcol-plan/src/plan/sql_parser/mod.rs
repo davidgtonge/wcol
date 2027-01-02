@@ -23,6 +23,7 @@ mod functions;
 mod fuse;
 mod group_first;
 mod grouping_sets;
+mod groups_once;
 mod implied;
 mod in_schema;
 mod inline;

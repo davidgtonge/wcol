@@ -159,6 +159,17 @@ pub(super) fn group_first<'a>(
     Some(joined)
 }
 
+/// The `func` of all the rows of some groups, from `of_each`, that of each group's: `None` where
+/// that does not tell it.
+pub(super) fn added_up<'a>(func: AggFn, of_each: Expr<'a>) -> Option<Expr<'a>> {
+    Some(match func {
+        // A sum of integers is of a wider type than a count.
+        AggFn::Count => Expr::cast(Expr::aggregate(AggFn::Sum, of_each), "BIGINT"),
+        AggFn::Sum | AggFn::Min | AggFn::Max => Expr::aggregate(func, of_each),
+        _ => return None,
+    })
+}
+
 /// Whether `expr` reads a column of `tables` other than for an aggregate.
 fn reads_beside_aggregates(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
     match expr {
@@ -211,21 +222,15 @@ impl<'a> Made<'a> {
         if !is_of_rows || !reads_only(arg, &self.of) {
             return None;
         }
-        let over = match func {
-            AggFn::Sum | AggFn::Count => AggFn::Sum,
-            AggFn::Min => AggFn::Min,
-            AggFn::Max => AggFn::Max,
-            _ => return None,
-        };
         let column = self.column(aggregate.clone());
-        Some(match (func, self.pads) {
-            (AggFn::Count, true) => {
-                let counted = Expr::call("coalesce", [column, Expr::Int(0)]);
-                Expr::cast(Expr::aggregate(over, counted), "BIGINT")
-            }
-            (AggFn::Count, false) => Expr::cast(Expr::aggregate(over, column), "BIGINT"),
-            _ => Expr::aggregate(over, column),
-        })
+        let counts = self.pads && matches!(func, AggFn::Count);
+        added_up(
+            *func,
+            match counts {
+                true => Expr::call("coalesce", [column, Expr::Int(0)]),
+                false => column,
+            },
+        )
     }
 
     /// The groups' column that is `expr`.

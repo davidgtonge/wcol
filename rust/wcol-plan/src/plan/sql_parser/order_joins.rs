@@ -9,6 +9,7 @@
 
 use super::fuse::{conjunction, conjuncts};
 use super::group_first::{as_inner, group_first};
+use super::groups_once::groups_once;
 use super::implied::{implied, GROUPED, JOINED};
 use super::inline::grouped;
 use super::keys_within;
@@ -71,6 +72,13 @@ pub(super) fn order_joins<'a>(
 /// [`order_joins`] of `query`: the rows it is estimated to have.
 fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
     let mut scope = scope.clone();
+    let makes_steps = scope.graph_rows.is_some();
+    if let Some(once) = makes_steps
+        .then(|| groups_once(query, scope.names))
+        .flatten()
+    {
+        *query = once;
+    }
     for cte in &mut query.from.with {
         let rows = order(&mut cte.query, &scope);
         scope.known.push(Known {

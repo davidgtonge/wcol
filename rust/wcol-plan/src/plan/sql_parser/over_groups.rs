@@ -189,7 +189,7 @@ impl<'q, 'a> Groups<'q, 'a> {
     /// `expr` as the row query computes it: each key and aggregate in it a column of the
     /// groups, read by name. `None` where it reads another column, or a name that may be an
     /// alias's or a column's, which only the table says.
-    fn read(&mut self, expr: &mut Expr<'a>) -> Option<()> {
+    pub(super) fn read(&mut self, expr: &mut Expr<'a>) -> Option<()> {
         if matches!(expr, Expr::Ident(name) if self.hidden(*name, expr)) {
             return None;
         }

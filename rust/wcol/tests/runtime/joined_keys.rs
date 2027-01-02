@@ -251,13 +251,27 @@ fn groups_made_before_a_join_add_up_to_those_of_its_rows() {
             "SELECT small.v, COUNT(big.v), SUM(big.v), MIN(big.v), MAX(big.v) \
              FROM small {join} big ON small.k = big.k GROUP BY small.v ORDER BY small.v"
         );
-        for memory in [1 << 30, 48 << 20] {
-            let limits = Limits::new(THREADS as u32, memory);
-            let query = Query::new(Arc::clone(&tables), &*sql, limits);
-            let ran = query.json(0, Executor::Threads(Threads::new(THREADS)));
-            let ran = ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
-            let answer: serde_json::Value = serde_json::from_str(&ran.json).unwrap();
-            assert_eq!(answer["rows"], expected, "{sql}, {memory} bytes");
-        }
+        let answers = |sql: &str, expected: &serde_json::Value| {
+            for memory in [1 << 30, 48 << 20] {
+                let limits = Limits::new(THREADS as u32, memory);
+                let query = Query::new(Arc::clone(&tables), sql, limits);
+                let ran = query.json(0, Executor::Threads(Threads::new(THREADS)));
+                let ran = ran.unwrap_or_else(|error| panic!("{sql}: {error}"));
+                let answer: serde_json::Value = serde_json::from_str(&ran.json).unwrap();
+                assert_eq!(answer["rows"], *expected, "{sql}, {memory} bytes");
+            }
+        };
+        answers(&sql, &expected);
+
+        // A part of all the rows, which the groups add up to (`plan/sql_parser/groups_once.rs`).
+        let all: usize = groups.values().map(Vec::len).sum();
+        let many = groups.iter().filter(|(_, values)| values.len() * 10 > all);
+        let many = many.map(|(group, values)| serde_json::json!([group, values.len()]));
+        let from = format!("FROM small {join} big ON small.k = big.k");
+        let sql = format!(
+            "SELECT small.v, COUNT(big.v) AS n {from} GROUP BY small.v \
+             HAVING COUNT(big.v) * 10 > (SELECT COUNT(big.v) {from}) ORDER BY small.v"
+        );
+        answers(&sql, &many.collect());
     }
 }

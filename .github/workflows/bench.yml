@@ -43,7 +43,7 @@ jobs:
       - name: Run
         run: |
           mv "$RUNNER_TEMP/sf" "$RUNNER_TEMP/sf${{ inputs.scale }}"
-          LAB_GIB=${{ inputs.gib }} TMPDIR="$RUNNER_TEMP/spill" python3 scripts/lab/tpch.py "$RUNNER_TEMP/sf${{ inputs.scale }}" "$RUNNER_TEMP/duckdb" ${{ inputs.runs }} base="$RUNNER_TEMP/wcol-base" $(for one in ${{ inputs.also }}; do echo "${one%%=*}=$RUNNER_TEMP/wcol-${one%%=*}"; done) new="$RUNNER_TEMP/wcol-new"
+          LAB_GIB=${{ inputs.gib }} TMPDIR="$RUNNER_TEMP/spill" python3 scripts/lab/tpch.py "$RUNNER_TEMP/sf${{ inputs.scale }}" "$RUNNER_TEMP/duckdb" ${{ inputs.runs }} duckprocess=duckdb base="$RUNNER_TEMP/wcol-base" $(for one in ${{ inputs.also }}; do echo "${one%%=*}=$RUNNER_TEMP/wcol-${one%%=*}"; done) new="$RUNNER_TEMP/wcol-new"
       - name: Trace
         if: always()
         run: |

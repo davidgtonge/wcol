@@ -337,12 +337,18 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
             out.push(9);
             push_u64(out, buckets.get());
         }
+        // An AVG of a DECIMAL has its scale last, and a tag of its own.
         WindowFunction::Aggregate { of, frame } => {
-            out.push(4);
+            let scale = match of {
+                WindowAggregate::Avg { scale, .. } if scale > 0 => Some(scale),
+                _ => None,
+            };
+            out.push(if scale.is_some() { 10 } else { 4 });
             encode_agg_kind(of.kind(), out);
             out.push(u8::from(of.column().is_some()));
             push_u32(out, of.column().unwrap_or(0));
             encode_frame(frame, out);
+            out.extend(scale);
         }
         WindowFunction::Shift {
             column,
@@ -427,15 +433,25 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
             buckets: NonZeroU64::new(cur.u64()?)
                 .ok_or(Malformed::Invalid("NTILE of no buckets"))?,
         },
-        4 => {
+        tag @ (4 | 10) => {
             let kind = decode_agg_kind(cur)?;
             let present = cur.flag("window's flag")?;
             let column = cur.u32()?;
-            WindowFunction::Aggregate {
-                of: WindowAggregate::new(kind, present.then_some(column))
-                    .ok_or(Malformed::Invalid("an aggregate no window has"))?,
-                frame: decode_frame(cur)?,
+            let mut of = WindowAggregate::new(kind, present.then_some(column))
+                .ok_or(Malformed::Invalid("an aggregate no window has"))?;
+            let frame = decode_frame(cur)?;
+            if tag == 10 {
+                let WindowAggregate::Avg { scale, .. } = &mut of else {
+                    return Err(Malformed::Invalid(
+                        "a scale of a window's aggregate but AVG",
+                    ));
+                };
+                // The most a DECIMAL of 64 bits has.
+                *scale = Some(cur.u8()?)
+                    .filter(|scale| (1..=18).contains(scale))
+                    .ok_or(Malformed::Invalid("a DECIMAL's scale is 1 to 18"))?;
             }
+            WindowFunction::Aggregate { of, frame }
         }
         5 => WindowFunction::Shift {
             column: cur.u32()?,

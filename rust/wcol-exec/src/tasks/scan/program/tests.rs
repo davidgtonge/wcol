@@ -343,6 +343,24 @@ fn whether_a_chunks_page_ranges_are_believed_crosses() {
     assert!(decode_scan_program(&mut body).is_err());
 }
 
+/// What its rows have of the columns its file lacks crosses with a group.
+#[test]
+fn a_groups_constants_round_trip() {
+    let mut groups = two_row_groups();
+    let constants = [
+        (0, Some(b"Oslo"[..].into())),
+        (2, Some([].into())),
+        (3, None),
+    ];
+    groups[1].constants = constants.into();
+    let mut program = program(Vec::new(), count_by(2, 1));
+    program.source.input = ScanInput::Parquet(RowGroups {
+        groups,
+        scan: SIZED,
+    });
+    assert_eq!(round_trip(&program), program);
+}
+
 #[test]
 fn a_damaged_program_is_refused() {
     let top = TopK {

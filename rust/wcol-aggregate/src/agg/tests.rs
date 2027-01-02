@@ -28,7 +28,7 @@ fn update_held(
     inputs: &[(Input, i8)],
 ) -> Result<usize, AggError> {
     let mut c = Columns::of_rows(&Layout::new(aggs, &[]), rows, rw);
-    let result = c.update_held(arena, runs_of(groups).runs(), inputs);
+    let result = c.update_held(arena, runs_of(groups).runs(), inputs, text::MAX_TEXT);
     c.rows(rows, rw);
     result
 }
@@ -747,7 +747,7 @@ fn updating_with_raw_values_holds_what_merging_one_value_partials_does() {
         let split = rng.below(4);
         let grouped = Grouped::at(&ids, rng.below(64) as usize, |_| rng.below(4) < split);
         let mut c = Columns::of_rows(&Layout::new(&aggs, &[]), &updated, rw);
-        let applied = c.update_held(&mut updated_arena, grouped.runs(), &inputs);
+        let applied = c.update_held(&mut updated_arena, grouped.runs(), &inputs, text::MAX_TEXT);
         assert_eq!(applied, Ok(n), "case {case}");
         c.update(grouped.runs(), &inputs).unwrap();
         c.rows(&mut updated, rw);
@@ -1572,7 +1572,8 @@ fn text_states_over_runs_hold_what_a_row_at_a_time_does() {
             let mut rows = vec![0; groups as usize * rw];
             let mut c = Columns::of_rows(&Layout::new(&aggs, &[]), &rows, rw);
             let mut arena = Arena::new(room).unwrap();
-            let applied = c.update_held(&mut arena, grouped.runs(), &[(input, 0); 2]);
+            let applied =
+                c.update_held(&mut arena, grouped.runs(), &[(input, 0); 2], text::MAX_TEXT);
             c.rows(&mut rows, rw);
             (applied.unwrap(), texts_of(&aggs, &rows, rw, &arena))
         };

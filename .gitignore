@@ -14,6 +14,8 @@
 !tests/fixtures/rows/billions_of_rows.parquet
 # Tiny encoder fixture; several tests read it, so it must not depend on test order.
 !tests/fixtures/flat.parquet
+# Long text values (see rust/wcol/tests/runtime/wide_texts.rs).
+!tests/fixtures/wide_texts/wide_texts.parquet
 # An Iceberg table's data files (see tests/fixtures/iceberg/make.py).
 !tests/fixtures/iceberg/*.parquet
 # Delta Lake tables that Spark wrote (see tests/fixtures/delta/README.md).

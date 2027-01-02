@@ -187,7 +187,12 @@ pub enum AggError {
     /// The destination's arena has no room for the row's held states to grow. Nothing in the
     /// row or the arena was changed: the holder spills, or moves its states, and merges again.
     Full,
-    /// A text value longer than [`text::MAX_TEXT`]: a MIN or MAX of a cut one could be wrong.
+    /// A text value longer than [`Schema::max_text`]: a MIN or MAX of a cut one could be wrong.
+    /// It does not say how long: every fold returns this type, and one that holds a number is
+    /// slower to return ([`CombineError::TextTooLong`] says it).
+    ///
+    /// [`Schema::max_text`]: crate::schema::Schema::max_text
+    /// [`CombineError::TextTooLong`]: crate::combine::CombineError::TextTooLong
     TooLong,
 }
 

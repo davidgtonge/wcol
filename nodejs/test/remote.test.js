@@ -129,5 +129,24 @@ test('a query that no answer comes for ends with its reader', async (t) => {
   await rows.return();
   s3.silentAt = Infinity;
   assert.deepEqual(await db.query(COUNT).all(), [{ n: 500_000 }]);
+
+  // Aborted half way, where the reader has taken what there was and waits for more.
+  const gone = new AbortController();
+  let read = 0;
+  const all = async () => {
+    for await (const batch of db.query(LONG, { signal: gone.signal }).columns()) {
+      if (read === 0) {
+        s3.silentAt = s3.asked.length;
+        setTimeout(() => gone.abort(new Error('enough')), 500);
+      }
+      read += batch.rows;
+    }
+  };
+  const from = performance.now();
+  await assert.rejects(all(), /enough/);
+  assert.ok(read > 0 && read < 500_000, `${read} rows read`);
+  s3.silentAt = Infinity;
+  assert.deepEqual(await db.query(COUNT).all(), [{ n: 500_000 }]);
+  assert.ok(performance.now() - from < 5000);
   await db.close();
 });

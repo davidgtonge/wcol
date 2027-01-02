@@ -5,7 +5,7 @@
 mod jobs;
 
 use compact_parquet_thrift::encode::{
-    scratch_len, write_file, ChunkPlace, Column, ColumnValues, UNCOMPRESSED,
+    scratch_len, write_file, ChunkPlace, Codec, Column, ColumnValues,
 };
 use jobs::{footer, hits_subset_path};
 use serde_json::{json, Value};
@@ -78,7 +78,7 @@ fn ids_from(first: i64) -> JobTable {
     let column = Column {
         name: "id",
         rows: ids.len(),
-        codec: UNCOMPRESSED,
+        codec: Codec::Uncompressed,
         present: None,
         values: ColumnValues::I64(&ids),
     };
@@ -90,7 +90,6 @@ fn ids_from(first: i64) -> JobTable {
         &[column],
         &mut [ChunkPlace::default()],
         &mut scratch,
-        &mut [0; 256],
     )
     .unwrap();
     file.truncate(len);

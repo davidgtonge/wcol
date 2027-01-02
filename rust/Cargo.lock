@@ -1206,6 +1206,7 @@ dependencies = [
  "wcol-parquet",
  "wcol-plan",
  "wcol-remote",
+ "wcol-snappy",
 ]
 
 [[package]]

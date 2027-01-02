@@ -439,9 +439,8 @@ fn opening_a_sink_reserves_no_row_group() {
 }
 
 /// A page is encoded once, into room for the most it can take, so its worst cases fit: text
-/// that Snappy cannot shrink, which it stores longer than it was by a tag for every 60 bytes
-/// (room for the text alone is too little), and dictionary ids none of which repeats the one
-/// before, which pack at their full width.
+/// that Snappy cannot shrink, which it stores longer than it was, and dictionary ids none of which
+/// repeats the one before, which pack at their full width.
 #[test]
 fn pages_at_their_largest_fit_the_room_made_for_them() {
     // A generator of bytes with no repeats for Snappy to find.
@@ -658,9 +657,9 @@ fn golden_batches(seed: u64) -> Vec<(OwnedWcolBatch, SelectionMask)> {
 }
 
 /// The length and XXH3 of the file each configuration writes from [`golden_batches`], as
-/// the writer gave them once a change of dictionary no longer ended a short row group: a change
-/// that is to write the same file leaves them as they are, and one that is not says so by
-/// changing them.
+/// the writer gave them once a change of dictionary no longer ended a short row group, and, of the
+/// second half, which Snappy compresses, once `wcol-snappy` did: a change that is to write the same
+/// file leaves them as they are, and one that is not says so by changing them.
 const GOLDEN: [(usize, u64); 24] = [
     (1_703_158, 0x03576eb33bd90383),
     (1_701_216, 0x55809a25659da738),
@@ -674,18 +673,18 @@ const GOLDEN: [(usize, u64); 24] = [
     (1_575_786, 0xa95d39ba27d54e48),
     (1_524_995, 0xbb67f2e00affc656),
     (1_514_584, 0xe8dc8f3621243d49),
-    (1_255_344, 0xcb1f7fcff28dcac7),
-    (1_253_267, 0xe4ee00350476a075),
-    (1_253_834, 0x8b43f1d2584f2fe9),
-    (1_252_692, 0x886246b85136c4e3),
-    (901_036, 0x498ecb0bd10791c3),
-    (895_623, 0x3bdecaa3bb81bd89),
-    (885_444, 0x3bcefd0b1d6a8a5d),
-    (876_774, 0x794a02c2d95b5a9a),
-    (925_043, 0xfbf1ec82230e7b6d),
-    (914_257, 0xeba5196e9232c7ab),
-    (901_147, 0x1fe00d690f11412d),
-    (894_450, 0x71bac32ad8b03e48),
+    (1_259_738, 0xa29d799bb78ff3cf),
+    (1_257_195, 0x4a3d27f6cced1f47),
+    (1_258_000, 0xa0e387cf70b5717b),
+    (1_256_856, 0xcb595b772e94af5a),
+    (884_025, 0x10a5c27eec45d692),
+    (877_577, 0x8753fb61a65c3ba4),
+    (870_311, 0xb1600439b2c1a4ed),
+    (861_369, 0xbcdc570487d79746),
+    (907_333, 0x3000c83adb4ff717),
+    (897_354, 0x997032e4cc6fc3a7),
+    (888_076, 0xd08a2e312c1e4368),
+    (882_039, 0xce4b04522871ac5e),
 ];
 
 #[test]

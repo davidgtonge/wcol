@@ -19,7 +19,7 @@ wcol-predicate = { path = "../wcol-predicate" }
 # The scan task's source. Gzip pages come with `gzip`, so the default Wasm stays Snappy only.
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 # The Parquet concat's footer.
-compact-parquet-thrift = "0.4.0"
+compact-parquet-thrift = "0.5.0"
 # `REGEXP_REPLACE` and regex filters: regex's NFA, bounded backtracker and PikeVM, and simple
 # case folding for `(?i)`. No pattern may rest on the Unicode tables left out: another crate of
 # the program may bring them in. Its parser, already built for it, tells a pattern refused from one that

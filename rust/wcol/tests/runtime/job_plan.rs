@@ -8,6 +8,8 @@ mod claims;
 mod duckdb;
 #[path = "../common/jobs.rs"]
 mod jobs;
+#[path = "../common/snappy.rs"]
+mod snappy;
 
 #[path = "job_plan/answers.rs"]
 mod answers;
@@ -189,13 +191,13 @@ fn combines_in(exec: &ExecutionPlan) -> usize {
 /// `groups` row groups of `rows` rows, each holding every key: `d` cycles through 4 values and
 /// `p` through 7, so that the plan has a scan for each group.
 fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
-    use compact_parquet_thrift::encode::{Column, ColumnValues, SNAPPY};
+    use compact_parquet_thrift::encode::{Column, ColumnValues};
     let cycle = |n: i64| (0..rows as i64).map(|i| i % n).collect::<Vec<_>>();
     let (d, p) = (cycle(4), cycle(7));
     let column = |name, values| Column {
         name,
         rows,
-        codec: SNAPPY,
+        codec: snappy::CODEC,
         present: None,
         values: ColumnValues::I64(values),
     };
@@ -234,7 +236,6 @@ fn groups_fixture(
     let most_rows = groups.iter().map(|columns| columns[0].rows).max().unwrap();
     let mut file = vec![0u8; groups.len() * leaves.len() * 2 * page_bytes + (1 << 20)];
     let mut scratch = vec![0u8; scratch_len(most_rows, page_bytes).unwrap()];
-    let mut table = vec![0u32; 256];
     let mut places = vec![vec![ChunkPlace::default(); leaves.len()]; groups.len()];
     let mut at = write_magic(&mut file).unwrap();
     for ((group, &columns), stats) in places.iter_mut().zip(groups).zip(stats) {
@@ -244,7 +245,6 @@ fn groups_fixture(
             columns,
             group,
             &mut scratch,
-            &mut table,
         )
         .unwrap();
         // Row groups place their chunks from their own start; the footer wants the file's.
@@ -276,7 +276,7 @@ fn groups_fixture(
 /// carry more than a slot and spill runs take more than one read.
 fn big_fixture(rows: usize) -> Vec<u8> {
     use compact_parquet_thrift::encode::{
-        scratch_len, write_file, ChunkPlace, Column, ColumnValues, SNAPPY,
+        scratch_len, write_file, ChunkPlace, Column, ColumnValues,
     };
     let values: Vec<i64> = (0..rows as i64)
         .map(|i| (i * 7_919) % rows as i64)
@@ -284,13 +284,12 @@ fn big_fixture(rows: usize) -> Vec<u8> {
     let column = Column {
         name: "v",
         rows,
-        codec: SNAPPY,
+        codec: snappy::CODEC,
         present: None,
         values: ColumnValues::I64(&values),
     };
     let mut places = [ChunkPlace::default()];
     let mut scratch = vec![0u8; scratch_len(rows, rows * 8).unwrap()];
-    let mut table = vec![0u32; 256];
     let mut file = vec![0u8; rows * 16 + (1 << 20)];
     let n = write_file(
         &mut file,
@@ -298,7 +297,6 @@ fn big_fixture(rows: usize) -> Vec<u8> {
         std::slice::from_ref(&column),
         &mut places,
         &mut scratch,
-        &mut table,
     )
     .unwrap();
     file.truncate(n);

@@ -21,8 +21,8 @@ mod temp;
 use std::path::PathBuf;
 
 use compact_parquet_thrift::encode::{
-    write_footer, write_row_group, ChunkPlace, ChunkStats, Column, ColumnValues, RowGroupFooter,
-    ValueRange, UNCOMPRESSED,
+    write_footer, write_row_group, ChunkPlace, ChunkStats, Codec, Column, ColumnValues,
+    RowGroupFooter, ValueRange,
 };
 use serde_json::{json, Value};
 use temp::TempPath;
@@ -94,7 +94,6 @@ fn paged_file(columns: &[(Column<'_>, Vec<Column<'_>>, ChunkStats)]) -> Vec<u8> 
     let mut places = Vec::new();
     // Room for any page the tests here write.
     let (mut out, mut scratch) = (vec![0u8; 1 << 16], vec![0u8; 1 << 17]);
-    let mut table = vec![0u32; 256];
     for (_, pages, stats) in columns {
         let offset = file.len() as u64;
         for page in pages {
@@ -105,7 +104,6 @@ fn paged_file(columns: &[(Column<'_>, Vec<Column<'_>>, ChunkStats)]) -> Vec<u8> 
                 std::slice::from_ref(page),
                 &mut place,
                 &mut scratch,
-                &mut table,
             )
             .unwrap();
             file.extend_from_slice(&out[..n]);
@@ -137,7 +135,7 @@ fn required<'a>(name: &'a str, rows: usize, values: ColumnValues<'a>) -> Column<
     Column {
         name,
         rows,
-        codec: UNCOMPRESSED,
+        codec: Codec::Uncompressed,
         present: None,
         values,
     }

@@ -8,7 +8,7 @@
 import { createLimiter } from "../../src/runtime/concurrency.ts";
 import { sameSecret } from "./digest.ts";
 import { coordinatorName, isSharedJob, JOB_ID, jobIdsUnder, sharedJobId } from "./job-id.ts";
-import { graphSlotObjectName } from "./node/session.ts";
+import { containerObjectName, graphSlotObjectName } from "./node/session.ts";
 import type { R2Env, R2OutputBucket } from "./r2.ts";
 import { raceTimeout, type Timed } from "./timeout.ts";
 
@@ -123,8 +123,6 @@ function outcome<T>(timed: Timed<T>): { state: "ok" | "timeout" | "error"; error
 async function shutdownNode(env: ShutdownEnv, name: string, params: AbortParams, timeoutMs: number): Promise<ShutdownTargetResult> {
   const stub = env.WCOL_NODE.get(env.WCOL_NODE.idFromName(name)) as unknown as NodeStub;
   const aborted = outcome(await raceTimeout(stub.abortAttempt(params), timeoutMs));
-  // A shared node may serve another job by now: only the attempt's own work stops.
-  if (isSharedJob(params.jobId)) return { name, kind: "node", abort: aborted.state, ...(aborted.error ? { error: aborted.error } : {}) };
   const purgedTimed = await raceTimeout(stub.purgeStorage(), timeoutMs);
   const purged = outcome(purgedTimed);
   const error = [aborted.error, purged.error].filter(Boolean).join("; ");
@@ -151,7 +149,7 @@ async function shutdownCoordinator(env: ShutdownEnv, jobId: string, timeoutMs: n
 }
 
 type Target =
-  | { kind: "slot"; name: string; jobId: string; executionAttempt: number }
+  | { kind: "slot"; slot: number; jobId: string; executionAttempt: number }
   | { kind: "coordinator"; jobId: string };
 
 export async function shutdownJobs(env: ShutdownEnv, request: ShutdownJobRequest): Promise<ShutdownResponse> {
@@ -172,7 +170,7 @@ export async function shutdownJobs(env: ShutdownEnv, request: ShutdownJobRequest
       // No records: still try a small default range (a few reducers and scans).
       const effective = slots.length > 0 ? slots : Array.from({ length: 16 }, (_, i) => i);
       for (const slot of effective) {
-        targets.push({ kind: "slot", name: graphSlotObjectName(jobId, attempt, slot, env.WCOL_DEPLOY_ID), jobId, executionAttempt: attempt });
+        targets.push({ kind: "slot", slot, jobId, executionAttempt: attempt });
       }
     }
     targets.push({ kind: "coordinator", jobId });
@@ -185,11 +183,13 @@ export async function shutdownJobs(env: ShutdownEnv, request: ShutdownJobRequest
       targets.map((target) =>
         limit(async (): Promise<ShutdownTargetResult[]> => {
           if (target.kind === "coordinator") return [await shutdownCoordinator(env, target.jobId, timeoutMs)];
-          const params = { jobId: target.jobId, executionAttempt: target.executionAttempt, error: "admin shutdown" };
+          const { jobId, executionAttempt, slot } = target;
+          const params = { jobId, executionAttempt, error: "admin shutdown" };
+          const container = containerObjectName(jobId, executionAttempt, slot, env.WCOL_DEPLOY_ID);
           // A slot's reducer may be a container rather than the node: stop both.
           return Promise.all([
-            shutdownNode(env, target.name, params, timeoutMs),
-            ...(reducers ? [shutdownReducer(reducers, target.name, params, timeoutMs)] : []),
+            shutdownNode(env, graphSlotObjectName(jobId, executionAttempt, slot), params, timeoutMs),
+            ...(reducers ? [shutdownReducer(reducers, container, params, timeoutMs)] : []),
           ]);
         }),
       ),

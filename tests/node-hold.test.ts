@@ -305,25 +305,6 @@ describe("a node's Wasm", () => {
   });
 });
 
-describe("a node of the shared objects", () => {
-  it("is taken by a later job from what is left of the one before, whose failure it does not tell", async () => {
-    const held = await nodeOverTable();
-    const [reading, go] = [deferred(), deferred()];
-    during(held.io, "onRead", async () => {
-      reading.resolve();
-      await go.promise;
-    });
-    const first = held.node.runParquetShardTask(shard(held)).then(() => "ran", String);
-    await reading.promise;
-    const next = { ...shard(held), jobId: "next", objectKey: "out/next.parquet" };
-    await held.node.runParquetShardTask(next);
-    go.resolve();
-    assert.match(await first, /node execution released: a later job came/);
-    assert.deepEqual([...held.bucket.objects.keys()].filter((key) => key.startsWith("out/")), ["out/next.parquet"]);
-    assert.equal(await held.node.abortAttempt({ jobId: "next", executionAttempt: 1 }), undefined);
-  });
-});
-
 describe("a node whose storage is purged", () => {
   it("is released: the task that held it stops, and the claim that waited for it is let in", async () => {
     const held = await nodeOverTable();
@@ -335,8 +316,8 @@ describe("a node whose storage is purged", () => {
     });
     const first = held.node.runParquetShardTask(shard(held)).then(() => "ran", String);
     await reading.promise;
-    // The attempt's next task waits for the node.
-    const next = held.node.runParquetShardTask({ ...shard(held), objectKey: "out/next.parquet" });
+    // Another job's task waits for the node.
+    const next = held.node.runParquetShardTask({ ...shard(held), jobId: "next", objectKey: "out/next.parquet" });
     // Its first read waits until the purge's own writes have landed.
     const armed: boolean[] = [];
     during(held.io, "onRead", async () => {

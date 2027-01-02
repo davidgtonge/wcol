@@ -33,7 +33,7 @@
 //! hash on, and tables index by bits the reducer does not choose by, so a reducer's groups do
 //! not crowd its table's slots.
 
-use crate::agg::{Input, Kept, Runs};
+use crate::agg::{AggError, Input, Kept, Runs};
 use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::frame;
@@ -606,10 +606,17 @@ impl<'a> KeyGroups<'a> {
         let (states, arena) = local.table.states_mut();
         // Held states first: they may not fit, and then the other aggregates take the same rows.
         let n = match aggs.iter().any(|agg| agg.held().is_some()) {
-            true => states.update_held(arena, runs, inputs, c.config.schema.max_text()),
-            false => Ok(runs.len()),
+            true => {
+                let max_text = c.config.schema.max_text();
+                let taken = states.update_held(arena, runs, inputs, max_text);
+                taken.map_err(|why| match why {
+                    AggError::TooLong => CombineError::TextTooLong(max_text),
+                    why => CombineError::Agg(why),
+                })?
+            }
+            false => runs.len(),
         };
-        let runs = runs.upto(n.map_err(CombineError::Agg)?);
+        let runs = runs.upto(n);
         if !c.config.schema.counts_only() {
             states.update(runs, inputs).map_err(CombineError::Agg)?;
         }

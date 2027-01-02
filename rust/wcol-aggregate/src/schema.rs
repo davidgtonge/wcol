@@ -98,6 +98,8 @@ pub struct Schema {
     columns: columns::Layout,
     /// [`Schema::max_text`].
     max_text: usize,
+    /// [`Schema::max_sketch_bytes`], which a spilled partition's rebuild reads for every key.
+    max_sketch_bytes: usize,
 }
 
 /// What the plan proves of a job's values, which lets a reducer's table hold its groups in
@@ -179,11 +181,14 @@ impl Schema {
             packing: Packing::Canonical,
             columns,
             max_text: 0,
+            max_sketch_bytes: 0,
         };
+        schema.max_sketch_bytes = schema.held_bytes();
         schema.packing = schema.packing_of();
         schema.max_text = schema
             .text_room()
             .ok_or(ConfigError::Invalid(Invalid::RowTooLarge))?;
+        schema.max_sketch_bytes = schema.held_bytes();
         Ok(schema)
     }
 
@@ -453,12 +458,16 @@ impl Schema {
     /// The bytes a row's held states encode in at most: every sketch a longest sparse one,
     /// and every text value [`Schema::max_text`] long.
     pub fn max_sketch_bytes(&self) -> usize {
+        self.max_sketch_bytes
+    }
+
+    fn held_bytes(&self) -> usize {
         let held = self.aggs.iter().filter_map(|agg| agg.held());
         held.map(|kind| self.max_state(kind)).sum()
     }
 
     /// The longest state of a held aggregate of `kind`.
-    pub(crate) fn max_state(&self, kind: Kind) -> usize {
+    fn max_state(&self, kind: Kind) -> usize {
         match kind {
             Kind::Sketch => sketch::MAX_SKETCH,
             Kind::Text => arena::HEAD + self.max_text,

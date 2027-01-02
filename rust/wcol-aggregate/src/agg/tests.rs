@@ -1422,7 +1422,7 @@ fn a_text_value_past_its_bound_is_refused_never_cut() {
     let mut rows = vec![0; rw];
     let mut arena = Arena::new(1 << 16).unwrap();
     let result = update_held(&aggs, &mut rows, rw, &mut arena, &[0, 0], &[(input, 0)]);
-    assert_eq!(result, Err(AggError::TooLong(text::MAX_TEXT)));
+    assert_eq!(result, Err(AggError::TooLong));
     assert_eq!(
         rows[0], 1,
         "the longest value is kept, the one past it refused"

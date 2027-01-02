@@ -229,21 +229,30 @@ pub fn key_too_long() -> WcolError {
     )
 }
 
+/// A text MIN or MAX's value longer than the `most` bytes its query holds, WCOL's limit on a
+/// valid request.
+pub fn text_too_long(most: usize) -> WcolError {
+    let why = match most < MAX_TEXT {
+        true => " (a query with more text MINs and MAXes holds shorter values)",
+        false => "",
+    };
+    WcolError::new(
+        ErrorClass::Refused,
+        format!(
+            "a text MIN or MAX's value is longer than {most} bytes: it is refused, never cut{why}"
+        ),
+    )
+}
+
 /// What an aggregate's failure says and its class, wherever it is folded: by a scan's combiner,
 /// a reducer, or whoever computes a value from the aggregates, the finaliser or the planner of
 /// an answer the footers give.
 pub fn aggregate_error(error: AggError) -> WcolError {
     let (class, what) = match error {
         // Text longer than WCOL holds: its limit on a valid request.
-        AggError::TooLong(most) => (
+        AggError::TooLong => (
             ErrorClass::Refused,
-            format!(
-                "a text MIN or MAX's value is longer than {most} bytes: it is refused, never cut{}",
-                match most < MAX_TEXT {
-                    true => " (a query with more text MINs and MAXes holds shorter values)",
-                    false => "",
-                }
-            ),
+            "a text MIN or MAX's value is longer than a row of groups holds".into(),
         ),
         AggError::Overflow => (
             ErrorClass::BadInput,

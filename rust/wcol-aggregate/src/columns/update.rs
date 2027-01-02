@@ -66,7 +66,7 @@ impl Columns {
                             continue;
                         };
                         if v.len() > max_text {
-                            return Err(AggError::TooLong(max_text));
+                            return Err(AggError::TooLong);
                         }
                         if w[0] == MAX_COUNT {
                             return Err(AggError::Overflow);

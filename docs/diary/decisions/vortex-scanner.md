@@ -61,4 +61,8 @@ Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file
 
 **Memory** is said by planning: the largest segments and a batch, from the footer, and room for text and dictionaries, or what the scan's floor leaves of the budget if that is less. A segment that does not fit is refused there, by the column's name.
 
+**The filter is the scanner's,** as a Parquet scan's is, by `wcol-predicate`'s kernels over the batch of one column at a time. It takes every predicate that a kernel tests, floats and NULL tests too. What it leaves is a mask, lent with the batch, so the rows dropped keep their places and no column is packed again. Numbers are decoded in runs of rows with at least 1,024 dropped between them, as a bit-packed block is unpacked whole; text is decoded row by row, as each value costs by its length. A batch that does not fit is halved and tested again from its first column.
+
+**A column's segment is asked for when a batch first needs it,** so one whose rows all fail is never read. Columns that are tested are read one after another and not at once, which is more waits for a source whose reads are slow. That was not measured.
+
 Not built: filters over encoded data (a dictionary's entries, a run's value), dictionary ids lent to the reducers as the Parquet scanner lends them, and zone maps to skip chunks. Dates, decimals and the compact writer's encodings are refused.

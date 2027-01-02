@@ -327,16 +327,20 @@ mod tests {
 
     #[test]
     fn kept_rows_come_in_runs_with_gaps_of_dropped_ones_between() {
-        let runs = |mask: &[u32], rows, gap| Keep(Some(mask)).runs(rows, gap).collect::<Vec<_>>();
-        assert_eq!(Keep::ALL.runs(70, 1).collect::<Vec<_>>(), [0..70]);
+        let ends = |keep: Keep<'_>, rows, gap| -> Vec<(usize, usize)> {
+            let runs = keep.runs(rows, gap);
+            runs.map(|run| (run.start, run.end)).collect()
+        };
+        let runs = |mask: &[u32], rows, gap| ends(Keep(Some(mask)), rows, gap);
+        assert_eq!(ends(Keep::ALL, 70, 1), [(0, 70)]);
         assert_eq!(Keep::ALL.runs(0, 1).count(), 0);
         assert!(runs(&[0, 0], 64, 1).is_empty());
         let mask = [1 << 3 | 1 << 5 | 1 << 31, 1, 0, 1 << 2];
-        assert_eq!(runs(&mask, 100, 1), [3..4, 5..6, 31..33, 98..99]);
-        assert_eq!(runs(&mask, 100, 2), [3..6, 31..33, 98..99]);
-        assert_eq!(runs(&mask, 100, 25), [3..6, 31..33, 98..99]);
-        assert_eq!(runs(&mask, 100, 26), [3..33, 98..99]);
-        assert_eq!(runs(&mask, 98, 100), [3..33]);
-        assert_eq!(runs(&mask, 100, 100), [3..99]);
+        assert_eq!(runs(&mask, 100, 1), [(3, 4), (5, 6), (31, 33), (98, 99)]);
+        assert_eq!(runs(&mask, 100, 2), [(3, 6), (31, 33), (98, 99)]);
+        assert_eq!(runs(&mask, 100, 25), [(3, 6), (31, 33), (98, 99)]);
+        assert_eq!(runs(&mask, 100, 26), [(3, 33), (98, 99)]);
+        assert_eq!(runs(&mask, 98, 100), [(3, 33)]);
+        assert_eq!(runs(&mask, 100, 100), [(3, 99)]);
     }
 }

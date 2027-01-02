@@ -10,9 +10,7 @@ use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{FloatValues, IntValues, WcolColumn};
 use wcol_predicate::Predicate;
-use wcol_vortex::{
-    open, Action, Batch, Config, Counters, Event, Filter, Footer, Opening, Scanner,
-};
+use wcol_vortex::{open, Action, Batch, Config, Counters, Event, Filter, Footer, Opening, Scanner};
 
 /// A deterministic random source.
 pub struct Rng(pub u64);

@@ -491,7 +491,8 @@ impl Scanner {
             let (mut wait, tests) = (false, &self.tests);
             for at in columns.clone().filter(|&at| test || !is_tested(tests, at)) {
                 let planned = &mut self.planned[at];
-                if let Some(read) = planned.next_read(&self.footer.columns[at], &mut self.next_op)?
+                if let Some(read) =
+                    planned.next_read(&self.footer.columns[at], &mut self.next_op)?
                 {
                     return Ok(read);
                 }
@@ -671,8 +672,10 @@ fn tests(footer: &Footer, predicates: &[Predicate]) -> WcolResult<Vec<Test>> {
     let mut tests = Vec::new();
     while let Some(first) = filters.first() {
         let at = first.column as usize;
-        let (mut of, rest): (Vec<_>, _) = filters.into_iter().partition(|f| f.column as usize == at);
-        of.iter_mut().for_each(|filter| filter.column = footer.columns[at].id);
+        let (mut of, rest): (Vec<_>, _) =
+            filters.into_iter().partition(|f| f.column as usize == at);
+        of.iter_mut()
+            .for_each(|filter| filter.column = footer.columns[at].id);
         tests.push(Test {
             at,
             filter: Some(Conjunction::new(of)),

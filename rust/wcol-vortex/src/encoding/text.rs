@@ -210,7 +210,15 @@ pub(crate) fn text<'a>(
                 ..shape
             };
             let child = decoder.child(node, 1)?;
-            text(decoder, child, of, patches.which, Keep::ALL, &mut values, cache)?;
+            text(
+                decoder,
+                child,
+                of,
+                patches.which,
+                Keep::ALL,
+                &mut values,
+                cache,
+            )?;
             let mut next = 0;
             for row in 0..rows {
                 let value = if patches.rows.get(next) == Some(&row) {

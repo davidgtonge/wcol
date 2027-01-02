@@ -36,8 +36,14 @@ fn rows_of(batch: &Batch<'_>, rows: &mut Vec<Row>) {
 
 fn read(file: &[u8], columns: &[usize], run: &Run) -> (Vec<Row>, usize, Counters) {
     let mut rows = Vec::new();
-    let (reads, counters) =
-        filtered(file, columns, run, |_| None, |batch| rows_of(batch, &mut rows)).expect("a scan");
+    let (reads, counters) = filtered(
+        file,
+        columns,
+        run,
+        |_| None,
+        |batch| rows_of(batch, &mut rows),
+    )
+    .expect("a scan");
     (rows, reads, counters)
 }
 
@@ -139,7 +145,10 @@ fn cases() -> Vec<Case> {
 fn the_rows_lent_are_those_of_all_that_pass() {
     let file = fixture("long");
     // Rows of which every case but one keeps some.
-    let (at_once, cut) = (vec![120_001..160_000], vec![120_001..150_007, 150_007..160_000]);
+    let (at_once, cut) = (
+        vec![120_001..160_000; 1],
+        vec![120_001..150_007, 150_007..160_000],
+    );
     let run = Run {
         rows: at_once.clone(),
         ..Run::default()
@@ -224,10 +233,7 @@ fn columns_are_read_and_decoded_only_where_a_row_passes() {
 fn a_test_is_made_of_the_rows_that_those_before_it_left() {
     let file = fixture("long");
     let run = Run {
-        filter: by(vec![
-            like(PAGE, "%9%", false),
-            int(MINUTE, CmpOp::Eq, 2500),
-        ]),
+        filter: by(vec![like(PAGE, "%9%", false), int(MINUTE, CmpOp::Eq, 2500)]),
         ..Run::default()
     };
     let (.., counters) = read(&file, &LONG, &run);
@@ -309,7 +315,10 @@ fn a_bound_drops_rows_from_the_next_batch_on() {
         })
         .expect("a scan");
         assert_eq!(seen.iter().copied().max(), Some(most));
-        assert!(seen.windows(2).skip(1).all(|pair| pair[0] < pair[1]), "{seen:?}");
+        assert!(
+            seen.windows(2).skip(1).all(|pair| pair[0] < pair[1]),
+            "{seen:?}"
+        );
         assert!(lent < all.len());
     }
 }

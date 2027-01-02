@@ -27,8 +27,12 @@ their own, often of other lengths, so a split ends where a cut divides the fewes
 columns read: at the end of every column's chunk if there is such a place, in the second half of the
 split. A chunk that is cut is read by both scans, and each decodes only its own rows of it.
 
-**Nothing is skipped.** The reader does not use the file's statistics, so a filter decodes every row
-of its columns. `COUNT(*)` alone reads only the footer.
+**A filter goes first.** The columns that `WHERE` tests are decoded one after another, each for the
+rows that the tests before it left, and numbers before text. The other columns are decoded for the
+rows that passed, and where a batch has none they are neither decoded nor read. An `OR` or a regular
+expression is tested afterwards, on all its columns. `ORDER BY` a number with `LIMIT` drops in the same way
+the rows that are past the worst kept so far. The file's statistics are not used, so the first column
+tested is decoded whole. `COUNT(*)` alone reads only the footer.
 
 **A segment is held whole** while its rows are read, one for each column. So a scan needs the
 largest segment of each column that it reads, and room to decode into. If `--memory` has less, the

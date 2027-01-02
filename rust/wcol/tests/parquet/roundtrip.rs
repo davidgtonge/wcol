@@ -1,8 +1,11 @@
+#[path = "../common/snappy.rs"]
+mod snappy;
+
 use std::fs;
 use std::path::PathBuf;
 
 use compact_parquet_thrift::encode::{
-    scratch_len, write_file, ChunkPlace, Column, ColumnValues, SNAPPY, UNCOMPRESSED,
+    scratch_len, write_file, ChunkPlace, Codec, Column, ColumnValues,
 };
 use wcol_parquet::open_plan;
 
@@ -21,14 +24,14 @@ fn fixture() -> Vec<u8> {
         Column {
             name: "a",
             rows: 4,
-            codec: SNAPPY,
+            codec: snappy::CODEC,
             present: Some(&a_present),
             values: ColumnValues::I64(&a_values),
         },
         Column {
             name: "b",
             rows: 4,
-            codec: SNAPPY,
+            codec: snappy::CODEC,
             present: Some(&b_present),
             values: ColumnValues::DictBytes {
                 dictionary: &dictionary,
@@ -38,45 +41,36 @@ fn fixture() -> Vec<u8> {
         Column {
             name: "c",
             rows: 4,
-            codec: UNCOMPRESSED,
+            codec: Codec::Uncompressed,
             present: None,
             values: ColumnValues::F64(&c_values),
         },
         Column {
             name: "d",
             rows: 4,
-            codec: UNCOMPRESSED,
+            codec: Codec::Uncompressed,
             present: None,
             values: ColumnValues::Bool(&d_values),
         },
         Column {
             name: "e",
             rows: 4,
-            codec: SNAPPY,
+            codec: snappy::CODEC,
             present: None,
             values: ColumnValues::I32(&e_values),
         },
         Column {
             name: "big",
             rows: 4,
-            codec: UNCOMPRESSED,
+            codec: Codec::Uncompressed,
             present: None,
             values: ColumnValues::I64(&big_values),
         },
     ];
     let mut places = [ChunkPlace::default(); 6];
     let mut scratch = vec![0u8; scratch_len(4, 64).unwrap()];
-    let mut table = vec![0u32; 256];
     let mut file = vec![0u8; 32 * 1024];
-    let n = write_file(
-        &mut file,
-        rows,
-        &columns,
-        &mut places,
-        &mut scratch,
-        &mut table,
-    )
-    .unwrap();
+    let n = write_file(&mut file, rows, &columns, &mut places, &mut scratch).unwrap();
     file.truncate(n);
     file
 }

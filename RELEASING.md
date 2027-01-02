@@ -22,7 +22,7 @@ A release is a git tag `vMAJOR.MINOR.PATCH`, such as `v0.2.1`. The tag is the on
 
 4. Four workflows start from the tag:
    - `release.yml` builds `wcol` for Linux (x86-64 and arm64), macOS (Apple silicon) and Windows (x86-64), attests the archives, and attaches them with their SHA-256 sums to a draft release. There is no draft unless every platform gives the same answers to ClickBench's queries on the 500k sample and the native host's tests pass on macOS.
-   - `npm.yml` builds and tests `@wcol/node` and its add-on for each platform, then waits for approval of the `npm` environment before it publishes. Run again after a failure, it goes on from where it stopped.
+   - `npm.yml` builds and tests `@wcol/node` and its add-on for each platform, then waits for approval of the `npm` environment before it publishes. Run again after a failure, it goes on from where it stopped. [A platform that is new](#a-new-platform-for-the-npm-package) has a step of its own before you approve.
    - `pypi.yml` builds and tests the wheels. It publishes nothing while the repository variable `PYPI_PUBLISH` is not `on`.
    - `codeql.yml` scans the code. It blocks nothing: read what it found before publishing.
 5. Give the draft release on GitHub the changelog's entry as its notes, with what to download above it, and publish it.
@@ -39,6 +39,42 @@ To build and test the packages of a tag again (`npm.yml` publishes only from a p
 gh workflow run npm.yml -f tag=v0.2.2
 gh workflow run pypi.yml -f tag=v0.2.2
 ```
+
+## A new platform for the npm package
+
+npm takes a package's first version only from a person, not from a workflow. `@wcol/node` needs a package for each platform in `PLATFORMS` of `nodejs/platforms.js`, and is published after them. So a new one's package goes on npm before the pull request that adds it is merged, or the next release stops half way. These steps are for `linux-x64-musl` and `linux-arm64-musl`, which the branch `node-platforms` adds.
+
+1. Build and test every platform of the branch. This publishes nothing:
+
+   ```bash
+   gh workflow run npm.yml --ref node-platforms
+   gh run list --workflow npm.yml --branch node-platforms --event workflow_dispatch
+   ```
+
+2. Once that run has passed, download the two packages from it, by its number in the list. Their version is `0.0.0`, which nobody gets by installing `@wcol/node`, as that asks for its own version:
+
+   ```bash
+   gh run download 12345678901 --pattern 'npm-linux-*-musl' --dir first
+   ```
+
+3. Publish them, signed in to npm as an owner of the `wcol` organisation:
+
+   ```bash
+   npm login
+   for platform in linux-x64-musl linux-arm64-musl; do
+     npm publish --access public "./first/npm-$platform/wcol-$platform-0.0.0.tgz"
+   done
+   ```
+
+4. Merge the pull request.
+5. At the next release, before you approve the `npm` environment, let the workflow publish them. Not sooner: npm drops a [trusted publisher](https://docs.npmjs.com/trusted-publishers) that has published nothing within two days. It asks for your second factor:
+
+   ```bash
+   for platform in linux-x64-musl linux-arm64-musl; do
+     npx npm@11 trust github "@wcol/$platform" --file npm.yml --repo davidgtonge/wcol --env npm --allow-publish
+   done
+   npm logout
+   ```
 
 ## The Rust crates
 

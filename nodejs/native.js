@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { WcolError } from './error.js';
-import { PLATFORMS, packageOf } from './platforms.js';
+import { PLATFORMS, packageOf, thisPlatform } from './platforms.js';
 
 /**
  * One of the three arguments a batch has for each column (`column` of
@@ -29,19 +29,6 @@ import { PLATFORMS, packageOf } from './platforms.js';
 const unsupported = (/** @type {string} */ why, /** @type {unknown} */ cause) =>
   new WcolError('WCOL_UNSUPPORTED_PLATFORM', why, { cause });
 
-/** Whether the C library is glibc, by Node.js's report on this process. */
-function hasGlibc() {
-  // Node.js has had `excludeNetwork` since 22.12, and its types do not.
-  const report = /** @type {NodeJS.ProcessReport & { excludeNetwork: boolean }} */ (process.report);
-  // It would look up the name of every open socket's address, waiting for each.
-  const { excludeNetwork } = report;
-  report.excludeNetwork = true;
-  /** @type {{ header?: { glibcVersionRuntime?: string } }} */
-  const { header } = report.getReport();
-  report.excludeNetwork = excludeNetwork;
-  return header?.glibcVersionRuntime !== undefined;
-}
-
 /** Why the add-on for `platform` did not load, from `cause`, what `require` threw. */
 function whyNot(/** @type {string} */ platform, /** @type {unknown} */ cause) {
   if (!(cause instanceof Error)) return unsupported(`WCOL did not load: ${cause}`, cause);
@@ -56,17 +43,16 @@ function whyNot(/** @type {string} */ platform, /** @type {unknown} */ cause) {
 
 /** @returns {Addon} */
 function load() {
-  const platform = `${process.platform}-${process.arch}`;
+  const platform = thisPlatform();
+  if (platform === undefined) {
+    const why =
+      'WCOL needs glibc or musl, and Node.js does not say that this system has either. ' +
+      'An image such as node:24-slim or node:24-alpine has one.';
+    throw unsupported(why, undefined);
+  }
   if (!PLATFORMS.includes(platform)) {
     const runs = 'WCOL runs on Linux x64 and arm64, macOS arm64 and Windows x64';
     throw unsupported(`${runs}, not on ${platform}.`, undefined);
-  }
-  // Asked first, as npm installs no add-on there, and arm64's loads there though it is untested.
-  if (process.platform === 'linux' && !hasGlibc()) {
-    const why =
-      'WCOL needs glibc, which Alpine and other musl systems do not have. ' +
-      'A Debian image such as node:24-slim has it.';
-    throw unsupported(why, undefined);
   }
   try {
     return /** @type {Addon} */ (createRequire(import.meta.url)(packageOf(platform)));

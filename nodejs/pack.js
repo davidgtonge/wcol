@@ -8,7 +8,7 @@
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { packageOf, PLATFORMS } from './platforms.js';
+import { packageOf, PLATFORMS, thisPlatform } from './platforms.js';
 
 const here = import.meta.dirname;
 const release = join(here, '../rust/target/release');
@@ -33,8 +33,8 @@ function folder(dir, name, fields, files) {
   console.log(to);
 }
 
-function addon(dir, platform = `${process.platform}-${process.arch}`) {
-  const [os, cpu] = platform.split('-');
+function addon(dir, platform = thisPlatform()) {
+  const [os, cpu, libc = 'glibc'] = platform.split('-');
   const { version, homepage, repository, license, engines } = manifest;
   const licences = join(release, 'THIRD-PARTY-LICENSES');
   const fields = {
@@ -46,7 +46,7 @@ function addon(dir, platform = `${process.platform}-${process.arch}`) {
     engines,
     os: [os],
     cpu: [cpu],
-    ...(os === 'linux' && { libc: ['glibc'] }),
+    ...(os === 'linux' && { libc: [libc] }),
     main: 'wcol.node',
   };
   folder(dir, packageOf(platform), fields, {

@@ -1,10 +1,12 @@
 name: npm packages
 
 # The `@wcol/node` package and its add-on for each platform (nodejs/), built, tested and kept as
-# artifacts, for a release's tag:
+# artifacts, for a release's tag or for a branch:
 #   gh workflow run npm.yml -f tag=v0.1.4
+#   gh workflow run npm.yml --ref some-branch
 # A pull request that changes them builds and tests the same, but for macOS, of whose runners
-# GitHub has few. Pushing the tag also publishes them, once the owner approves.
+# GitHub has few, and for musl on arm64. Only pushing the tag publishes them, once the owner
+# approves.
 on:
   push:
     tags: ['v*']
@@ -22,8 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag of the release to build the packages of
-        required: true
+        description: Tag of the release to build the packages of, in place of the branch
 
 permissions:
   contents: read
@@ -41,13 +42,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "linux-arm64", "win32-x64"]' || '["linux-x64", "linux-arm64", "win32-x64", "darwin-arm64"]') }}
-    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","win32-x64":"windows-2022","darwin-arm64":"macos-15"}')[matrix.platform] }}
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "linux-arm64", "linux-x64-musl", "win32-x64"]' || '["linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl", "win32-x64", "darwin-arm64"]') }}
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","linux-x64-musl":"ubuntu-24.04","linux-arm64-musl":"ubuntu-24.04-arm","win32-x64":"windows-2022","darwin-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 45
     defaults:
       run:
         shell: bash
     env:
+      PLATFORM: ${{ matrix.platform }}
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,27 +67,37 @@ jobs:
         if: env.TAG != ''
         working-directory: nodejs
         run: npm version --no-git-tag-version "${TAG#v}"
-      # With the C library of glibc 2.28, the oldest that Node.js 22 runs on.
+      # An add-on uses its system's C library. So on Linux it is built with an old one: glibc 2.28, the
+      # oldest that Node.js 22 runs on, or Alpine 3.22's musl, which Rust links statically by default.
       - name: Build
         working-directory: rust
         env:
           WCOL_VERSION: ${{ env.TAG || 'development build' }}
         run: |
-          rustup show active-toolchain
+          toolchain=$(rustup show active-toolchain)
+          echo "$toolchain"
+          rust=${toolchain%%-*}
           build=(cargo build --release --locked -p wcol-nodejs)
-          if [ "$RUNNER_OS" = Linux ]; then
-            cargo fetch --locked
-            docker run --rm --user "$(id -u):$(id -g)" -e HOME -e WCOL_VERSION -v "$HOME:$HOME" -w "$PWD" \
-              "quay.io/pypa/manylinux_2_28_$(uname -m):2026.12.19-1" \
-              bash -c 'PATH="$HOME/.cargo/bin:$PATH" exec "$@"' _ "${build[@]}"
-          else
-            "${build[@]}"
-          fi
+          container=(docker run --rm --user "$(id -u):$(id -g)" -e HOME -e WCOL_VERSION -v "$HOME:$HOME" -w "$PWD")
+          case "$PLATFORM" in
+            linux-*-musl)
+              cargo fetch --locked
+              "${container[@]}" -e RUSTUP_TOOLCHAIN="$rust" -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
+                "rust:$rust-alpine3.22" "${build[@]}" \
+                --config 'target."cfg(target_env = \"musl\")".rustflags = ["-C", "target-feature=-crt-static"]'
+              ;;
+            linux-*)
+              cargo fetch --locked
+              "${container[@]}" "quay.io/pypa/manylinux_2_28_$(uname -m):2026.12.19-1" \
+                bash -c 'PATH="$HOME/.cargo/bin:$PATH" exec "$@"' _ "${build[@]}"
+              ;;
+            *) "${build[@]}" ;;
+          esac
       - name: Package
         run: |
           scripts/third-party-licences.sh wcol-nodejs > rust/target/release/THIRD-PARTY-LICENSES
           mkdir packages
-          addon=$(node nodejs/pack.js addon nodejs/node_modules)
+          addon=$(node nodejs/pack.js addon nodejs/node_modules "$PLATFORM")
           npm pack --pack-destination packages "$addon"
           ls -l packages "$addon"
           echo "ADDON=$addon" >> "$GITHUB_ENV"
@@ -103,24 +115,37 @@ jobs:
         with:
           name: npm-wcol
           path: ${{ runner.temp }}/wcol-*.tgz
-      - name: Exports one symbol, needs glibc 2.28 or older
+      # Node.js on Alpine needs libgcc_s itself, so a system that has the one has the other.
+      - name: Exports one symbol, and needs no more than its systems have
         if: runner.os == 'Linux'
         run: |
           [ "$(nm -D --defined-only "$ADDON/wcol.node" | awk '{ print $NF }')" = napi_register_module_v1 ]
-          needs=$(objdump -T "$ADDON/wcol.node" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
-          echo "$needs"
-          [ "$(printf '%s\nGLIBC_2.28\n' "$needs" | sort -V | tail -1)" = GLIBC_2.28 ]
+          if [[ "$PLATFORM" = *-musl ]]; then
+            needs=$(objdump -p "$ADDON/wcol.node" | awk '/NEEDED/ { print $2 }' | sort | xargs)
+            echo "$needs"
+            [ "$needs" = "libc.musl-$(uname -m).so.1 libgcc_s.so.1" ]
+          else
+            needs=$(objdump -T "$ADDON/wcol.node" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            echo "$needs"
+            [ "$(printf '%s\nGLIBC_2.28\n' "$needs" | sort -V | tail -1)" = GLIBC_2.28 ]
+          fi
       # `apache-arrow`, by which the tests read an answer. The packages above do without.
       - name: Install what the tests need
-        run: npm ci --ignore-scripts
+        run: |
+          npm ci --ignore-scripts
+          node=node
+          if [[ "$PLATFORM" = *-musl ]]; then
+            node="docker run --rm --user $(id -u):$(id -g) -v $PWD:$PWD -w $PWD node:22-alpine node"
+          fi
+          echo "RUN_NODE=$node" >> "$GITHUB_ENV"
       - name: Tests
-        run: node --test --test-reporter=spec nodejs/test/*.test.js
+        run: $RUN_NODE --test --test-reporter=spec nodejs/test/*.test.js
       - name: What an answer costs
         if: ${{ !cancelled() && env.ADDON && github.event_name == 'pull_request' }}
-        run: node nodejs/test/cost.js
+        run: $RUN_NODE nodejs/test/cost.js
       - name: What a connection saves
         if: ${{ !cancelled() && env.ADDON && github.event_name == 'pull_request' }}
-        run: node nodejs/test/connection-cost.js
+        run: $RUN_NODE nodejs/test/connection-cost.js
 
   # The packages alone, in an empty folder, on images with nothing else.
   install:
@@ -129,8 +154,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [linux-x64, linux-arm64]
-    runs-on: ${{ matrix.platform == 'linux-x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "linux-arm64", "linux-x64-musl"]' || '["linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl"]') }}
+    runs-on: ${{ startsWith(matrix.platform, 'linux-x64') && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      IMAGES: ${{ endsWith(matrix.platform, '-musl') && 'node:22-alpine node:24-alpine node:26-alpine' || 'node:22-bookworm-slim node:24-slim node:26-slim' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -143,28 +171,34 @@ jobs:
           path: packages
       - name: Install
         run: |
-          mkdir app && cd app && npm init -y > "$RUNNER_TEMP/init"
-          npm install --no-audit --no-fund ../packages/*.tgz
-          npm ls --all
+          mkdir app && cd app
+          npm="docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v $GITHUB_WORKSPACE:/repo -w /repo/app ${IMAGES%% *} npm"
+          $npm init -y > "$RUNNER_TEMP/init"
+          $npm install --no-audit --no-fund ../packages/*.tgz
+          $npm ls --all
       - name: Run
         run: |
-          ask() { docker run --rm -v "$PWD:/repo:ro" -w /repo "$@" 2>&1; }
-          sql='SELECT COUNT(*) FROM hits'
-          for image in node:22-bookworm-slim node:24-slim node:26-slim; do
+          ask() { docker run --rm -v "$PWD:/repo:ro" -w /repo/app "$@" 2>&1; }
+          asked=(../data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits')
+          for image in $IMAGES; do
             echo "$image"
-            ask "$image" app/node_modules/.bin/wcol data/hits_subset_500k.parquet "$sql" | grep 500000
+            ask "$image" npx wcol "${asked[@]}" | grep 500000
           done
-          echo 'glibc 2.28'
-          ask -v "$(dirname "$(dirname "$(command -v node)")"):/node:ro" almalinux:8 \
-            /node/bin/node app/node_modules/@wcol/node/cli.js data/hits_subset_500k.parquet "$sql" | grep 500000
-          echo 'musl'
-          ask node:24-alpine app/node_modules/.bin/wcol data/hits_subset_500k.parquet "$sql" | grep 'WCOL needs glibc'
+          if [[ "$PLATFORM" = *-musl ]]; then
+            echo 'Alpine 3.22 and its own Node.js'
+            ask alpine:3.22 sh -c 'apk add --no-cache nodejs > /dev/null && exec node node_modules/@wcol/node/cli.js "$@"' \
+              _ "${asked[@]}" | grep 500000
+          else
+            echo 'glibc 2.28'
+            ask -v "$(dirname "$(dirname "$(command -v node)")"):/node:ro" almalinux:8 \
+              /node/bin/node node_modules/@wcol/node/cli.js "${asked[@]}" | grep 500000
+          fi
 
   # Waits for the owner's approval of the `npm` environment, which only takes `v*` tags. npm takes
   # the packages with no token, as each names this workflow and environment as its trusted
   # publisher, and shows the commit that built them.
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push'
     needs: [addon, install]
     runs-on: ubuntu-24.04
     environment:

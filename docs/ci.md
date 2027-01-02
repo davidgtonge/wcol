@@ -10,7 +10,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `speed-gate` | `native.yml` | PRs that can reach the native engine, push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `low-memory` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
-| `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older C library |
+| `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag, by hand | x86-64, arm64, Windows, Alpine on x86-64; for a tag or by hand also macOS, and Alpine on arm64 | a value unlike the JSON's, a leak, an older C library |
 | `wheel` | `pypi.yml` | PRs that change the Python package, the dbt adapter or the feature matrix, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older C library |
 | `package` | `crates.yml` | PRs that change a crate's manifest, by hand | x86-64 | a crate that does not build from its package, a query of the packages that WCOL has no part in |
 | `adbc` | `adbc.yml` | PRs that change its crate or [its document](adbc.md) | x86-64 | a line of the document, or a client in Python or Rust, that fails with the library loaded |
@@ -124,8 +124,9 @@ The `wcol` command as it is released, in containers that Linux kills at their me
 ## `add-on` and `install`
 
 The `@wcol/node` npm package (`nodejs/`) and its add-on for each platform. `add-on` builds them, on
-Linux against glibc 2.28, the oldest that Node.js 22 runs on, and keeps them as artifacts. Then
-its tests run (`npm run test:nodejs` on your machine):
+Linux against glibc 2.28, the oldest that Node.js 22 runs on, and against the musl of Alpine 3.22,
+and keeps them as artifacts. Then its tests run, for musl in `node:22-alpine` (`npm run test:nodejs`
+on your machine):
 
 - every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows, in
   typed arrays and as Arrow that `apache-arrow` reads, each value against the `wcol` command's JSON;
@@ -137,10 +138,11 @@ its tests run (`npm run test:nodejs` on your machine):
 
 On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in JavaScript each
 way, and `nodejs/test/connection-cost.js` what a connection saves a query. `install` runs the
-packages alone on clean images: Node.js 22, 24 and 26, glibc 2.28, and Alpine, where it expects the
-message that WCOL needs glibc.
+packages alone on clean images: Node.js 22, 24 and 26 on Debian and on Alpine, glibc 2.28, and Alpine
+3.22 with its own Node.js.
 
-Publishing to npm is in the workflow and off, until the repository variable `NPM_PUBLISH` is `on`.
+Only a pushed tag publishes to npm, once the maintainer approves. Run by hand, the workflow builds and
+tests every platform of a branch or a tag.
 
 ## `wheel`
 

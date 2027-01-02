@@ -24,6 +24,7 @@ mod join_plan;
 mod lake_files;
 pub mod late_rows;
 mod logical;
+mod made;
 mod made_rows;
 pub mod output_plan;
 pub mod parquet_concat;

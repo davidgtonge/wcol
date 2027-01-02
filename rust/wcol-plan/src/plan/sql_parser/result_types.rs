@@ -301,6 +301,7 @@ impl<'a> Scope<'_, 'a> {
             | Expr::StarBut(_)
             | Expr::StarOf { .. }
             | Expr::Resolved { .. }
+            | Expr::Found { .. }
             | Expr::ColumnOr { .. } => {
                 return Err(PlanError::Unsupported(
                     "the type of a * or an unsettled name",

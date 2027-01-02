@@ -267,6 +267,9 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
     push_var(out, u64::from(computed.id));
     match &computed.expr {
         ColumnExpr::RowId => out.push(ROW_ID),
+        ColumnExpr::Place { .. } | ColumnExpr::Found { .. } => {
+            unreachable!("a program that looks rows up is opened as planned")
+        }
         ColumnExpr::Constant(Value::Int(value)) => {
             out.push(CONSTANT);
             out.push(INT);

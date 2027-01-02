@@ -554,8 +554,8 @@ fn has_room<'a>(
     let Some((table, column)) = table.zip(column) else {
         return false;
     };
-    let mut columns = table.columns.iter().zip(&table.is_bytes);
-    columns.any(|(own, is_bytes)| same_name(Ident(own), column) && !is_bytes)
+    let mut columns = table.columns.iter().zip(&table.stored);
+    columns.any(|(own, stored)| same_name(Ident(own), column) && !stored.is_bytes())
 }
 
 /// A grouped query whose SELECT list, HAVING or ORDER BY reads subqueries correlated with its

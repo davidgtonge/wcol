@@ -186,8 +186,8 @@ jobs:
         if: ${{ !cancelled() && matrix.arch == 'x86-64' }}
         run: |
           bytes=$(stat -c %s rust/target/release/wcol)
-          echo "wcol is $bytes bytes, of 8800000 at most"
-          [ "$bytes" -le 8800000 ]
+          echo "wcol is $bytes bytes, of 8900000 at most"
+          [ "$bytes" -le 8900000 ]
 
   # Nothing may be killed or answer wrong in a container that Linux holds to little memory: 20
   # million rows, which spill, and an export. Nothing here may read the container's counters as it

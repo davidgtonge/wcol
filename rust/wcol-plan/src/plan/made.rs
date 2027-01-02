@@ -64,10 +64,13 @@ impl Make {
 
 impl SetOf {
     fn read(&self, rows: &[u8]) -> WcolResult<Option<Answer>> {
-        let integers = integers_in(rows, self.column)?;
-        if integers.len() as u64 > self.most {
+        let batches = batches(rows)?;
+        // A NULL is no key, but is one of the rows that the step was cut short at.
+        let given: usize = batches.iter().map(OwnedWcolBatch::row_count).sum();
+        if given as u64 > self.most {
             return Ok(None);
         }
+        let integers = integers_in(&batches, self.column)?;
         if let Some(bits) = Bits::of(integers.iter().copied(), self.room) {
             return Ok(Some(set_of(bits)));
         }
@@ -104,10 +107,10 @@ fn bits(rows: &[u8], of: BitsOf, nulls: Nulls) -> WcolResult<Option<Bits>> {
     Ok(is_of_use.then_some(bits))
 }
 
-/// The integers of column `column` in row frames `rows`, but for its NULLs, which equal no key.
-fn integers_in(rows: &[u8], column: u32) -> WcolResult<Vec<i64>> {
+/// The integers of column `column` of `batches`, but for its NULLs, which equal no key.
+fn integers_in(batches: &[OwnedWcolBatch], column: u32) -> WcolResult<Vec<i64>> {
     let mut integers = Vec::new();
-    for batch in batches(rows)? {
+    for batch in batches {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
         let found = (view.columns.iter()).find(|found| found.column() == column);

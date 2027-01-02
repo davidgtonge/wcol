@@ -169,8 +169,9 @@ impl Joining<'_> {
     }
 }
 
-/// Gives `logical`'s join, where no column of a side is equated with one of the other ([`keys`]), a
-/// key that every pair of rows has: the number 1, which each side computes. Whether it did.
+/// Gives `logical`'s join a key where it has none ([`keys`]): the NULL-safe equalities of an INNER
+/// JOIN's WHERE, or else one that every pair of rows has, the number 1, which each side computes.
+/// Whether it is that one.
 pub(super) fn pair_every_row(
     logical: &mut WcolLogicalPlan,
     on: &mut JoinOn,
@@ -182,6 +183,10 @@ pub(super) fn pair_every_row(
         computed: &logical.computed,
     };
     if !keys(&joining, logical, on, kind).is_empty() {
+        return false;
+    }
+    if kind == Kind::Inner && !on.where_keys.is_empty() {
+        on.keys.append(&mut on.where_keys);
         return false;
     }
     // Past the tables' columns, a row id's place, and the columns computed.

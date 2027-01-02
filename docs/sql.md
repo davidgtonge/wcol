@@ -29,7 +29,7 @@ Inner joins of three or more tables run in the order that should make the fewest
 Refused:
 
 - A join on no equality, or with one in only some branches of an `OR`, of two tables with more than 10 million pairs of rows. Join them on an equality, or make one smaller in a query of its own, with `DISTINCT`, `GROUP BY` or `LIMIT`. A `WHERE` alone does not count.
-- A join on no equality where a side is itself a join, or a query of one: `FROM a, b, c` where nothing equates `c` with the others.
+- A join on no equality where a side is itself a join, or a query of one in the `FROM`, grouped or not: `FROM a, b, c` where nothing equates `c` with the others. The same runs with that side named in a `WITH`: `WITH ab AS (SELECT … FROM a, b WHERE …) SELECT … FROM ab, c`.
 - An equality of floats or of two types between the sides.
 - After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.

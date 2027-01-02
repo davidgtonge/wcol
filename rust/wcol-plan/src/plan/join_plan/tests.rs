@@ -630,6 +630,36 @@ fn each_equality_of_each_side_is_a_key_part() {
     }
 }
 
+/// A NULL-safe equality of an INNER JOIN's WHERE is its key where it has no other: beside another
+/// it is a filter alone. An outer join's WHERE gives no key, as it drops rows of no match.
+#[test]
+fn a_null_safe_equality_of_the_where_is_the_key_of_an_inner_join_without_one() {
+    let keys = |sql: &str| {
+        let sql = format!("SELECT a.id FROM hits a {sql}");
+        let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
+        let keys = joins(&exec)[0].1.keys.iter();
+        keys.map(|key| (key.build.min(key.probe), key.null_safe))
+            .collect::<Vec<_>>()
+    };
+    let constant = (2 * tiny().leaves.len() + 1) as u32;
+    for (sql, expected) in [
+        (", hits b WHERE a.g IS NOT DISTINCT FROM b.g", &[(5, true)][..]),
+        (
+            ", hits b WHERE a.id < b.id AND b.n IS NOT DISTINCT FROM a.n AND NOT a.g IS DISTINCT FROM b.g",
+            &[(1, true), (5, true)],
+        ),
+        (", hits b WHERE a.n = b.n AND a.g IS NOT DISTINCT FROM b.g", &[(1, false)]),
+        ("FULL JOIN hits b ON a.n = b.n WHERE a.g IS NOT DISTINCT FROM b.g", &[(1, false)]),
+    ] {
+        assert_eq!(keys(sql), expected, "{sql}");
+    }
+    let outer = keys("LEFT JOIN hits b ON a.n < b.n WHERE a.g IS NOT DISTINCT FROM b.g");
+    assert!(
+        matches!(outer[..], [(key, false)] if key >= constant),
+        "{outer:?}"
+    );
+}
+
 /// The columns that the build side's scans tell of and the probe side's test, of `sql`'s join of
 /// two tables, on a host of its files whose memory is `memory`: `hits` of `footer`; `few` of a few
 /// rows; `sparse`, whose few rows reach from [`large`]'s least values to its greatest, as do those

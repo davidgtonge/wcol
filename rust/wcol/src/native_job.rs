@@ -248,6 +248,7 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
         dialect: Dialect::default(),
         home: Vec::new(),
         now: None,
+        params: None,
         hints,
     }
 }

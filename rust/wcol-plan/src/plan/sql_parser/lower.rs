@@ -491,6 +491,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         | Expr::Ints(_)
         | Expr::Number(_)
         | Expr::Str(_)
+        | Expr::Param(_)
         | Expr::Null
         | Expr::Resolved { .. }
         | Expr::ColumnOr { .. } => expr.clone(),

@@ -42,6 +42,8 @@ pub(super) enum TokKind {
     /// `1.5` or `1e308`. Integers stay [`TokKind::Int`] so values above 2^53 stay exact.
     Num,
     Str,
+    /// `?`, `?1`, `$1` or `$name`, in place of a value ([`super::params`]).
+    Param,
 
     // keywords
     KwSelect,
@@ -221,6 +223,7 @@ impl<'a> Lexer<'a> {
             }
             b'"' => return self.quoted_ident(start),
             b'\'' => self.text(start)?,
+            b'?' | b'$' if cfg!(feature = "native") => self.parameter(c, start)?,
             _ if is_ident_start(c) => {
                 while let Some(n) = self.peek_byte() {
                     if is_ident_continue(n) {
@@ -265,6 +268,21 @@ impl<'a> Lexer<'a> {
         // To the text's end: a backslash in the literal may be DuckDB's escape of the quote this
         // lexer pairs with the next, and so end it there.
         Err(self.not_sql("unterminated string literal", start, self.len))
+    }
+
+    /// A parameter, from just past its `mark`, which starts at `start`. As after a number, a letter
+    /// that follows its digits starts the next token.
+    fn parameter(&mut self, mark: u8, start: usize) -> PResult<TokKind> {
+        let of_name: fn(u8) -> bool = match self.peek_byte() {
+            Some(c) if is_digit(c) => is_digit,
+            Some(c) if mark == b'$' && is_ident_start(c) => is_ident_continue,
+            _ if mark == b'?' => return Ok(TokKind::Param),
+            _ => return Err(ParseError::unsupported("unexpected character", start)),
+        };
+        while self.peek_byte().is_some_and(of_name) {
+            self.i += 1;
+        }
+        Ok(TokKind::Param)
     }
 
     /// A number, from just past its first digit. A letter or a `_` that follows it starts the next

@@ -3,7 +3,7 @@ import { Connection } from './events.js';
 export { WcolError } from './error.js';
 
 /**
- * @import { Batch, Column, Connection as Connected, Limits, Options, Query as QueryOf, Row, Table, Tables } from './index.d.ts'
+ * @import { Batch, Column, Connection as Connected, Limits, Options, Param, Params, Query as QueryOf, Row, Table, Tables } from './index.d.ts'
  * @import { Answered } from './native.js'
  *
  * A result column as the add-on describes it: `Column` without its values.
@@ -268,9 +268,48 @@ function limitsOf({ threads, memory }, parts) {
   return { threads, memory: memory === undefined ? { part: parts } : { bytes: memory } };
 }
 
-function checked(/** @type {string} */ sql) {
+/**
+ * The value of parameter `name` with the type it has in SQL, as the add-on takes it
+ * (`rust/wcol-nodejs/src/params.rs`): a whole number that a double tells from the next is an
+ * integer, and any other a DOUBLE.
+ * @param {string | number} name
+ * @param {Param} value
+ */
+function given(name, value) {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return { boolean: value };
+  // Half of a surrogate pair is no character, and has no UTF-8.
+  if (typeof value === 'string' && !/\p{Surrogate}/u.test(value)) return { text: value };
+  if (typeof value === 'bigint' && BigInt.asIntN(64, value) === value) return { integer: `${value}` };
+  if (Number.isSafeInteger(value)) return { integer: String(value) };
+  if (Number.isFinite(value)) return { double: String(value) };
+  if (value instanceof Date && value.getUTCFullYear() >= 1 && value.getUTCFullYear() <= 9999) {
+    return { time: value.getTime() };
+  }
+  const may =
+    'null, a boolean, a finite number, a bigint of 64 bits, a string of valid Unicode, or a Date ' +
+    'of the years 1 to 9999';
+  throw new TypeError(`The value of $${name} must be ${may}.`);
+}
+
+/**
+ * What is asked, as the add-on takes it. The values are read now: their array may be another
+ * query's by the time this one runs.
+ * @param {string} sql
+ * @param {Params} [params]
+ */
+function asked(sql, params = []) {
   if (typeof sql !== 'string') throw new TypeError('The SQL must be a string.');
-  return sql;
+  if (typeof params !== 'object' || params === null) {
+    throw new TypeError('params must be an array of values, or an object of them by name.');
+  }
+  /** @type {(readonly [name: string | number, value: Param])[]} */
+  const named = Array.isArray(params)
+    ? // A `?` or `$1` is the parameter of that number. A hole reads as `undefined`.
+      Array.from(params, (/** @type {Param} */ value, at) => /** @type {const} */ ([at + 1, value]))
+    : Object.entries(params);
+  const values = named.map(([name, value]) => /** @type {const} */ ([name, given(name, value)]));
+  return { sql, params: Object.fromEntries(values) };
 }
 
 /**
@@ -283,8 +322,8 @@ export function connect(tables, options = {}) {
   // Its queries never run together, so one may use more than each of `query`'s, which may.
   const limits = limitsOf(options, 2);
   return {
-    query(sql, { signal } = {}) {
-      const request = { sql: checked(sql), ...limits };
+    query(sql, { params, signal } = {}) {
+      const request = { ...asked(sql, params), ...limits };
       return queryOf((form) => connection.events({ ...request, form }, signal));
     },
     close: () => connection.close(),
@@ -298,9 +337,9 @@ export function connect(tables, options = {}) {
  * @param {Options} [options]
  * @returns {QueryOf<R>}
  */
-export function query(tables, sql, { signal, ...options } = {}) {
+export function query(tables, sql, { params, signal, ...options } = {}) {
   const connection = opened(tables);
-  const request = { sql: checked(sql), ...limitsOf(options, 4) };
+  const request = { ...asked(sql, params), ...limitsOf(options, 4) };
   return queryOf(async function* (form) {
     try {
       yield* connection.events({ ...request, form }, signal);

@@ -117,6 +117,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Int(value) => value.to_string(),
         Expr::Number(number) => number.double().unwrap_or_default().to_string(),
         Expr::Str(value) => format!("'{value}'"),
+        Expr::Param(param) => param.name.0.to_string(),
         Expr::Agg {
             func: AggFn::Count,
             arg,

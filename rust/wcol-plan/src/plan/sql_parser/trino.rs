@@ -357,9 +357,11 @@ impl<'c, 'a> Names<'c, 'a> {
                 ..
             } => return Err("IGNORE NULLS inside a call"),
             // No query as written has one.
-            Expr::StarBut(_) | Expr::ColumnOr { .. } | Expr::Resolved { .. } | Expr::Ints(_) => {
-                return Err("a rewritten query")
-            }
+            Expr::StarBut(_)
+            | Expr::ColumnOr { .. }
+            | Expr::Resolved { .. }
+            | Expr::Ints(_)
+            | Expr::Param(_) => return Err("a rewritten query"),
             Expr::StarOf { .. } => return Err("a * of one table, or with EXCLUDE"),
             Expr::Int(_)
             | Expr::Number(_)

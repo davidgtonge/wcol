@@ -1,6 +1,6 @@
 // What a program in TypeScript may write: checked by `npm run typecheck`, never run.
 
-import { query, WcolError, type Batch, type Row } from '../index.js';
+import { connect, query, WcolError, type Batch, type Row } from '../index.js';
 
 export async function reads(signal: AbortSignal): Promise<number> {
   const tables = { hits: { files: ['a.parquet', 'b.parquet'], types: { EventDate: 'DATE' } } } as const;
@@ -11,6 +11,12 @@ export async function reads(signal: AbortSignal): Promise<number> {
     const value: Row[string] | undefined = row.x;
     if (typeof value === 'bigint') return Number(value);
   }
+
+  const given = { params: [1, 2n, 'x', null, true, new Date()] } as const;
+  for await (const row of connect(tables).query('SELECT ?', given)) if (row.x) return 1;
+  query(tables, 'SELECT $a', { params: { a: 1 } });
+  // @ts-expect-error: a list is not a value.
+  query(tables, 'SELECT ?', { params: [[1]] });
 
   const rows = await query<{ n: number; s: bigint }>({ hits: 'a.parquet' }, 'SELECT 1').all();
   const sum: bigint = rows[0]?.s ?? 0n;

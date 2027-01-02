@@ -40,6 +40,8 @@ pub(super) struct Parser<'a> {
     distinct_on: Vec<Expr<'a>>,
     /// Those the WINDOW clause of the query being read names.
     windows: Vec<(Ident<'a>, Over<'a>)>,
+    /// Those of the text.
+    params: Bound<'a>,
 }
 
 /// What a window function is over, as `OVER (...)` or a WINDOW clause writes it.
@@ -82,7 +84,13 @@ impl<'a> Parser<'a> {
             refused: None,
             distinct_on: Vec::new(),
             windows: Vec::new(),
+            params: Bound::default(),
         })
+    }
+
+    /// This, at its text's start, whose parameters are `params`.
+    pub(super) fn with(self, params: Bound<'a>) -> Self {
+        Self { params, ..self }
     }
 
     /// Counts one composite expression node (binary, unary or AND).
@@ -382,11 +390,58 @@ impl<'a> Parser<'a> {
             let t = self.cur;
             self.bump()?;
             Ok(Ident(t.lex))
+        } else if self.at_param() {
+            Err(ParseError::invalid(
+                "a parameter stands for a value, and not for a name",
+                self.cur.start,
+            ))
         } else {
             Err(ParseError::unsupported(
                 "expected identifier",
                 self.cur.start,
             ))
+        }
+    }
+
+    /// Whether the token is a parameter, which a host that takes none has no token for.
+    fn at_param(&self) -> bool {
+        cfg!(feature = "native") && self.cur.kind == TokKind::Param
+    }
+
+    /// The parameter that the token is: where the text may have none, no character of its SQL.
+    fn parse_param(&mut self) -> PResult<Param<'a>> {
+        let at = self.expect(TokKind::Param)?.start;
+        (self.params.at(at)).ok_or(ParseError::unsupported("unexpected character", at))
+    }
+
+    /// A count of rows, or a parameter that stands for one.
+    fn parse_rows(&mut self) -> PResult<u64> {
+        if !self.at_param() {
+            return self.parse_u64();
+        }
+        let param = self.parse_param()?;
+        let rows = match param.value {
+            Value::Int(rows) => u64::try_from(*rows).ok(),
+            _ => None,
+        };
+        rows.ok_or(ParseError::invalid(
+            "a count of rows is a whole number from 0",
+            param.at,
+        ))
+    }
+
+    /// Refuses `keys`, those of a clause from `at`, where a parameter is one of them, as DuckDB
+    /// does: a number written there is a column's place, and a value is none.
+    fn check_keys<'e>(&self, at: usize, keys: impl IntoIterator<Item = &'e Expr<'a>>) -> PResult<()>
+    where
+        'a: 'e,
+    {
+        match (keys.into_iter()).any(|key| matches!(key, Expr::Param(_))) {
+            true => Err(ParseError::invalid(
+                "a parameter as a key of GROUP BY, ORDER BY or DISTINCT ON",
+                at,
+            )),
+            false => Ok(()),
         }
     }
 

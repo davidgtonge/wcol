@@ -32,7 +32,11 @@ impl<'a> Parser<'a> {
                     let order = self.parse_direction()?;
                     by_all::order(&query, order).map_err(|msg| ParseError::unsupported(msg, at))?
                 }
-                false => self.parse_order_list()?,
+                false => {
+                    let keys = self.parse_order_list()?;
+                    self.check_keys(at, keys.iter().map(|key| &key.expr))?;
+                    keys
+                }
             };
         }
         self.keep_first_of(&mut query, keys)?;
@@ -41,17 +45,17 @@ impl<'a> Parser<'a> {
         loop {
             if self.cur.kind == TokKind::KwOffset && query.offset.is_none() {
                 self.bump()?;
-                query.offset = Some(self.parse_u64()?);
+                query.offset = Some(self.parse_rows()?);
                 self.eat_rows()?;
             } else if self.cur.kind == TokKind::KwLimit && query.limit.is_none() {
                 self.bump()?;
-                query.limit = Some(self.parse_u64()?);
+                query.limit = Some(self.parse_rows()?);
             } else if query.limit.is_none() && self.eat_ident_word("fetch")? {
                 if !self.eat_ident_word("first")? && !self.eat_ident_word("next")? {
                     return Err(self.fetch_error());
                 }
-                let counted = self.cur.kind == TokKind::Int;
-                query.limit = Some(if counted { self.parse_u64()? } else { 1 });
+                let counted = self.cur.kind == TokKind::Int || self.at_param();
+                query.limit = Some(if counted { self.parse_rows()? } else { 1 });
                 if !self.eat_rows()? || !self.eat_ident_word("only")? {
                     return Err(self.fetch_error());
                 }
@@ -240,6 +244,7 @@ impl<'a> Parser<'a> {
                 grouped_all = Some(at);
             } else {
                 sets = self.parse_group_by(&mut group_by)?;
+                self.check_keys(at, &group_by)?;
             }
         }
         let having = if self.cur.kind == TokKind::KwHaving {

@@ -13,10 +13,10 @@ use wcol_data::error::WcolResult;
 
 use crate::plan::output_plan::{TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
 use crate::plan::sql_parser::{
-    inline, parse_statement, sql_reads_clock, unnest, KMeansOptions, Names, Statement,
+    bind, inline, parse_statement, sql_reads_clock, unnest, KMeansOptions, Names, Statement,
 };
 
-pub use crate::plan::sql_parser::{at_home, Dialect, JobTime, Sql};
+pub use crate::plan::sql_parser::{at_home, Dialect, JobTime, Params, Sql, Value as ParamValue};
 
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +122,9 @@ pub struct Job {
     /// When it was accepted, which is what its SQL reads the clock as in every graph of every
     /// attempt. A query that does is refused without it.
     pub now: Option<JobTime>,
+    /// The values its SQL's parameters stand for: `None` where the host takes none, and no request
+    /// can give any.
+    pub params: Option<Params>,
     pub hints: PlannerHints,
 }
 
@@ -177,13 +180,14 @@ impl Job {
             dialect: self.dialect,
             home: &self.home,
             now: self.now,
+            params: self.params.as_ref(),
         }
     }
 
     /// Whether its SQL reads the clock, or may: a column too can have such a name.
     pub fn reads_clock(&self) -> WcolResult<bool> {
         Ok(match self.request.sql() {
-            Some(sql) => sql_reads_clock(sql)?,
+            Some(sql) => sql_reads_clock(sql, bind(self.written(sql), &Names::default())?)?,
             None => false,
         })
     }
@@ -231,6 +235,7 @@ pub fn parse_job(body: &str) -> WcolResult<Job> {
         dialect: Dialect::default(),
         home: Vec::new(),
         now: parse_now(value.get("now"))?,
+        params: None,
         hints: parse_hints(&value)?,
     })
 }

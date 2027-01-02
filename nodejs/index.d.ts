@@ -35,7 +35,7 @@ export interface Connection {
    *
    * `signal` ends it, or takes it out of the queue.
    */
-  query<R = Row>(sql: string, options?: { signal?: AbortSignal }): Query<R>;
+  query<R = Row>(sql: string, options?: Asked): Query<R>;
   /**
    * Take no more queries, and close the files once the answers being read, or waited for, have
    * ended. A query read after this fails with `WCOL_CLOSED`.
@@ -69,10 +69,33 @@ export interface Limits {
   memory?: number;
 }
 
-export interface Options extends Limits {
+export interface Asked {
+  /**
+   * What the SQL's parameters stand for: an array for `?`, or for `$1`, `$2` and on, and an object
+   * for `$name`. Each needs a value, and each value a parameter.
+   *
+   * ```js
+   * db.query('SELECT * FROM hits WHERE Title = ? LIMIT ?', { params: [title, 10] });
+   * db.query('SELECT * FROM hits WHERE Title = $title', { params: { title } });
+   * ```
+   */
+  params?: Params;
   /** Ends the query: its reader then gets `signal.reason`. */
   signal?: AbortSignal;
 }
+
+export type Params = readonly Param[] | { readonly [name: string]: Param };
+
+/**
+ * A parameter's value, which is never read as SQL. Its type there:
+ * - a `number` that is a safe integer is an INTEGER or BIGINT, and any other finite one a DOUBLE;
+ * - a `bigint` of 64 bits is an INTEGER or BIGINT;
+ * - a `Date` of the years 1 to 9999 is a TIMESTAMP, in UTC;
+ * - a `string` is text, a `boolean` a BOOLEAN, and `null` is NULL.
+ */
+export type Param = null | boolean | number | bigint | string | Date;
+
+export interface Options extends Limits, Asked {}
 
 /** A query's answer. A loop that ends early stops the query. */
 export interface Query<R = Row> extends AsyncIterable<R> {

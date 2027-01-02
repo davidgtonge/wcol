@@ -332,6 +332,7 @@ impl Server {
                 dialect: self.settings.dialect,
                 home,
                 now: clock(),
+                params: None,
             };
             self.engine.plan(&versions, sql, limits, until)
         })?;

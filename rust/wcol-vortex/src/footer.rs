@@ -4,8 +4,7 @@
 use wcol_data::error::WcolResult;
 
 use crate::flat::{bytes, utf8, Table, Vector};
-use crate::layout::{Column, Layouts};
-use crate::segment::{array_id, ArrayId};
+use crate::layout::{Column, Layouts, Span};
 use crate::types;
 use crate::{damaged, refused};
 
@@ -20,18 +19,26 @@ const MAX_METADATA: u64 = 64 << 20;
 const MAX_IDS: usize = 1024;
 const MAX_ID: usize = 64;
 
+/// What a scan needs to know of a file, or of some of its columns.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Footer {
     pub rows: u64,
     pub columns: Vec<Column>,
-    pub(crate) segments: Vec<Segment>,
-    /// The array encodings' IDs, which a segment's tree names by index.
-    pub(crate) array_ids: Vec<ArrayId>,
+    /// The IDs of the array encodings, which a segment's tree names by index.
+    pub arrays: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Segment {
-    pub offset: u64,
-    pub len: u32,
+impl Footer {
+    /// The same of the columns at `places` alone, in that order.
+    pub fn only(&self, places: &[usize]) -> Self {
+        Self {
+            rows: self.rows,
+            columns: (places.iter())
+                .filter_map(|&place| self.columns.get(place).cloned())
+                .collect(),
+            arrays: self.arrays.clone(),
+        }
+    }
 }
 
 pub enum Opening {
@@ -123,9 +130,8 @@ fn ids(specs: Vector<'_>) -> WcolResult<Vec<&str>> {
 
 fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult<Footer> {
     let footer = Table::root(footer)?;
-    let array_ids = ids(footer.vector(0, 4)?)?
-        .into_iter()
-        .map(array_id)
+    let arrays = (ids(footer.vector(0, 4)?)?.into_iter())
+        .map(str::to_string)
         .collect();
     let layout_ids = ids(footer.vector(1, 4)?)?;
     if footer.vector(3, 4)?.len != 0 || footer.vector(4, 4)?.len != 0 {
@@ -143,7 +149,7 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
         {
             return Err(damaged("a segment past the end of the file"));
         }
-        segments.push(Segment { offset, len });
+        segments.push(Span { offset, len });
     }
 
     // The root's type is a struct (tag 7) of the columns.
@@ -166,6 +172,7 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
     let mut layouts = Layouts {
         ids: layout_ids,
         claimed: vec![false; segments.len()],
+        segments,
         budget: layout.len(),
     };
     let root = Table::root(layout)?;
@@ -189,6 +196,7 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
         let (ty, nullable) = types::column(dtypes.table(i)?)
             .map_err(|e| e.context(format_args!("column {name}")))?;
         let mut column = Column {
+            id: i as u32,
             name,
             ty,
             nullable,
@@ -206,7 +214,6 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
     Ok(Footer {
         rows,
         columns,
-        segments,
-        array_ids,
+        arrays,
     })
 }

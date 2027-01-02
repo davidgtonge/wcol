@@ -1,5 +1,5 @@
-//! What a scan reads next: a Parquet scan's row groups, a CSV scan's splits or the parts of a
-//! table in memory, all of them, or those of the units it claims of its coordinator.
+//! What a scan reads next: a Parquet scan's row groups, a CSV or Vortex file's splits or the parts
+//! of a table in memory, all of them, or those of the units it claims of its coordinator.
 
 use std::collections::{HashMap, VecDeque};
 

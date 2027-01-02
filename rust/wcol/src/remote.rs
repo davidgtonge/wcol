@@ -19,6 +19,8 @@ use wcol_remote::s3::{Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
+#[cfg(feature = "vortex")]
+use crate::footer::is_vortex;
 use crate::footer::{footer_range, is_csv, not_parquet};
 use crate::open_file::{elsewhere, Elsewhere, OpenFile, Place, RemoteVersion, ToOpen};
 use crate::query::{Table, Tables, REMOTE_READS};
@@ -154,7 +156,8 @@ impl Stores {
     }
 }
 
-/// Refuse a `path` that names many files, by any of `wild`, or one that is read as CSV.
+/// Refuse a `path` that names many files, by any of `wild`, or one that is read as CSV or
+/// Vortex.
 fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
     let refused = |why| Err(WcolError::new(ErrorClass::Refused, why));
     if path.contains(wild) {
@@ -163,6 +166,12 @@ fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
     if is_csv(Path::new(path)) {
         return refused(
             "a CSV file is read only from this machine, not from S3 or a URL: copy it here first",
+        );
+    }
+    #[cfg(feature = "vortex")]
+    if is_vortex(Path::new(path)) {
+        return refused(
+            "a Vortex file is read only from this machine, not from S3 or a URL: copy it here first",
         );
     }
     Ok(())

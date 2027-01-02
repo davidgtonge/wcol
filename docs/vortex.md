@@ -1,0 +1,68 @@
+# Vortex files
+
+The native command reads a [Vortex](https://vortex.dev) file as a table, when it is built to:
+
+```text
+cargo build --release -p wcol --bin wcol --features native,vortex
+wcol hits.vortex 'SELECT RegionID, COUNT(*) FROM hits GROUP BY RegionID'
+```
+
+The code is behind the `vortex` cargo feature, which is off: the released programs do not have it,
+and the browser and Workers do not read Vortex. Without it, such a file is `not a Parquet file`.
+
+A file is Vortex if its name ends in `.vortex`. A table of Vortex has one file, and a query may join
+it with other tables, of Vortex, CSV or Parquet.
+
+## How it is read
+
+Planning (`wcol-plan/src/plan/vortex.rs`) reads the footer, at the end of the file: the columns,
+their types, the rows, and where each column's chunks lie. It cuts the rows into splits, which scans
+claim as they claim the row groups of a Parquet file. A scan (`wcol-exec/src/tasks/scan/vortex.rs`)
+reads the segments of the columns that the query uses, and no others, and `wcol-vortex` decodes
+them into the batches that every scan lends. From there the query runs as over Parquet.
+
+**Splits** have up to 131,072 rows, and more in a file of over 33 million. Columns have chunks of
+their own, often of other lengths, so a split ends where a cut divides the fewest bytes of the
+columns read: at the end of every column's chunk if there is such a place, in the second half of the
+split. A chunk that is cut is read by both scans, and each decodes only its own rows of it.
+
+**Nothing is skipped.** The reader does not use the file's statistics, so a filter decodes every row
+of its columns. `COUNT(*)` alone reads only the footer.
+
+**A segment is held whole** while its rows are read, one for each column. So a scan needs the
+largest segment of each column that it reads, and room to decode into. If `--memory` has less, the
+query is refused before it runs, and the message names the column that takes the most and the size
+of its largest segment. Fewer `--threads` leave more for each scan.
+
+## What is read
+
+Files as the default writer of Vortex gives them for numbers, booleans and text, NULLs included, of
+the frozen edition `core2026.08.1`. Tested with files of `vortex-data` 0.99.0.
+
+| The file's type | In a query |
+|---|---|
+| `bool` | BOOLEAN |
+| `i8` to `i32`, `u8`, `u16` | INTEGER |
+| `i64`, `u32` | BIGINT |
+| `f32`, `f64` | FLOAT, DOUBLE |
+| `utf8` | VARCHAR |
+| `binary` | BLOB |
+
+`--types COLUMN=DATE` or `TIMESTAMP_S` reads whole numbers as dates or times, as it does in a
+Parquet file.
+
+## What is refused
+
+Each with a message that names it:
+
+- A file with a column of another type, such as a date, a time, a decimal, `u64`, a list or a struct,
+  even if the query does not use the column.
+- A column in a layout or an encoding that is not read, such as the `vortex.pco` and `vortex.zstd` of
+  the compact writer. The query is refused when it reads that column.
+- Several files as one table, and a file in S3 or at a URL.
+- A text value longer than 2 MiB.
+
+A damaged file is an error and never a crash. The format has no checksum of its data, so damage that
+still decodes gives wrong values, as in any file without one.
+
+[The design](diary/decisions/vortex-scanner.md) says why it is built as it is.

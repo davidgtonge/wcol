@@ -4,6 +4,8 @@
 #![allow(dead_code, reason = "each test binary uses its part")]
 
 use std::fmt::Write;
+use std::ops::Range;
+use std::sync::Arc;
 
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{FloatValues, IntValues, WcolColumn};
@@ -95,6 +97,9 @@ fn add_column(digest: &mut Digest, column: &WcolColumn<'_>, rows: usize) {
 pub struct Run {
     pub batch_rows: usize,
     pub memory_bytes: usize,
+    pub text_bytes: usize,
+    /// The rows read, one range after another: all of the file's, if none is given.
+    pub rows: Vec<Range<u64>>,
     /// Completes the reads in flight in an order of this seed's.
     pub seed: u64,
 }
@@ -104,6 +109,8 @@ impl Default for Run {
         Self {
             batch_rows: 8192,
             memory_bytes: 256 << 20,
+            text_bytes: 256 << 20,
+            rows: Vec::new(),
             seed: 1,
         }
     }
@@ -149,30 +156,37 @@ pub fn text(file: &[u8]) -> WcolResult<Vec<Option<Vec<u8>>>> {
     Ok(rows)
 }
 
-/// Gives `each` the batches of a scan of `columns` of `file`.
+/// Gives `each` the batches of a scan of `columns` of `file`. Returns the reads it took.
 pub fn batches(
     file: &[u8],
     columns: &[usize],
     run: &Run,
     mut each: impl FnMut(&Batch<'_>),
-) -> WcolResult<()> {
+) -> WcolResult<usize> {
+    let footer = footer(file, 1 << 16)?.only(columns);
+    let whole = std::iter::once(0..footer.rows);
+    let mut rows = whole
+        .filter(|_| run.rows.is_empty())
+        .chain(run.rows.clone());
     let mut scanner = Scanner::new(
-        footer(file, 1 << 16)?,
+        Arc::new(footer),
         Config {
-            columns: columns.to_vec(),
             batch_rows: run.batch_rows,
             memory_bytes: run.memory_bytes,
+            text_bytes: run.text_bytes,
         },
     )?;
     let mut rng = Rng(run.seed);
     // The reads asked for and not answered: their operation, place and length.
     let mut reads: Vec<(u64, usize, usize)> = Vec::new();
     let mut event = Event::Poll;
+    let mut asked = 0;
     // Far more steps than a scan of any fixture takes: a scan that does not end fails.
     for _ in 0..10_000_000 {
         match scanner.step(event)? {
             Action::Read { op, offset, len } => {
                 reads.push((op, offset as usize, len));
+                asked += 1;
                 event = Event::Poll;
             }
             Action::Wait => {
@@ -189,7 +203,13 @@ pub fn batches(
                 each(&batch);
                 event = Event::Poll;
             }
-            Action::Done => return Ok(()),
+            Action::Done => match rows.next() {
+                Some(rows) => {
+                    scanner.start(rows)?;
+                    event = Event::Poll;
+                }
+                None => return Ok(asked),
+            },
         }
     }
     panic!("the scan does not end");

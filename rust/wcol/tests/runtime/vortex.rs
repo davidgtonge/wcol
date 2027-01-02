@@ -1,0 +1,212 @@
+//! Vortex files as tables, as `wcol` reads them (`docs/vortex.md`): each query answers as it does
+//! over the same rows of Parquet. The files are `wcol-vortex`'s fixtures, by the official writer.
+
+#[path = "../common/jobs.rs"]
+mod jobs;
+#[path = "../common/temp.rs"]
+mod temp;
+
+use std::path::{Path, PathBuf};
+
+use jobs::{same_answer, staged_tables_answer, table_answer, Failed, FileRun, FILE_BUDGET};
+use temp::TempPath;
+use wcol_data::error::ErrorClass;
+use wcol_host::run_native::Threads;
+
+fn fixture(name: &str) -> PathBuf {
+    let fixtures = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../wcol-vortex/tests/fixtures"
+    );
+    Path::new(fixtures).join(name)
+}
+
+fn run(threads: usize, budget: u64) -> FileRun<'static> {
+    FileRun {
+        table: "t",
+        types: &[("day", "DATE")],
+        batch_rows: 32_768,
+        nodes: threads as u32,
+        executor: Threads::new(threads).into(),
+        budget: Some(budget),
+        hash_reducers: None,
+    }
+}
+
+/// `small`'s columns have no `day` to type.
+fn untyped(threads: usize) -> FileRun<'static> {
+    FileRun {
+        types: &[],
+        ..run(threads, FILE_BUDGET)
+    }
+}
+
+/// 300,000 rows, which several scans share, with NULLs in most columns.
+const LONG: [&str; 20] = [
+    "SELECT COUNT(*) FROM t",
+    "SELECT COUNT(*), COUNT(code), COUNT(amount), COUNT(price), COUNT(paid), COUNT(word) FROM t",
+    "SELECT MIN(day), MAX(day), MIN(amount), MAX(amount), MIN(word), MAX(page) FROM t",
+    "SELECT SUM(code), AVG(amount), SUM(price), SUM(minute) FROM t",
+    "SELECT COUNT(*) FROM t WHERE code > 20 AND word <> 'one'",
+    "SELECT COUNT(*) FROM t WHERE word IS NULL OR paid IS NULL",
+    "SELECT COUNT(*) FROM t WHERE page LIKE '%99%'",
+    "SELECT COUNT(DISTINCT page), COUNT(DISTINCT amount) FROM t",
+    "SELECT code, COUNT(*) FROM t GROUP BY code ORDER BY code",
+    "SELECT word, paid, COUNT(*), SUM(amount) FROM t GROUP BY word, paid ORDER BY word, paid",
+    "SELECT page, COUNT(*) AS c, MAX(price) FROM t GROUP BY page ORDER BY c DESC, page LIMIT 20",
+    "SELECT page, minute, COUNT(*) AS c FROM t GROUP BY page, minute ORDER BY page, minute LIMIT 50",
+    "SELECT word, COUNT(DISTINCT minute) FROM t GROUP BY word ORDER BY word",
+    "SELECT day, COUNT(*) FROM t WHERE day >= DATE '2011-02-01' GROUP BY day ORDER BY day",
+    "SELECT length(page) AS l, COUNT(*) FROM t GROUP BY l ORDER BY l",
+    "SELECT upper(word) AS w, AVG(price) FROM t GROUP BY w ORDER BY w",
+    "SELECT * FROM t WHERE amount IS NOT NULL ORDER BY amount DESC, minute LIMIT 10",
+    "SELECT minute, word FROM t WHERE minute BETWEEN 2182 AND 2186 ORDER BY minute, word",
+    "SELECT page, minute FROM t ORDER BY page DESC, minute LIMIT 7 OFFSET 1000",
+    "SELECT minute, ROW_NUMBER() OVER (PARTITION BY word ORDER BY minute) AS r FROM t ORDER BY r DESC, minute LIMIT 5",
+];
+
+/// One query's answer over both files.
+fn assert_same(name: &str, sql: &str, run: &FileRun<'_>) {
+    let answer = |kind: &str| {
+        table_answer(&fixture(&format!("{name}.{kind}")), sql, run)
+            .unwrap_or_else(|why| panic!("{sql}, over {kind}: {why}"))
+    };
+    let (vortex, parquet) = (answer("vortex"), answer("parquet"));
+    let rows = |answer: &str| answer.split_once("\"rows\":").map(|(_, rows)| rows.to_owned());
+    assert!(rows(&parquet).is_some_and(|rows| rows != "[]}"), "{sql}");
+    assert!(
+        same_answer(&vortex, &parquet, true),
+        "{sql}\nover Vortex: {vortex}\nover Parquet: {parquet}"
+    );
+}
+
+#[test]
+fn queries_answer_as_over_parquet_on_one_thread_and_on_four() {
+    for sql in LONG {
+        for threads in [1, 4] {
+            assert_same("long", sql, &run(threads, FILE_BUDGET));
+        }
+    }
+}
+
+/// Groups and sorts that do not fit are spilled, and what a scan holds is within the budget.
+#[test]
+fn queries_answer_as_over_parquet_in_little_memory() {
+    for sql in LONG {
+        assert_same("long", sql, &run(2, 24 << 20));
+    }
+}
+
+/// Every encoding and type that is read, each with NULLs and without.
+#[test]
+fn every_column_reads_as_over_parquet() {
+    let leaves = table_answer(&fixture("small.parquet"), "SELECT * FROM t LIMIT 1", &untyped(1));
+    let answer: serde_json::Value = serde_json::from_str(&leaves.unwrap()).unwrap();
+    let columns = answer["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 43);
+    for column in columns {
+        let column = column.as_str().or(column["name"].as_str()).unwrap();
+        let sql = format!(
+            "SELECT {column}, COUNT(*) FROM t GROUP BY {column} ORDER BY COUNT(*) DESC, {column}"
+        );
+        // A binary value is no text to print.
+        if column != "text_binary" {
+            assert_same("small", &sql, &untyped(2));
+        }
+        let sql = format!("SELECT COUNT({column}), COUNT(DISTINCT {column}) FROM t");
+        assert_same("small", &sql, &untyped(2));
+    }
+}
+
+#[test]
+fn a_vortex_table_joins_a_parquet_one() {
+    let tables = |left: &str, right: &str| {
+        let [left, right] = [left, right].map(|name| vec![fixture(name)]);
+        [("l", left), ("t", right)]
+    };
+    for sql in [
+        "SELECT t.word, COUNT(*), SUM(l.i32) FROM t JOIN l ON t.code = l.narrow GROUP BY t.word \
+         ORDER BY t.word",
+        "SELECT t.minute, l.text_few FROM l LEFT JOIN t ON l.few = t.amount ORDER BY 2, 1 LIMIT 9",
+    ] {
+        let run = run(4, FILE_BUDGET);
+        let answer = |left, right| staged_tables_answer(&tables(left, right), sql, &run).unwrap();
+        let expected = answer("small.parquet", "long.parquet");
+        for (left, right) in [
+            ("small.vortex", "long.parquet"),
+            ("small.parquet", "long.vortex"),
+            ("small.vortex", "long.vortex"),
+        ] {
+            let joined = answer(left, right);
+            assert!(same_answer(&joined, &expected, true), "{left}, {right}: {joined}");
+        }
+    }
+}
+
+#[test]
+fn a_file_of_no_row_answers() {
+    for (sql, rows) in [
+        ("SELECT COUNT(*), SUM(i32) FROM t", "[[0,null]]"),
+        ("SELECT i32 FROM t", "[]"),
+    ] {
+        let answer = table_answer(&fixture("empty.vortex"), sql, &untyped(2)).unwrap();
+        assert!(answer.ends_with(&format!("\"rows\":{rows}}}")), "{answer}");
+    }
+}
+
+#[test]
+fn what_is_not_read_is_refused_by_name() {
+    let (file, run) = (fixture("long.vortex"), run(1, FILE_BUDGET));
+    let two = [("t", vec![file.clone(), file.clone()])];
+    let (failed, why) = staged_tables_answer(&two, "SELECT COUNT(*) FROM t", &run).unwrap_err();
+    assert_eq!((failed, why.class()), (Failed::Planning, ErrorClass::Refused));
+    let message = "table t has several files: a table of Vortex has one";
+    assert!(why.to_string().contains(message), "{why}");
+}
+
+/// A budget that a column's segment does not fit says so, and which column's.
+#[test]
+fn a_budget_too_small_names_the_column_that_needs_more() {
+    let strings = fixture("strings.vortex");
+    let run = FileRun {
+        budget: Some(1 << 20),
+        ..untyped(1)
+    };
+    let why = table_answer(&strings, "SELECT MAX(names), MAX(noise) FROM t", &run).unwrap_err();
+    assert_eq!(why.class(), ErrorClass::Refused, "{why}");
+    for part in ["Column ", "its largest segment, which is held whole, is "] {
+        assert!(why.to_string().contains(part), "{why}");
+    }
+}
+
+/// Whatever byte is wrong, a query ends in an answer or an error that names no fault of WCOL's.
+#[test]
+fn a_damaged_file_is_an_error_or_an_answer() {
+    let whole = std::fs::read(fixture("small.vortex")).unwrap();
+    let damaged = TempPath::new("damaged.vortex");
+    let sql = "SELECT i32_nulls, runs, sparse, text_few, text_urls_nulls, COUNT(*) FROM t \
+               GROUP BY ALL ORDER BY ALL LIMIT 3";
+    let mut errors = 0;
+    let mut answer = |bytes: &[u8], what: &str| {
+        std::fs::write(&*damaged, bytes).unwrap();
+        if let Err(why) = table_answer(&damaged, sql, &untyped(2)) {
+            let class = why.class();
+            assert!(
+                matches!(class, ErrorClass::BadInput | ErrorClass::Refused),
+                "{what}: {class:?}: {why}"
+            );
+            errors += 1;
+        }
+    };
+    for len in (0..whole.len()).step_by(whole.len() / 60) {
+        answer(&whole[..len], &format!("cut to {len} bytes"));
+    }
+    let footer = whole.len() - (6 << 10);
+    let places = (0..footer).step_by(1201).chain((footer..whole.len()).step_by(37));
+    for at in places {
+        let mut bytes = whole.clone();
+        bytes[at] ^= 0xff;
+        answer(&bytes, &format!("byte {at} flipped"));
+    }
+    assert!(errors > 100, "damage found only {errors} times");
+}

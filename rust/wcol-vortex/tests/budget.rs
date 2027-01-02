@@ -6,7 +6,7 @@ mod make;
 mod support;
 
 use make::File;
-use support::{scan, Run};
+use support::{batches, footer, Run};
 
 const ENTRIES: usize = 4;
 const ENTRY: usize = 100_000;
@@ -36,8 +36,16 @@ fn numbers(buffer: u16) -> make::Fb {
     make::node(make::PRIMITIVE, Vec::new(), Vec::new(), &[buffer])
 }
 
-/// The file reads with room for two of each entry and is refused with room for one: what is
-/// held and what comes of it are counted together.
+/// The rows of each batch of a file's one column, or why it does not read.
+fn batch_rows(file: &[u8], run: &Run) -> Result<Vec<usize>, String> {
+    let mut rows = Vec::new();
+    batches(file, &[0], run, |batch| rows.push(batch.rows))
+        .map(|_| rows)
+        .map_err(|error| error.to_string())
+}
+
+/// The file reads in one batch with room for two of each entry, and does not with room for one:
+/// what is held and what comes of it are counted together.
 fn assert_counted(file: File) {
     let segments: usize = file.segments.iter().map(Vec::len).sum();
     let file = file.bytes();
@@ -47,14 +55,11 @@ fn assert_counted(file: File) {
             memory_bytes: segments + 5 * ENTRIES + spare,
             ..Run::default()
         };
-        scan(&file, &[0], &run).map(|read| read[0].rows)
+        batch_rows(&file, &run)
     };
-    assert_eq!(read(TWICE).map_err(|e| e.to_string()), Ok(ENTRIES as u64));
-    let error = read(ONCE).err().map(|error| error.to_string());
-    assert!(
-        error.as_ref().is_some_and(|e| e.contains("budget")),
-        "held the text twice in room for it once: {error:?}"
-    );
+    assert_eq!(read(TWICE), Ok(vec![ENTRIES]));
+    let held = "held the text twice in room for it once";
+    assert_ne!(read(ONCE), Ok(vec![ENTRIES]), "{held}");
 }
 
 #[test]
@@ -141,14 +146,61 @@ fn onpairs_codes_count_against_the_budget_while_they_are_held() {
             memory_bytes: len + 5 * 4 + spare,
             ..Run::default()
         };
-        scan(&file, &[0], &run)
-            .map(|read| read[0].rows)
-            .map_err(|error| error.to_string())
+        batch_rows(&file, &run)
     };
-    assert_eq!(read(12 + 3 * 8), Ok(4));
-    let short = read(12 + 3 * 8 - 1);
-    assert!(
-        short.as_ref().is_err_and(|error| error.contains("budget")),
-        "{short:?}"
+    assert_eq!(read(12 + 3 * 8), Ok(vec![4]));
+    assert_ne!(read(12 + 3 * 8 - 1), Ok(vec![4]));
+}
+
+/// A file of the rows of [`texts`].
+fn plain_texts() -> Vec<u8> {
+    let (node, bytes, offsets) = texts();
+    let segment = make::segment(node, &[&bytes, &offsets]);
+    let column = make::flat(ENTRIES as u64, 0);
+    File::of(make::utf8(), ENTRIES as u64, column, vec![segment]).bytes()
+}
+
+/// How long a file's text is once read is not in its footer.
+#[test]
+fn a_batch_holds_as_many_rows_as_their_text_has_room_for() {
+    let file = plain_texts();
+    let segment = footer(&file, 1 << 16).expect("a footer").columns[0].chunks[0].segment;
+    let fixed = segment.len as usize + 5 * ENTRIES;
+    let rows = |memory_bytes, text_bytes| {
+        let run = Run {
+            batch_rows: ENTRIES,
+            memory_bytes,
+            text_bytes,
+            ..Run::default()
+        };
+        batch_rows(&file, &run)
+    };
+    let much = 1 << 30;
+    assert_eq!(rows(much, much), Ok(vec![4]));
+    assert_eq!(rows(much, 2 * ENTRY), Ok(vec![2, 2]));
+    assert_eq!(rows(fixed + 3 * ENTRY, much), Ok(vec![2, 2]));
+    assert_eq!(rows(fixed + ENTRY, ENTRY), Ok(vec![1; 4]));
+    for short in [rows(much, ENTRY - 1), rows(fixed + ENTRY - 1, much)] {
+        assert!(
+            short.as_ref().is_err_and(|error| error.contains("text")),
+            "{short:?}"
+        );
+    }
+}
+
+#[test]
+fn a_segment_that_does_not_fit_is_named() {
+    let file = plain_texts();
+    let footer = footer(&file, 1 << 16).expect("a footer");
+    let segment = footer.columns[0].chunks[0].segment.len as usize;
+    let least = segment + 5 * ENTRIES;
+    assert_eq!(footer.least_bytes(ENTRIES, least).ok(), Some(least));
+    let error = footer
+        .least_bytes(ENTRIES, least - 1)
+        .map_err(|e| e.to_string());
+    let why = format!(
+        "has {}. Column c takes {least}, and its largest segment",
+        least - 1
     );
+    assert!(error.as_ref().is_err_and(|e| e.contains(&why)), "{error:?}");
 }

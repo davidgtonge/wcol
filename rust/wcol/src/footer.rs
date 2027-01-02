@@ -1,4 +1,4 @@
-//! What planning reads of a file: a Parquet file's footer, or samples of a CSV file.
+//! What planning reads of a file: a Parquet or Vortex file's footer, or samples of a CSV file.
 
 use std::fs::File;
 use std::ops::Range;
@@ -11,12 +11,14 @@ use wcol_parquet::footer::metadata_range;
 use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]
 use wcol_plan::plan::csv::CsvFile;
+#[cfg(feature = "vortex")]
+use wcol_plan::plan::vortex::VortexFile;
 use wcol_plan::plan::TableFile;
 
 use wcol_host::file_at::{read_exact_at, storage_failed};
 
-/// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or
-/// else a Parquet file's footer.
+/// What planning reads of a table's `file`, at `path`: samples of a CSV file or a Vortex file's
+/// footer, by its name, or else a Parquet file's footer.
 pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
     #[cfg(feature = "csv")]
     if is_csv(path) {
@@ -32,7 +34,20 @@ pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
         })?;
         return Ok(TableFile::Csv(Arc::new(csv)));
     }
-    #[cfg(not(feature = "csv"))]
+    #[cfg(feature = "vortex")]
+    if is_vortex(path) {
+        let bytes = (file
+            .metadata()
+            .map_err(|err| storage_failed("Vortex", err))?)
+        .len();
+        let vortex = VortexFile::open(bytes, |offset, len| {
+            let mut bytes = vec![0; len];
+            read_exact_at(file, &mut bytes, offset).map_err(|err| storage_failed("Vortex", err))?;
+            Ok(bytes)
+        })?;
+        return Ok(TableFile::Vortex(Arc::new(vortex)));
+    }
+    #[cfg(not(any(feature = "csv", feature = "vortex")))]
     let _ = path;
     Ok(TableFile::Parquet(footer(file)?))
 }
@@ -44,6 +59,14 @@ pub(crate) fn is_csv(path: &Path) -> bool {
     let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
     let plain = compressed.unwrap_or(&name);
     plain.ends_with(".csv") || plain.ends_with(".tsv")
+}
+
+/// Whether `path` names a Vortex file.
+#[cfg(feature = "vortex")]
+pub(crate) fn is_vortex(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".vortex")
 }
 
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the

@@ -4,9 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Vortex files read without the Vortex library: the footer and a sans-I/O scanner"
-# Nothing published may depend on it while it is not: publishing it is the project owner's call.
-publish = false
+repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true

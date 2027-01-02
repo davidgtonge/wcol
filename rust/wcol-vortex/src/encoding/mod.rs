@@ -33,23 +33,37 @@ pub(crate) type Cache<V> = HashMap<usize, V>;
 
 /// What is left of the budget for dictionaries and text. Everything that holds either takes it
 /// from here before it grows.
-pub(crate) struct Room(Cell<usize>);
+pub(crate) struct Room {
+    left: Cell<usize>,
+    lacked: Cell<bool>,
+}
 
 impl Room {
     pub fn new(bytes: usize) -> Self {
-        Self(Cell::new(bytes))
+        Self {
+            left: Cell::new(bytes),
+            lacked: Cell::new(false),
+        }
     }
 
     /// Takes `bytes`, or refuses `what` they are for.
     pub fn take(&self, bytes: usize, what: &'static str) -> WcolResult<()> {
-        let left = self.0.get().checked_sub(bytes);
-        self.0.set(left.ok_or_else(|| refused(what))?);
+        let Some(left) = self.left.get().checked_sub(bytes) else {
+            self.lacked.set(true);
+            return Err(refused(what));
+        };
+        self.left.set(left);
         Ok(())
     }
 
     /// Returns what was taken for something now dropped.
     pub fn give(&self, bytes: usize) {
-        self.0.set(self.0.get().saturating_add(bytes));
+        self.left.set(self.left.get().saturating_add(bytes));
+    }
+
+    /// Whether it refused anything: fewer rows may fit.
+    pub fn lacked(&self) -> bool {
+        self.lacked.get()
     }
 }
 

@@ -23,6 +23,7 @@ It needs Rust 1.94.
 | `zstd` | Parquet's ZSTD pages. Needs a C compiler | +6 |
 | `gzip` | Parquet's GZIP pages | +4 |
 | `csv` | CSV files | 0 |
+| `vortex` | [Vortex files](vortex.md) | +6 |
 | the crate `wcol-arrow` | Tables and answers as the `arrow` crates' `RecordBatch` | +28 |
 
 **You do not need `wcol-arrow` to use Arrow.** `wcol` alone gives an answer as an

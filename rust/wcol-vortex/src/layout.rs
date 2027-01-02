@@ -15,25 +15,37 @@ use crate::{damaged, refused};
 /// Deeper than a writer nests a column's layouts.
 const MAX_DEPTH: u32 = 16;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Column {
+    /// Its place among the file's columns.
+    pub id: u32,
     pub name: String,
     pub ty: Type,
     pub nullable: bool,
-    pub(crate) chunks: Vec<Chunk>,
-    pub(crate) dictionaries: Vec<Dictionary>,
+    /// All of its rows, in order.
+    pub chunks: Vec<Chunk>,
+    pub dictionaries: Vec<Dictionary>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Chunk {
+/// A segment's bytes in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub offset: u64,
+    pub len: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chunk {
     pub rows: u64,
-    pub segment: usize,
+    pub segment: Span,
     /// The dictionary of [`Column::dictionaries`] whose codes the segment holds.
-    pub dictionary: Option<usize>,
+    pub dictionary: Option<u32>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Dictionary {
-    pub segment: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dictionary {
+    pub segment: Span,
+    /// Its entries.
     pub len: u64,
     pub codes: PType,
 }
@@ -41,7 +53,8 @@ pub(crate) struct Dictionary {
 pub(crate) struct Layouts<'a> {
     /// The file's layout IDs, which a node names by index.
     pub ids: Vec<&'a str>,
-    /// The segments a chunk or a dictionary holds. Layout nodes may be shared (the writer shares
+    pub segments: Vec<Span>,
+    /// Which of the segments a chunk or a dictionary holds. Layout nodes may be shared (the writer shares
     /// those of no rows), but a segment with rows is one layout's, so there are no more chunks
     /// and dictionaries than segments however the nodes are shared.
     pub claimed: Vec<bool>,
@@ -78,11 +91,11 @@ impl<'a> Layouts<'a> {
         Ok(segment)
     }
 
-    fn claim(&mut self, segment: usize) -> WcolResult<usize> {
+    fn claim(&mut self, segment: usize) -> WcolResult<Span> {
         if mem::replace(&mut self.claimed[segment], true) {
             return Err(damaged("a segment in two layouts"));
         }
-        Ok(segment)
+        Ok(self.segments[segment])
     }
 
     /// Adds `node`'s chunks to `column`. Returns its rows.
@@ -90,7 +103,7 @@ impl<'a> Layouts<'a> {
         &mut self,
         node: Table<'a>,
         column: &mut Column,
-        dictionary: Option<usize>,
+        dictionary: Option<u32>,
         depth: u32,
     ) -> WcolResult<u64> {
         if depth > MAX_DEPTH {
@@ -150,7 +163,8 @@ impl<'a> Layouts<'a> {
                     len: values.u64(1)?,
                     codes,
                 });
-                let of = column.dictionaries.len() - 1;
+                // No more than the segment map's entries, whose bytes are bounded.
+                let of = column.dictionaries.len() as u32 - 1;
                 self.chunks(child(1)?, column, Some(of), depth + 1)?
             }
             _ => return Err(refused(format_args!("the layout {id}"))),

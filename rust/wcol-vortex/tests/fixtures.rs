@@ -3,7 +3,7 @@
 
 mod support;
 
-use support::{footer, scan, Run};
+use support::{batches, footer, scan, Run};
 
 fn fixture(name: &str) -> (Vec<u8>, Vec<String>) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -89,4 +89,60 @@ fn a_column_may_be_left_out() {
     assert!(scan(&file, &[], &Run::default())
         .expect("a scan of no columns")
         .is_empty());
+}
+
+/// Scans share a file by its rows, which may be cut within any column's chunks.
+#[test]
+fn rows_read_in_parts_are_those_read_at_once() {
+    for name in ["small", "numbers", "strings", "fsst"] {
+        let (file, expected) = fixture(name);
+        let rows = footer(&file, 1 << 16).expect("a footer").rows;
+        let columns: Vec<usize> = (0..expected.len()).collect();
+        for cuts in [vec![1], vec![rows / 2], vec![1000, 1001, rows - 1]] {
+            let mut ends = cuts.clone();
+            ends.push(rows);
+            let starts = std::iter::once(0).chain(cuts);
+            let run = Run {
+                rows: starts.zip(ends).map(|(start, end)| start..end).collect(),
+                ..Run::default()
+            };
+            let read = scan(&file, &columns, &run).expect("a scan");
+            for (read, expected) in read.iter().zip(&expected) {
+                assert_eq!(read.line(), *expected, "{name}, {:?}", run.rows);
+            }
+        }
+    }
+}
+
+/// What a scan holds of a segment or a dictionary when its rows end serves the rows after them.
+#[test]
+fn rows_that_go_on_where_the_last_ended_read_nothing_twice() {
+    let (file, expected) = fixture("small");
+    let rows = footer(&file, 1 << 16).expect("a footer").rows;
+    let columns: Vec<usize> = (0..expected.len()).collect();
+    let reads = |rows| {
+        let run = Run {
+            rows,
+            ..Run::default()
+        };
+        batches(&file, &columns, &run, |_| {}).expect("a scan")
+    };
+    let (at_once, in_parts) = (reads(vec![]), reads(vec![0..500, 500..501, 501..rows]));
+    assert_eq!(in_parts, at_once);
+}
+
+#[test]
+fn rows_past_the_file_are_refused() {
+    let (file, _) = fixture("small");
+    let rows = footer(&file, 1 << 16).expect("a footer").rows;
+    let read = |from: u64| {
+        let run = Run {
+            rows: vec![0..1, from..rows + 1],
+            ..Run::default()
+        };
+        scan(&file, &[0], &run).map(drop).map_err(|e| e.to_string())
+    };
+    let why = Err("a scan of rows the file lacks".to_string());
+    assert_eq!(read(1), why);
+    assert_eq!(read(rows + 2), why);
 }

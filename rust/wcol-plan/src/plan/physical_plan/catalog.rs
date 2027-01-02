@@ -476,7 +476,7 @@ impl ParquetMetadataCatalog {
     }
 
     /// A table of `leaves` whose files say nothing of their values.
-    #[cfg(any(feature = "csv", feature = "native"))]
+    #[cfg(any(feature = "csv", feature = "native", feature = "vortex"))]
     pub(crate) fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
         Self {
             leaves: (leaves.iter().map(|leaf| LeafStats::of(leaf.physical))).collect(),

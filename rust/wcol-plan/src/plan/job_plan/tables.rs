@@ -8,6 +8,8 @@ use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::refusal::{bad_input, refused};
 use crate::plan::sources::Sources;
 use crate::plan::table_files::TableFile;
+#[cfg(feature = "vortex")]
+use crate::plan::vortex::VortexFile;
 use std::sync::Arc;
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
@@ -99,6 +101,8 @@ fn alone(file: &TableFile) -> Option<&'static str> {
         TableFile::Csv(_) => Some("of CSV"),
         #[cfg(feature = "native")]
         TableFile::Held(_) => Some("in memory"),
+        #[cfg(feature = "vortex")]
+        TableFile::Vortex(_) => Some("of Vortex"),
     }
 }
 
@@ -124,6 +128,12 @@ fn typed_file(file: &TableFile, types: &[(String, Logical)]) -> WcolResult<Table
         TableFile::Held(held) if types.is_empty() => TableFile::Held(Arc::clone(held)),
         #[cfg(feature = "native")]
         TableFile::Held(_) => return Err(bad_input("a table in memory has its own types")),
+        #[cfg(feature = "vortex")]
+        TableFile::Vortex(vortex) => {
+            let mut typed = VortexFile::clone(vortex);
+            type_integers(&mut typed.leaves, types)?;
+            TableFile::Vortex(Arc::new(typed))
+        }
     })
 }
 
@@ -134,8 +144,14 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
         return Ok(Arc::clone(footer));
     }
     let mut typed = Plan::clone(footer);
+    type_integers(&mut typed.leaves, types)?;
+    Ok(Arc::new(typed))
+}
+
+/// Read each column of `leaves` that `types` names as its type.
+fn type_integers(leaves: &mut [Leaf], types: &[(String, Logical)]) -> WcolResult<()> {
     for (name, logical) in types {
-        let leaf = leaf_to_type(&mut typed.leaves, name)?;
+        let leaf = leaf_to_type(leaves, name)?;
         let physical = match logical {
             Logical::Date => Some(PhysicalType::Int32),
             Logical::Timestamp { .. } => Some(PhysicalType::Int64),
@@ -149,7 +165,7 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
         }
         leaf.logical = *logical;
     }
-    Ok(Arc::new(typed))
+    Ok(())
 }
 
 /// `csv` with each column `types` names read as text, whatever its samples hold.

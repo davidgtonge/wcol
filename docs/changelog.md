@@ -27,7 +27,7 @@ What each release changed for the people who use it. [The releases](https://gith
 - **Joins of files on your machine.** Our 22 queries derived from TPC-H's, over 3.4 GB of Parquet at its scale 10, take 54 to 55% of v0.3.0's time in all, and none takes longer. That is with 4 threads, on an AMD EPYC 7763 and an Arm Neoverse-N2. A small table is looked up as the large one is read, rows are added up before a join that needs only their sums, and the large table's rows that match nothing are dropped early. ([#931](https://github.com/davidgtonge/wcol/pull/931), [#937](https://github.com/davidgtonge/wcol/pull/937), [#1004](https://github.com/davidgtonge/wcol/pull/1004))
 - **Groups by a few short texts,** such as a status or a flag, take about half the time. ([#939](https://github.com/davidgtonge/wcol/pull/939))
 - **`HAVING` on one `SUM`** of whole numbers or decimals. One such query over 30 million rows went from 990 to 165 ms. ([#940](https://github.com/davidgtonge/wcol/pull/940))
-- **Snappy.** Columns of numbers unpack faster, and Parquet files that WCOL writes are 4 to 15% smaller in about the same time. ([#938](https://github.com/davidgtonge/wcol/pull/938), [#1005](https://github.com/davidgtonge/wcol/pull/1005))
+- **Snappy.** Columns with repeats unpack faster, those of numbers most, and Parquet files that WCOL writes are 4 to 15% smaller in about the same time. ([#938](https://github.com/davidgtonge/wcol/pull/938), [#1005](https://github.com/davidgtonge/wcol/pull/1005), [#1036](https://github.com/davidgtonge/wcol/pull/1036))
 - **Filters with a sum of constants,** as `month BETWEEN 1200 AND 1200 + 11`, skip the parts of a file that they rule out, as if you had written the result. ([#998](https://github.com/davidgtonge/wcol/pull/998))
 
 ### More SQL
@@ -43,7 +43,7 @@ What each release changed for the people who use it. [The releases](https://gith
 
 ### For programs in Rust
 
-- **[`wcol-snappy`](https://crates.io/crates/wcol-snappy)** is new: Snappy in safe Rust, with no dependencies. [How it works](https://wcol.dev/how-it-works/snappy/) ([#986](https://github.com/davidgtonge/wcol/pull/986), [#1000](https://github.com/davidgtonge/wcol/pull/1000))
+- **[`wcol-snappy`](https://crates.io/crates/wcol-snappy)** is new: Snappy in safe Rust, with no dependencies. [How it works](https://wcol.dev/how-it-works/snappy/) ([#986](https://github.com/davidgtonge/wcol/pull/986), [#1000](https://github.com/davidgtonge/wcol/pull/1000), [#1036](https://github.com/davidgtonge/wcol/pull/1036))
 - **`wcol-datafusion`.** Several queries at once share the session's memory. Before, two could leave the others none, and those failed. More of the queries for the first few groups are now left to DataFusion, where WCOL would have sorted every group. Joins are planned as they are without WCOL. [How to use it](datafusion.md) ([#934](https://github.com/davidgtonge/wcol/pull/934))
 - **Delta Lake, as a first version.** With the feature `delta`, which is off by default, a Delta table in a folder on your machine takes the place of a file. Partitions and checkpoints are read, and the rows that the table has deleted are left out. Tables with timestamps of the old `INT96` kind, which many that Spark wrote have, are refused. ([#936](https://github.com/davidgtonge/wcol/pull/936), [#1003](https://github.com/davidgtonge/wcol/pull/1003), [#1007](https://github.com/davidgtonge/wcol/pull/1007))
 

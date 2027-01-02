@@ -68,7 +68,7 @@ impl Remote {
         let lake = self.lake()?;
         let mut files = lake.find(version, None, until)?.files;
         files.truncate(WARM_FILES);
-        self.footers.of(&lake.s3, &[files], until).map(drop)
+        self.footers.of(&lake.s3, &[&files], until).map(drop)
     }
 
     /// Have as many connections open as a query may use, by way of a file of `version`. One opened

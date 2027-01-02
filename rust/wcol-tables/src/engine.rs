@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use wcol::native_job::{
     default_scans, plan, remote_scans, run_job_within, Ahead, Runner, LOCAL_GRAPH_ROWS,
 };
-use wcol::query::{self, Lent, RemoteVersion};
+use wcol::query::{self, Lent, RemoteVersion, Through};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
 use wcol_data::stop::Until;
-use wcol_host::run_native::{Source, Threads};
+use wcol_host::run_native::{RangeRead, Source, Threads};
 use wcol_lake::{Lake, Snapshot};
 use wcol_plan::plan::job::{
     check_table_names, Job, JobRequest, NamedObject, PlannerHints, Sql, TableLocation,
@@ -87,6 +87,50 @@ impl Ahead for Inputs<'_> {
             },
         ))
     }
+}
+
+/// A query's files that are elsewhere, read through the cache, and fetched ahead of its scans up to
+/// so many bytes for each graph.
+struct Cached {
+    /// By their places among the query's files.
+    files: Vec<Option<CachedFile>>,
+    ahead: u64,
+}
+
+impl Cached {
+    fn at(&self, source: usize) -> Option<&CachedFile> {
+        self.files.get(source)?.as_ref()
+    }
+}
+
+impl Through for Cached {
+    fn file(&self, source: usize) -> Option<&dyn RangeRead> {
+        self.at(source).map(|file| file as &dyn RangeRead)
+    }
+}
+
+impl Ahead for Cached {
+    fn begin(&self, exec: &ExecutionPlan) -> Box<dyn Any> {
+        let requests = prefetch::requests(exec, |source| self.at(source).is_some(), self.ahead);
+        let requests = (requests.into_iter())
+            .filter_map(|request| Some((self.at(request.source)?, request.blocks)))
+            .filter(|(file, blocks)| !file.has(blocks.clone()))
+            .map(|(file, blocks)| (file.clone(), blocks));
+        Box::new(Fetching::begin(
+            requests.collect(),
+            |(file, blocks), until| {
+                // A scan that needs these blocks asks for them itself, and says why it failed.
+                let _ = file.fill(blocks.clone(), until);
+            },
+        ))
+    }
+}
+
+/// A query's tables, open, and how long it took to find their files and to read those's footers.
+pub struct Opened {
+    pub tables: query::Tables,
+    pub metadata: Duration,
+    pub footers: Duration,
 }
 
 /// How much of the machine a query takes.
@@ -197,6 +241,61 @@ impl Engine {
         Ok(version)
     }
 
+    /// Open `tables` for the query `sql`, which wants them `until` then: of an Iceberg table, the
+    /// files that may hold rows it keeps. Up to `ahead` bytes of files elsewhere are fetched ahead of
+    /// each of its graphs' scans.
+    pub fn open(
+        &self,
+        tables: &[Version],
+        sql: Sql<'_>,
+        ahead: u64,
+        until: &Until,
+    ) -> WcolResult<Opened> {
+        let mut clock = Clock(Instant::now());
+        // One at a time: each may take the planner's whole room for metadata.
+        let snapshots = tables.iter().filter_map(|version| match version {
+            Version::Snapshot(snapshot) => Some(snapshot),
+            Version::Files(_) => None,
+        });
+        let found = snapshots
+            .map(|snapshot| self.lake()?.find(snapshot, Some(sql), until))
+            .collect::<WcolResult<Vec<_>>>()?;
+        let metadata = clock.lap();
+        let objects: Vec<_> = found.iter().map(|found| found.files.as_slice()).collect();
+        let files = match objects.is_empty() {
+            true => Vec::new(),
+            false => {
+                let remote = self.remote()?;
+                (remote.footers).of(&remote.lake()?.s3, &objects, until)?
+            }
+        };
+        let footers = clock.lap();
+
+        let mut lakes = found.into_iter().zip(files);
+        let parts = tables.iter().map(|version| match version {
+            Version::Files(files) => Ok(Arc::clone(files)),
+            Version::Snapshot(Snapshot { name, of, .. }) => {
+                let none = || WcolError::new(ErrorClass::Bug, "an Iceberg table was not read");
+                let (found, files) = lakes.next().ok_or_else(none)?;
+                let files =
+                    (files.iter()).map(|read| (Arc::clone(&read.file), Arc::clone(&read.plan)));
+                let (name, of) = (name.clone(), of.clone());
+                let table = query::Tables::of_iceberg(name, of, found.table, files);
+                Ok(Arc::new(table))
+            }
+        });
+        let tables = query::Tables::joined(&parts.collect::<WcolResult<Vec<_>>>()?)?;
+        let query = self.remote.as_ref().map_or(0, Remote::begin);
+        let cached = |file: &Arc<dyn RemoteVersion>| Ok(self.remote()?.cached(file, query, until));
+        let files = tables.elsewhere().map(|file| file.map(cached).transpose());
+        let files = files.collect::<WcolResult<_>>()?;
+        Ok(Opened {
+            tables: tables.read_through(Arc::new(Cached { files, ahead })),
+            metadata,
+            footers,
+        })
+    }
+
     /// Plan `sql` over `tables`, to run within `limits`, `until` then.
     pub fn plan(
         &self,
@@ -226,6 +325,7 @@ impl Engine {
             true => Vec::new(),
             false => {
                 let remote = self.remote()?;
+                let objects: Vec<_> = objects.iter().map(Vec::as_slice).collect();
                 (remote.footers).of(&remote.lake()?.s3, &objects, until)?
             }
         }

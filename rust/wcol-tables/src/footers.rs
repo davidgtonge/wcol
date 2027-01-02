@@ -37,10 +37,10 @@ impl Footers {
     pub fn of(
         &self,
         s3: &Arc<S3>,
-        tables: &[Vec<Object>],
+        tables: &[&[Object]],
         until: &Until,
     ) -> WcolResult<Vec<Vec<Arc<DataFile>>>> {
-        let objects: Vec<&Object> = tables.iter().flatten().collect();
+        let objects: Vec<&Object> = tables.iter().copied().flatten().collect();
         let files = concurrent::map(&objects, REQUESTS, |object| {
             self.0.get(object.to_string(), || {
                 // Its end is not kept: the cache has a small file whole from the first read of it.
@@ -51,7 +51,7 @@ impl Footers {
             })
         })?;
         let mut files = files.into_iter();
-        let own = |table: &Vec<Object>| files.by_ref().take(table.len()).collect();
+        let own = |table: &&[Object]| files.by_ref().take(table.len()).collect();
         Ok(tables.iter().map(own).collect())
     }
 }

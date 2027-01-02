@@ -79,9 +79,9 @@ use wcol_request::room::LARGEST;
 use wcol_request::stop::{Stop, Watch};
 use wcol_server::callers::Callers;
 use wcol_server::open_files;
+use wcol_server::query::{Limits, Opened};
 use wcol_server::server::{Mode, Server, Settings, Tables};
-use wcol_server::trino;
-use wcol_tables::engine::{Engine, Limits};
+use wcol_tables::engine::Engine;
 use wcol_tables::footers::FOOTER_BYTES;
 use wcol_tables::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_tables::tables::Table;
@@ -384,8 +384,8 @@ fn one(
             .map(|table| engine.locate(table, None, until))
             .collect::<Result<Vec<_>, _>>()?;
         let opened = started.elapsed();
-        let mut answer = (engine.plan(&tables, sql, limits, until))?.run(limits.workers)??;
-        answer.json = trino::named_in(sql.dialect, answer.json)?;
+        let query = Opened::new(engine, &tables, sql, limits, until)?;
+        let answer = query.plan()?.run(limits.workers, until)??;
         Ok((opened, answer))
     });
     let (opened, answer) = answered.map_err(|why| why.to_string())?;

@@ -21,6 +21,7 @@
 //! whose answer is over the limit, or finds no room: Athena's would be held to the same.
 //! `x-wcol-engine` says which of the two answered, and `x-wcol-reason` why it was not this one.
 
+use std::cell::OnceCell;
 use std::io::Read;
 use std::net::TcpListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -37,14 +38,14 @@ use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_remote::turns::{Turn, Turns};
 use wcol_request::room::{held, NoRoom, Room, Share};
 use wcol_request::stop::{Stop, Watch, Why};
-use wcol_tables::engine::{Answer, Engine, Limits};
+use wcol_tables::engine::Engine;
 use wcol_tables::tables::Table;
 
 use crate::background::Cores;
 use crate::callers::Callers;
 use crate::heavy_texts::HeavyTexts;
+use crate::query::{Answer, Limits, Opened};
 use crate::rest::Rest;
-use crate::trino;
 use crate::versions::Versions;
 
 /// Each has a thread, and at most one query that runs or waits.
@@ -325,6 +326,8 @@ impl Server {
         let short = expected.is_none().then(|| self.cores.short());
         let home = (self.athena.as_ref()).map_or(&[][..], |beside| &beside.home);
         let limits = self.settings.limits;
+        // Out here, as what is planned borrows it.
+        let opened = OnceCell::new();
         let planned = watch.over(|until| {
             // Its version is chosen now, not when it came.
             let versions = self.versions.named_in(sql, home)?;
@@ -335,14 +338,15 @@ impl Server {
                 now: clock(),
                 params: None,
             };
-            self.engine.plan(&versions, sql, limits, until)
+            let query = Opened::new(&self.engine, &versions, sql, limits, until)?;
+            opened.get_or_init(|| query).plan()
         })?;
         if planned.scanned() <= self.settings.heavy {
             self.heavy_texts.remove(sql);
             drop(expected);
             let _short = short.unwrap_or_else(|| self.cores.short());
             let _running = self.rest.begin();
-            let answer = watch.over(|_| planned.run(limits.workers))??;
+            let answer = watch.over(|until| planned.run(limits.workers, until))??;
             return self.with_room(answer, waited);
         }
         drop(short);
@@ -358,8 +362,8 @@ impl Server {
         };
         let _running = self.rest.begin();
         let _heavy = self.rest.begin_heavy();
-        let answer = watch.over(|_| {
-            let ran = (self.cores).run(limits.workers, |workers| planned.run(workers));
+        let answer = watch.over(|until| {
+            let ran = (self.cores).run(limits.workers, |workers| planned.run(workers, until));
             ran.map_err(|why| {
                 let why = format!("run a heavy query at a low priority: {why}");
                 WcolError::new(ErrorClass::Retryable, why)
@@ -370,10 +374,6 @@ impl Server {
 
     /// `answer` if there is room for it, before its query gives up its turn.
     fn with_room(&self, answer: Answer, waited: Duration) -> Result<Answered, Failed> {
-        let answer = Answer {
-            json: trino::named_in(self.settings.dialect, answer.json)?,
-            ..answer
-        };
         let mut share = self.room.share();
         share.grow(answer.json.len() as u64, Duration::ZERO)?;
         Ok(Answered {

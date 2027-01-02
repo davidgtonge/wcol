@@ -35,8 +35,9 @@ use wcol_exec::tasks::scan::program::{
 };
 use wcol_predicate::Predicate;
 
-/// The part of the probe side's rows past which the keys sent keep too many for it to wait for them:
-/// to test for the keys costs what it spares at about 0.8. No more of them are sent than that, either.
+/// The part of the probe side's rows past which the keys sent keep too many for it to wait for
+/// them: to test for the keys costs what it spares at about 0.8. No more of them are sent than
+/// that, either.
 const MOST_SENT: f64 = 0.75;
 
 mod kept;
@@ -217,9 +218,9 @@ impl PlannedJoin<'_> {
         ))
     }
 
-    /// The keys that the build side's scans, taken to send `sent` rows, are to tell the probe side's
-    /// of, `scans` of each: where the join drops probe rows of no match, and they are few enough
-    /// beside the probe side's.
+    /// The keys that the build side's scans, taken to send `sent` rows, are to tell the probe
+    /// side's of, `scans` of each: where the join drops probe rows of no match, and they are few
+    /// enough beside the probe side's.
     fn sent_keys(
         &self,
         roles: Roles,
@@ -237,8 +238,9 @@ impl PlannedJoin<'_> {
         let order = [roles.build, roles.probe];
         let probe = &self.split.sides[roles.probe].plan;
         let [built, rows] = order.map(|side| self.tables[side].files.rows());
-        // A probe row's key between the ends of the build side's is taken to be in that side's file, as
-        // an order's customer is, until a filter drops it. A step's table may have dropped any.
+        // A probe row's key between the ends of the build side's is taken to be in that side's
+        // file, as an order's customer is, until a filter drops it. A step's table may have dropped
+        // any.
         let stored = match self.read[roles.build].is_own() {
             true => built,
             false => u64::MAX,
@@ -247,24 +249,29 @@ impl PlannedJoin<'_> {
         let keys = self.split.keys.iter().enumerate();
         keys.filter(|(_, key)| !key.null_safe).find_map(|(at, _)| {
             let columns = order.map(|side| self.split.sides[side].hashed[at]);
-            let range = |of: usize| {
-                let (table, column) = (&self.tables[order[of]], columns[of]);
-                let leaf = table.files.leaves().ok()?.get(column as usize)?;
-                let range = table.metadata.leaf(column)?.int_range;
-                range.filter(|_| key_kind(leaf) == Some(KeyKind::Integer))
-            };
-            let (build, probed) = (range(0)?, range(1)?);
+            let build = integers(&self.tables[roles.build], columns[0])?;
+            let probed = integers(&self.tables[roles.probe], columns[1])?;
             let (least, most) = (build.0.max(probed.0), build.1.min(probed.1));
-            let span = most.checked_sub(least)?.checked_add(1).filter(|&span| span > 0)? as u64;
+            let span = most
+                .checked_sub(least)?
+                .checked_add(1)
+                .filter(|&span| span > 0)? as u64;
             let is_listed = |one: &Predicate| {
-                matches!(one, Predicate::In { column, negated: false, .. } if *column == columns[1])
+                let of = columns[1];
+                matches!(one, Predicate::In { column, negated: false, .. } if *column == of)
             };
             let within = span as f64 / (probed.1.abs_diff(probed.0) as f64 + 1.0);
             let matched = within * sent / span.min(stored) as f64;
             let pays = matched.max(sent / rows as f64) <= MOST_SENT
                 && span / 8 <= rows.min(room)
                 && !probe.filter.iter().any(is_listed);
-            pays.then_some(SentKeys { scans, columns, least, span, host })
+            pays.then_some(SentKeys {
+                scans,
+                columns,
+                least,
+                span,
+                host,
+            })
         })
     }
 
@@ -372,6 +379,14 @@ impl PlannedJoin<'_> {
             output: stage.output,
         }
     }
+}
+
+/// The least and the greatest of `table`'s `column`, if it is of signed integers whose ends its
+/// footers give.
+fn integers(table: &Table<'_>, column: u32) -> Option<(i64, i64)> {
+    let leaf = table.files.leaves().ok()?.get(column as usize)?;
+    let range = table.metadata.leaf(column)?.int_range;
+    range.filter(|_| key_kind(leaf) == Some(KeyKind::Integer))
 }
 
 /// How many columns each side's table has.

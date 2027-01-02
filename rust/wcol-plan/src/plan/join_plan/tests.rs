@@ -11,7 +11,7 @@ use crate::plan::physical_plan::{
     CrossSlot, HashAggregateConfig, ROWS_FOR_SPEED, ROWS_PER_REDUCER,
 };
 use crate::plan::query_dispatch::parse_sql;
-use crate::plan::sql_parser::{inline, Ident, Names};
+use crate::plan::sql_parser::{inline, Names};
 use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use crate::plan::union_table::written_columns;
@@ -24,12 +24,8 @@ fn tiny() -> Plan {
 }
 
 fn fixture(name: &str) -> Plan {
-    open_plan(&fixture_path(name)).unwrap().1
-}
-
-fn fixture_path(name: &str) -> PathBuf {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/features");
-    folder.join(name)
+    open_plan(&folder.join(name)).unwrap().1
 }
 
 /// The graph of `sql`, a JOIN of table `hits`, `footer`, by a host of 4 nodes whose slots
@@ -565,33 +561,28 @@ fn each_equality_of_each_side_is_a_key_part() {
     }
 }
 
-/// The columns that the build side's scans tell of and the probe side's test, of `sql`'s join of two
-/// tables, on a host of its files whose memory is `memory`: `hits` of `footer`, `few` of a few rows,
-/// `made`, the same that a step wrote, and `sparse`, whose few rows reach from [`large`]'s least
-/// values to its greatest.
+/// The columns that the build side's scans tell of and the probe side's test, of `sql`'s join of
+/// two tables, on a host of its files whose memory is `memory`: `hits` of `footer`; `few` of a few
+/// rows; `sparse`, whose few rows reach from [`large`]'s least values to its greatest, as do those
+/// of `made`, which a step wrote, and of `half`, half as many as `large` has.
 fn sent_keys(sql: &str, footer: Plan, memory: Option<usize>) -> Option<[u32; 2]> {
     let names = Names::default();
     let written = parse_sql(sql.into(), &[], &names, None).unwrap();
-    let (mut query, written) = inline(&written, &[]).unwrap();
-    let Reads::Join(join) = &mut query.from else {
-        panic!("a join");
-    };
-    // No SQL names a step's table.
-    let made = join.sides.iter_mut().find(|(table, _)| table.0 == "made");
-    if let Some((table, _)) = made {
-        *table = Ident("#0");
-    }
+    let (query, written) = inline(&written, &[]).unwrap();
     let mut sources = hits(footer);
     let mut sparse = tiny();
     for chunk in &mut sparse.chunks {
         chunk.int_range = large().chunks[chunk.leaf as usize].int_range;
     }
-    for (name, footer) in [("few", tiny()), ("sparse", sparse)] {
+    let mut half = large();
+    half.row_groups.truncate(128);
+    half.chunks.retain(|chunk| chunk.row_group < 128);
+    half.rows /= 2;
+    sources.add_made("made", sparse.clone());
+    for (name, footer) in [("few", tiny()), ("sparse", sparse), ("half", half)] {
         let file = TableFile::Parquet(Arc::new(footer));
         sources.add_own(name, vec![(name.into(), file)], None);
     }
-    let columns = StepColumns::new(Vec::new(), &[]);
-    sources.add(0, &tiny_step(), columns).unwrap();
     let config = PhysicalPlannerConfig {
         graph_rows: Some(100_000),
         memory: memory.map(|graph| GraphMemory {
@@ -612,27 +603,15 @@ fn sent_keys(sql: &str, footer: Plan, memory: Option<usize>) -> Option<[u32; 2]>
     Some(keys.columns)
 }
 
-/// `tiny.parquet`'s footer, as a host gives that of an object that a step wrote.
-fn tiny_step() -> Vec<u8> {
-    let file = std::fs::read(fixture_path("tiny.parquet")).unwrap();
-    let end = file.len() - 8;
-    let size = u32::from_le_bytes(file[end..end + 4].try_into().unwrap());
-    let footer = &file[end - size as usize..end];
-    let mut step = 1u32.to_le_bytes().to_vec();
-    step.extend((file.len() as u64).to_le_bytes());
-    step.extend(size.to_le_bytes());
-    step.extend(footer);
-    step
-}
-
-/// The probe side tests for the keys that the build side sends where the join drops a probe row of no
-/// match, whichever side that is, and keeps few enough of the build side's. An INNER JOIN's second
-/// side, which is filtered, builds, and a LEFT JOIN's first.
+/// The probe side tests for the keys that the build side sends where the join drops a probe row of
+/// no match, whichever side that is, and keeps few enough of the build side's. An INNER JOIN's
+/// second side, which is filtered, builds, and a LEFT JOIN's first.
 #[test]
 fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
     let keys = |sql: &str| sent_keys(&format!("SELECT COUNT(*) FROM {sql}"), large(), None);
     const ON: &str = "ON a.n = b.n AND b.id < 1000";
-    let of_n = Some([1, 1]);
+    // None in a build for no native host.
+    let of_n = NativeHost::HERE.map(|_| [1, 1]);
     for (sql, expected) in [
         (format!("hits a JOIN hits b {ON}"), of_n),
         (format!("hits a SEMI JOIN hits b {ON}"), of_n),
@@ -645,8 +624,8 @@ fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
             "hits a LEFT JOIN hits b ON a.n = b.n WHERE a.id < 1000".into(),
             of_n,
         ),
-        // All rows, or most of them, of a file that the probe side's keys are taken to be in, but for
-        // those that are not between its ends.
+        // All rows, or most of them, of a file that the probe side's keys are taken to be in, but
+        // for those that are not between its ends.
         ("hits a JOIN hits b ON a.n = b.n".into(), None),
         ("hits a JOIN sparse b ON a.n = b.n".into(), None),
         ("hits a JOIN few b ON a.n = b.n".into(), of_n),
@@ -661,6 +640,15 @@ fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
         (
             "hits a JOIN hits b ON a.n = b.n AND b.g <> 'x'".into(),
             None,
+        ),
+        // More keys to note than rows to spare, though most of those match none.
+        (
+            "half a SEMI JOIN hits b ON a.n = b.n AND b.id < 100000000".into(),
+            None,
+        ),
+        (
+            "half a SEMI JOIN hits b ON a.n = b.n AND b.id < 90000000".into(),
+            of_n,
         ),
         // NULL is a key as any other, which no bits hold; the other part of the key is not.
         (
@@ -681,8 +669,8 @@ fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
     ] {
         assert_eq!(keys(&sql), expected, "{sql}");
     }
-    // The probe side reads those of a list already, as it does of a set found for it: here it is the
-    // first, whose list is longer than what one value of the other's `id` keeps.
+    // The probe side reads those of a list already, as it does of a set found for it: here it is
+    // the first, whose list is longer than what one value of the other's `id` keeps.
     let sql = "SELECT COUNT(*) FROM hits a JOIN hits b ON a.n = b.n AND b.id = 3";
     assert_eq!(sent_keys(sql, tiny(), None), of_n);
     let listed = format!("{sql} AND a.n IN (5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60)");
@@ -690,14 +678,16 @@ fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
 }
 
 /// Where no host says what a graph is worth, as one whose files come from afar does not, no scan
-/// waits for another; nor does one where the bits take more than a set may, or than a probe row each.
+/// waits for another; nor does one where the bits take more than a set may, or than a probe row
+/// each.
 #[test]
 fn no_keys_are_told_of_where_the_bits_cost_more_than_the_rows() {
     let sql = "SELECT COUNT(*) FROM hits a JOIN hits b ON a.n = b.n AND b.id < 1000";
     let exec = plan(sql, large(), CrossSlot::Thread).unwrap();
     assert!(matches!(exec, ExecutionPlan::Graph(graph) if graph.sent_keys.is_none()));
     // 32 MB of bits.
-    assert!(sent_keys(sql, large(), Some(4 << 30)).is_some());
+    let told = sent_keys(sql, large(), Some(4 << 30));
+    assert_eq!(told.is_some(), NativeHost::HERE.is_some());
     assert!(sent_keys(sql, large(), Some(64 << 20)).is_none());
     let mut far = large();
     for chunk in &mut far.chunks {

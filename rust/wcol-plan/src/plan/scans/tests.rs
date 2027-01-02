@@ -142,6 +142,7 @@ fn scan_of(source: u16, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sca
                 rows: 50,
                 chunks: vec![chunk.clone()],
                 deleted: Default::default(),
+                constants: Default::default(),
             })
             .collect(),
         fetches: fetches
@@ -620,6 +621,7 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
             rows: 10,
             chunks: vec![chunk(0), chunk(1)],
             deleted: Default::default(),
+            constants: Default::default(),
         })
         .collect();
     let unit = |id, members: &[u32]| ClaimUnit {

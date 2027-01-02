@@ -131,6 +131,7 @@ pub(super) fn run<W: Write + Send>(
 ) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
     let Prepared {
         tasks,
+        waits,
         claims,
         pool,
         executor: threads,
@@ -145,7 +146,7 @@ pub(super) fn run<W: Write + Send>(
         }) => (Some(events), Some(own), held, passes),
         None => (None, None, 0, Arc::default()),
     };
-    let table = Table::new(tasks, claims, pool);
+    let table = Table::new(tasks, waits, claims, pool);
     let shared = Shared {
         passes,
         signals: Signals::new(own),
@@ -334,7 +335,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
         // Opened here if it never ran, outside the lock.
         let task = match task {
             Taken::Open(task) => task,
-            Taken::Unopened(unopened) => match caught(unopened.id, || unopened.session(room)) {
+            Taken::Unopened(mut unopened) => match caught(unopened.id, || unopened.session(room)) {
                 Ok(session) => unopened.opened(session),
                 Err(error) => {
                     state = shared.lock();

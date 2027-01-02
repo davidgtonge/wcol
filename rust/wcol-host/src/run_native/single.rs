@@ -42,13 +42,14 @@ pub(super) fn run<W: Write>(
 ) -> Result<(Vec<Ended<W>>, Memory), NativeError> {
     let Prepared {
         tasks,
+        waits,
         claims,
         pool,
         executor: order,
     } = prepared;
     let mut sched = Sched {
         tiers: tasks.iter().map(Slot::tier).collect(),
-        table: Table::new(tasks, claims, pool),
+        table: Table::new(tasks, waits, claims, pool),
         sources,
         stop,
         pending: Vec::new(),
@@ -86,7 +87,7 @@ pub(super) fn run<W: Write>(
         };
         let mut task = match task {
             Taken::Open(task) => task,
-            Taken::Unopened(unopened) => {
+            Taken::Unopened(mut unopened) => {
                 let session = unopened.session(room)?;
                 unopened.opened(session)
             }
@@ -241,7 +242,7 @@ mod tests {
         let tasks = vec![parked(passing(1, true)), parked(passing(2, true))];
         let mut sched = Sched {
             tiers: vec![0; 2],
-            table: Table::new(tasks, Claims::new(&[]), pool),
+            table: Table::new(tasks, None, Claims::new(&[]), pool),
             sources: &[],
             stop: &AtomicBool::new(false),
             pending: Vec::new(),

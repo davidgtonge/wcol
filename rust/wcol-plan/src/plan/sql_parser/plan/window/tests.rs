@@ -264,7 +264,7 @@ fn windows_it_does_not_compute_are_refused() {
         let sql = format!("SELECT ntile({buckets}) OVER (ORDER BY a) FROM x");
         assert_eq!(refusal(&sql), BUCKETS, "{buckets}");
     }
-    let not_a_number = "a window SUM or AVG of a column that is not a plain number";
+    let not_a_number = "a window SUM or AVG of a column that is not a number";
     assert_eq!(refusal("SELECT avg(d) OVER () FROM x"), not_a_number);
     let grouped = "a window function in a grouped or aggregate query";
     assert_eq!(
@@ -474,4 +474,32 @@ fn a_shift_s_default_is_of_its_column_s_type() {
     }
     planned("lag(a * 0.5, 1, 0)");
     planned("lag(a * 5e-1, 1, 0.35)");
+}
+
+/// A SUM of a DECIMAL is one of its digits, and prints as it; its AVG is a double, of the values
+/// its scale says they are. Neither takes a DATE.
+#[test]
+fn a_windows_sum_and_avg_of_a_decimal_are_as_the_aggregates_are() {
+    let mut columns = columns();
+    columns.push(Column {
+        name: "m",
+        print: Print::Decimal { scale: 2 },
+        ..columns[0]
+    });
+    let query = parse_query("SELECT sum(m) OVER (), avg(m) OVER () FROM x").unwrap();
+    let (logical, output) = plan_query(&query, &columns).unwrap();
+    let of = |at: usize| match windows(&logical)[at].function {
+        WindowFunction::Aggregate { of, .. } => of,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(of(0), WindowAggregate::Sum(4));
+    assert_eq!(
+        of(1),
+        WindowAggregate::Avg {
+            column: 4,
+            scale: 2
+        }
+    );
+    assert_eq!(output[0].print, Print::Decimal { scale: 2 });
+    assert_eq!(output[1].print, Print::Plain);
 }

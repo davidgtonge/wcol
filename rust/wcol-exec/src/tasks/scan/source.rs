@@ -70,6 +70,8 @@ pub struct ParquetScan {
     /// the scanner one a step.
     reads: Vec<(Op, usize)>,
     finished: VecDeque<Finished>,
+    /// The pages of the columns its files lack.
+    absent: Vec<u8>,
     lending: Lending,
     skipping: Skipping,
     /// What the scan reserved at open; peaks come from its counters.
@@ -174,6 +176,7 @@ impl ParquetScan {
             given: Vec::new(),
             reads: Vec::new(),
             finished: VecDeque::new(),
+            absent: footer.absent,
             lending: Lending {
                 copies: match dictionaries {
                     Dictionaries::Lent => None,
@@ -233,10 +236,9 @@ impl ParquetScan {
             Some(Finished::Done(op)) => Event::Done(op),
             Some(Finished::Absent(op, offset)) => {
                 let buffer = self.scanner.read_buffer(op);
-                absent::read(
-                    offset,
-                    buffer.ok_or("the scanner has no buffer for its read")?,
-                );
+                let buffer = buffer.ok_or("the scanner has no buffer for its read")?;
+                absent::read(&self.absent, offset, buffer)
+                    .ok_or("a read past the pages of absent columns")?;
                 Event::Done(op)
             }
             None => match self.answer_bounded() {

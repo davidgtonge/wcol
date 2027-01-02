@@ -10,7 +10,7 @@ use wcol_exec::program::compute::{
 };
 use wcol_exec::program::lookup::FoundValues;
 use wcol_parquet::footer::PageRanges;
-use wcol_parquet::footer_plan::SplitHint;
+use wcol_parquet::footer_plan::{Constants, SplitHint};
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct ParquetObject {
     pub chunks: Vec<ChunkMeta>,
     /// [`wcol_parquet::Plan::deleted`].
     pub deleted: Vec<Arc<[u32]>>,
+    /// [`wcol_parquet::Plan::constants`].
+    pub constants: Constants,
 }
 
 impl ParquetObject {
@@ -61,6 +63,7 @@ impl ParquetObject {
             rows: groups.map(|group| group[0].rows).sum(),
             chunks,
             deleted: Vec::new(),
+            constants: Constants::default(),
         }
     }
 
@@ -536,6 +539,7 @@ impl ParquetMetadataCatalog {
                         })
                         .collect(),
                     deleted: footer.deleted.clone(),
+                    constants: Arc::clone(&footer.constants),
                 })
                 .collect(),
             leaves: stats,

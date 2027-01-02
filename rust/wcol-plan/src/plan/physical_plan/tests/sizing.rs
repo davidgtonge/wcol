@@ -271,6 +271,78 @@ fn row_groups_whose_bounds_exclude_the_filter_are_not_read() {
     );
 }
 
+/// A file that lacks a column has one value of it in all its rows, or NULL: it is read only for a
+/// filter that passes them.
+#[test]
+fn an_object_whose_constant_fails_a_filter_is_not_read() {
+    let object = |value: Option<&[u8]>, int_range| {
+        let absent = ChunkMeta {
+            length: 0,
+            int_range,
+            ..chunk(0, 0, 0, 10)
+        };
+        let constants = value.map(|value| (0, Some(value.into())));
+        ParquetObject {
+            constants: constants.into_iter().collect(),
+            ..ParquetObject::of_chunks("object", vec![absent, chunk(1, 0, 50, 10)])
+        }
+    };
+    let named = |(at, object): (u32, ParquetObject)| ParquetObject {
+        object_id: at.to_string(),
+        ..object
+    };
+    let read = |physical, objects: [ParquetObject; 3], test: Predicate| -> Vec<usize> {
+        let metadata = ParquetMetadataCatalog {
+            row_id: None,
+            objects: (0..).zip(objects).map(named).collect(),
+            leaves: vec![LeafStats::of(physical), LeafStats::of(PhysicalType::Int64)],
+        };
+        let plan = WcolLogicalPlan {
+            filter: vec![test],
+            ..scan(vec![0, 1])
+        };
+        let units = resolve(&plan, &metadata).unwrap();
+        units.iter().map(|unit| unit.source.into()).collect()
+    };
+    let is_null = |negated| Predicate::IsNull { column: 0, negated };
+
+    let int = |value: i64| object(Some(&value.to_le_bytes()), Some((value, value)));
+    let ints = |test| {
+        read(
+            PhysicalType::Int64,
+            [int(5), object(None, None), int(7)],
+            test,
+        )
+    };
+    assert_eq!(ints(compare(0, CmpOp::Eq, 7)), [2]);
+    assert_eq!(ints(compare(0, CmpOp::NotEq, 7)), [0]);
+    assert_eq!(ints(compare(0, CmpOp::Lt, 9)), [0, 2]);
+    assert_eq!(ints(is_null(false)), [1]);
+    assert_eq!(ints(is_null(true)), [0, 2]);
+    let either = Predicate::Or(vec![vec![is_null(false)], vec![compare(0, CmpOp::Eq, 5)]]);
+    assert_eq!(ints(either), [0, 1]);
+
+    let text = |value: &str| object(Some(value.as_bytes()), None);
+    let objects = || [text("Oslo"), object(None, None), text("")];
+    let texts = |test| read(PhysicalType::ByteArray, objects(), test);
+    let is = |value: &str, op| Predicate::Compare {
+        column: 0,
+        op,
+        value: Literal::Text(value.into()),
+    };
+    assert_eq!(texts(is("Oslo", CmpOp::Eq)), [0]);
+    assert_eq!(texts(is("", CmpOp::Eq)), [2]);
+    assert_eq!(texts(is("M", CmpOp::Gt)), [0]);
+    assert_eq!(texts(is_null(true)), [0, 2]);
+
+    // A float's constant rules out none, but is still not NULL.
+    let float = |value: f64| object(Some(&value.to_le_bytes()), None);
+    let objects = || [float(1.0), object(None, None), float(2.0)];
+    let floats = |test| read(PhysicalType::Double, objects(), test);
+    assert_eq!(floats(compare(0, CmpOp::Eq, 2)), [0, 2]);
+    assert_eq!(floats(is_null(false)), [1]);
+}
+
 /// The plans that write one table in turn write no more files than a JOIN's graph that reads two
 /// such tables scans.
 #[test]

@@ -622,8 +622,10 @@ impl Values {
                     self.set_float(at, frame.float(), present)
                 }
             },
-            WindowAggregate::Avg(_) => {
-                self.set_float(at, frame.float() / frame.count.max(1) as f64, present)
+            // The aggregate AVG's two divisions, so that the two agree to the last bit.
+            WindowAggregate::Avg { scale, .. } => {
+                let units = frame.float() / frame.count.max(1) as f64;
+                self.set_float(at, units / 10u64.pow(scale.into()) as f64, present)
             }
         }
     }

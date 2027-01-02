@@ -17,6 +17,12 @@ A table's log is a folder, `_delta_log`, of numbered commits:
 2. **`Table::read`** reads them: the table's columns, and what a reader has to know to read it.
 3. **`Table::files`** gives the data files, each with its deleted rows or the file that lists them.
 
+Writers leave a partition column out of the data files, as all of a file's rows have one value of it.
+That value is a text in the log, and **`DataFile::partitioned`** has it as the column's type. A text
+that is no value of the type is an error. Some do not say enough to know the value: a `timestamp`
+without a zone is in the time zone of the machine that wrote it, which the log does not name. Then
+`Constant::Untold` says so, and a query that reads the column is refused.
+
 What the crate does not know, it refuses with `Error::Unsupported`. To pass over a file or a delete
 would give a wrong answer. A table whose first commits are gone, as they are after a checkpoint and a
 clean-up, is refused too.

@@ -28,7 +28,7 @@ macro_rules! integer {
         }
     )*};
 }
-integer!(u8 u16 i32 i64 u64);
+integer!(u8 u16 u32 i32 i64 u64);
 
 impl Value for f32 {
     fn from_bits(bits: u64) -> Self {

@@ -53,6 +53,8 @@ fn assert_counted(file: File) {
         let run = Run {
             batch_rows: ENTRIES,
             memory_bytes: segments + 5 * ENTRIES + spare,
+            // No dictionary is lent in place of its batch's text.
+            dictionary_bytes: 0,
             ..Run::default()
         };
         batch_rows(&file, &run)

@@ -19,13 +19,13 @@ use std::sync::Arc;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::{count, full_mask};
-use wcol_data::{FloatValues, IntValues, WcolBatch, WcolColumn};
+use wcol_data::{DictRef, Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::{compile, Conjunction, Predicate};
 
-use crate::encoding::{numbers, text, Cache, Decoder, Keep, Out, Room, Shape, Text, Value};
+use crate::encoding::{numbers, text, Cache, Coded, Decoder, Keep, Out, Room, Shape, Text, Value};
 use crate::footer::Footer;
 use crate::layout::{Chunk, Column, Dictionary, Span};
-use crate::segment::{self, array_id, ArrayId, Node, Segment};
+use crate::segment::{self, array_id, ArrayId, Encoding, Node, Segment};
 use crate::types::{PType, Type};
 use crate::zones::{self, ZoneMap};
 use crate::{damaged, refused};
@@ -36,6 +36,9 @@ pub struct Config {
     pub memory_bytes: usize,
     /// The most text a batch holds in one column.
     pub text_bytes: usize,
+    /// The most bytes of entries, and of their ends, of a dictionary that a batch of text is lent
+    /// as places in. The values of a larger one are lent themselves.
+    pub dictionary_bytes: usize,
 }
 
 /// The rows a scan keeps, and the columns it lends of them: by default, all.
@@ -83,6 +86,8 @@ pub struct Batch<'a> {
     /// The rows the filter left, as a mask's bits, or `None` for all. What the columns have for the
     /// others means nothing.
     pub selection: Option<&'a [u32]>,
+    /// The scope of its columns' dictionaries: that of the batch before if they all are the same.
+    pub scope: u32,
     columns: &'a [Planned],
 }
 
@@ -129,6 +134,23 @@ impl Planned {
                 values: FloatValues::F64(&typed.out.values),
                 present: &typed.out.present,
             },
+            Data::Text(Strings {
+                ids: Some(Ids { rows, of }),
+                dictionary,
+                cache,
+                ..
+            }) => {
+                let entries = of.entries(dictionary, cache);
+                WcolColumn::DictId {
+                    column,
+                    ids: &rows.values,
+                    present: &rows.present,
+                    dictionary: DictRef::Lent(Entries::Bytes(
+                        &entries.offsets[1..],
+                        &entries.bytes,
+                    )),
+                }
+            }
             Data::Text(typed) => WcolColumn::Utf8 {
                 column,
                 offsets: &typed.out.offsets,
@@ -183,9 +205,92 @@ impl<T: Value> Numbers<T> {
 }
 
 struct Strings {
+    /// The batch's values, unless they are [`Strings::ids`].
     out: Text,
+    ids: Option<Ids>,
     cache: Cache<Text>,
     dictionary: Text,
+    /// The dictionary that a batch had places in last, until it is dropped, and its number: no
+    /// other of the scan's has it.
+    indexed: Option<Indexed>,
+    serial: u32,
+    /// The entries of the largest dictionary yet, each of which every test of the column has a byte
+    /// for, and those tests.
+    most_entries: usize,
+    tests: usize,
+}
+
+/// Rows as places in a dictionary.
+struct Ids {
+    rows: Out<u32>,
+    of: Indexed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Indexed {
+    /// That of the column's layout.
+    Layout,
+    /// That of the segment's array of this key.
+    Array(usize),
+}
+
+impl Indexed {
+    fn entries<'a>(self, dictionary: &'a Text, cache: &'a Cache<Text>) -> &'a Text {
+        match self {
+            Self::Layout => dictionary,
+            Self::Array(key) => &cache[&key],
+        }
+    }
+}
+
+impl Strings {
+    fn entries(&self, of: Indexed) -> &Text {
+        of.entries(&self.dictionary, &self.cache)
+    }
+
+    /// Makes `rows` the batch, as places in the dictionary `of`: each of an entry it has, and NULL
+    /// where the entry is.
+    fn index(
+        &mut self,
+        mut rows: Out<u32>,
+        of: Indexed,
+        serials: &mut u32,
+        room: &Room,
+    ) -> WcolResult<()> {
+        let entries = &self.entries(of).present;
+        for (&id, present) in rows.values.iter().zip(&mut rows.present) {
+            if *present != 0 {
+                *present = *(entries.get(id as usize))
+                    .ok_or_else(|| damaged("a code past its dictionary"))?;
+            }
+        }
+        let most = self.most_entries.max(entries.len());
+        let more = (most - self.most_entries).saturating_mul(self.tests);
+        room.take(more, "what a filter finds of a dictionary")?;
+        self.most_entries = most;
+        if self.indexed != Some(of) {
+            self.indexed = Some(of);
+            *serials = serials.wrapping_add(1);
+            self.serial = *serials;
+        }
+        self.ids = Some(Ids { rows, of });
+        Ok(())
+    }
+
+    /// Makes the batch the values of the rows kept, if it is places in a dictionary of more than
+    /// `most` bytes.
+    fn settle(&mut self, most: usize, keep: Keep<'_>, room: &Room) -> WcolResult<()> {
+        let Some(Ids { rows, of }) = self.ids.take() else {
+            return Ok(());
+        };
+        let entries = of.entries(&self.dictionary, &self.cache);
+        let bytes = entries.bytes.len() + size_of::<u32>() * entries.present.len();
+        if bytes <= most {
+            self.ids = Some(Ids { rows, of });
+            return Ok(());
+        }
+        (self.out).gather(entries, &rows.values, Some(&rows.present), keep, room)
+    }
 }
 
 enum Data {
@@ -209,8 +314,14 @@ impl Data {
             Type::Number(U64 | F16) => return Err(refused("this number type")),
             Type::Utf8 | Type::Binary => Self::Text(Strings {
                 out: Text::default(),
+                ids: None,
                 cache: Cache::new(),
                 dictionary: Text::default(),
+                indexed: None,
+                serial: 0,
+                most_entries: 0,
+                // A bound's.
+                tests: 1,
             }),
         })
     }
@@ -237,7 +348,9 @@ impl Data {
                 let dictionaries = std::iter::once(&strings.dictionary)
                     .chain(strings.cache.values())
                     .map(|text| text.bytes.len() + 5 * text.present.len());
-                strings.out.bytes.len() + dictionaries.sum::<usize>()
+                strings.out.bytes.len()
+                    + dictionaries.sum::<usize>()
+                    + strings.most_entries.saturating_mul(strings.tests)
             }
         }
     }
@@ -254,6 +367,7 @@ impl Data {
     fn release_batch(&mut self) {
         if let Self::Text(strings) = self {
             strings.out = Text::default();
+            strings.ids = None;
         }
     }
 
@@ -265,7 +379,10 @@ impl Data {
             Self::I64(typed) => typed.dictionary = Out::default(),
             Self::F32(typed) => typed.dictionary = Out::default(),
             Self::F64(typed) => typed.dictionary = Out::default(),
-            Self::Text(strings) => strings.dictionary = Text::default(),
+            Self::Text(strings) => {
+                strings.dictionary = Text::default();
+                strings.indexed = None;
+            }
         }
     }
 
@@ -277,7 +394,11 @@ impl Data {
             Self::I64(typed) => typed.cache.clear(),
             Self::F32(typed) => typed.cache.clear(),
             Self::F64(typed) => typed.cache.clear(),
-            Self::Text(strings) => strings.cache.clear(),
+            Self::Text(strings) => {
+                strings.cache.clear();
+                // A layout's dictionary may be that of the next segment too.
+                strings.indexed = strings.indexed.filter(|&of| of == Indexed::Layout);
+            }
         }
     }
 }
@@ -349,6 +470,8 @@ pub struct Scanner {
     /// What the budget leaves for dictionaries and text once the segments have their room.
     spare: usize,
     next_op: u64,
+    /// The dictionaries that batches have had places in.
+    serials: u32,
     failed: Option<WcolError>,
 }
 
@@ -376,12 +499,19 @@ impl Scanner {
                 data: Data::new(column.ty)?,
             })
         };
+        let mut planned: Vec<_> = (footer.columns.iter().enumerate())
+            .map(planned)
+            .collect::<WcolResult<_>>()?;
+        for at in filter.predicates.iter().filter_map(Predicate::column) {
+            let planned = planned.get_mut(at as usize);
+            if let Some(Data::Text(strings)) = planned.map(|planned| &mut planned.data) {
+                strings.tests += 1;
+            }
+        }
         Ok(Self {
             ids: footer.arrays.iter().map(|id| array_id(id)).collect(),
             tests: tests(&footer, &filter.predicates, &mut spare)?,
-            planned: (footer.columns.iter().enumerate())
-                .map(planned)
-                .collect::<WcolResult<_>>()?,
+            planned,
             footer,
             batch_rows: config.batch_rows,
             config,
@@ -394,6 +524,7 @@ impl Scanner {
             counters: Counters::default(),
             spare,
             next_op: 0,
+            serials: 0,
             failed: None,
         })
     }
@@ -439,6 +570,7 @@ impl Scanner {
     pub fn batch(&self) -> Option<Batch<'_>> {
         self.lent.map(|rows| Batch {
             rows,
+            scope: self.serials,
             selection: (!self.tests.is_empty()).then_some(&self.mask),
             columns: &self.planned,
         })
@@ -525,6 +657,9 @@ impl Scanner {
                 if decoded.is_ok() && (test || !is_tested(&self.tests, at)) {
                     decoded = self.decode(at, rows, &mut lacked);
                 }
+            }
+            if !test && decoded.is_ok() {
+                decoded = self.settle(rows, &mut lacked);
             }
             if let Err(error) = decoded {
                 if lacked && rows > 1 {
@@ -637,7 +772,11 @@ impl Scanner {
         } = &mut self.tests[tested];
         let planned = &mut self.planned[*at];
         let column = [planned.view()];
-        let batch = WcolBatch::new(rows, 0, &column)?;
+        let scope = match &planned.data {
+            Data::Text(strings) => strings.serial,
+            _ => 0,
+        };
+        let batch = WcolBatch::new(rows, scope, &column)?;
         for test in [bound, filter].into_iter().flatten() {
             test.rows.retain(&batch, &mut self.mask)?;
         }
@@ -704,17 +843,40 @@ impl Scanner {
         let keep = Keep((!all).then_some(&self.mask));
         let room = room(self.spare, &self.planned);
         let planned = &mut self.planned[at];
-        let decoded = decode_column(planned, column, chunk, rows, keep, ids, &room);
+        let decoded = decode_column(planned, column, rows, keep, ids, &room, &mut self.serials);
         *lacked = room.lacked();
         self.counters.rows_decoded += decoded.map_err(named)?;
-        if planned.data.text_bytes() > self.config.text_bytes {
-            *lacked = true;
-            let most = self.config.text_bytes;
-            return Err(named(refused(format_args!(
-                "a text of more than {most} bytes"
-            ))));
+        self.fits(at, lacked)
+    }
+
+    /// Makes the rows that are places in a dictionary too large to lend the values themselves.
+    fn settle(&mut self, rows: usize, lacked: &mut bool) -> WcolResult<()> {
+        for at in 0..self.planned.len() {
+            let all = self.tests.is_empty() || count(&self.mask) == rows as u64;
+            let keep = Keep((!all).then_some(&self.mask));
+            let room = room(self.spare, &self.planned);
+            let planned = &mut self.planned[at];
+            if let (true, Data::Text(strings)) = (planned.lent, &mut planned.data) {
+                let settled = strings.settle(self.config.dictionary_bytes, keep, &room);
+                *lacked = room.lacked();
+                let name = &self.footer.columns[at].name;
+                settled.map_err(|e| e.context(format_args!("column {name}")))?;
+                self.fits(at, lacked)?;
+            }
         }
         Ok(())
+    }
+
+    /// Refuses a batch of more text than one holds, which fewer rows may not be.
+    fn fits(&self, at: usize, lacked: &mut bool) -> WcolResult<()> {
+        let most = self.config.text_bytes;
+        if self.planned[at].data.text_bytes() <= most {
+            return Ok(());
+        }
+        *lacked = true;
+        let why = refused(format_args!("a text of more than {most} bytes"));
+        let name = &self.footer.columns[at].name;
+        Err(why.context(format_args!("column {name}")))
     }
 }
 
@@ -947,12 +1109,13 @@ const ROWS_GAP: usize = 1024;
 fn decode_column(
     planned: &mut Planned,
     column: &Column,
-    chunk: Chunk,
     rows: usize,
     keep: Keep<'_>,
     ids: &[ArrayId],
     room: &Room,
+    serials: &mut u32,
 ) -> WcolResult<u64> {
+    let chunk = column.chunks[planned.chunk];
     let rows_of = |rows| usize::try_from(rows).map_err(|_| refused("a chunk of so many rows"));
     let (first, len) = (rows_of(planned.row)?, rows_of(chunk.rows)?);
     let shape = Shape {
@@ -977,13 +1140,36 @@ fn decode_column(
             Data::I64(typed) => typed.decode(array),
             Data::F32(typed) => typed.decode(array),
             Data::F64(typed) => typed.decode(array),
-            Data::Text(Strings { out, cache, .. }) => {
-                out.clear();
-                text(decoder, root, shape, first..first + rows, keep, out, cache)?;
-                Ok(keep.0.map_or(rows as u64, count))
+            Data::Text(strings) => {
+                strings.ids = None;
+                strings.out.clear();
+                if !matches!(root.encoding, Encoding::Dict) {
+                    let Strings { out, cache, .. } = strings;
+                    text(decoder, root, shape, first..first + rows, keep, out, cache)?;
+                    return Ok(keep.0.map_or(rows as u64, count));
+                }
+                let coded = Coded::of(decoder, root, shape)?;
+                coded.entries(decoder, root, shape, &mut strings.cache)?;
+                let codes = Array {
+                    root: coded.codes,
+                    shape: coded.shape,
+                    ..array
+                };
+                let mut ids = Out::default();
+                let decoded = codes.numbers(coded.ptype, &mut ids, &mut Cache::new())?;
+                strings.index(ids, Indexed::Array(root.key()), serials, room)?;
+                Ok(decoded)
             }
         };
     };
+    if let Data::Text(strings) = &mut planned.data {
+        let mut ids = Out::default();
+        let ptype = dictionary_of(column, of)?.codes;
+        let decoded = array.numbers(ptype, &mut ids, &mut Cache::new())?;
+        strings.out.clear();
+        strings.index(ids, Indexed::Layout, serials, room)?;
+        return Ok(decoded);
+    }
     let mut codes = Out::<u64>::default();
     let ptype = dictionary_of(column, of)?.codes;
     let decoded = array.numbers(ptype, &mut codes, &mut Cache::new())?;
@@ -993,12 +1179,7 @@ fn decode_column(
         Data::I64(typed) => typed.gather(&codes),
         Data::F32(typed) => typed.gather(&codes),
         Data::F64(typed) => typed.gather(&codes),
-        Data::Text(strings) => {
-            strings.out.clear();
-            let valid = Some(&codes.present[..]);
-            let entries = &strings.dictionary;
-            (strings.out).gather(entries, &codes.values, valid, keep, room)
-        }
+        Data::Text(_) => Ok(()),
     }?;
     Ok(decoded)
 }

@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::{FloatValues, IntValues, WcolColumn};
+use wcol_data::{Entry, FloatValues, IntValues, WcolColumn};
 use wcol_predicate::Predicate;
 use wcol_vortex::{open, Action, Batch, Config, Counters, Event, Filter, Footer, Opening, Scanner};
 
@@ -88,7 +88,14 @@ fn add_column(digest: &mut Digest, column: &WcolColumn<'_>, rows: usize) {
                 present[row],
                 hex(&bytes[offsets[row] as usize..offsets[row + 1] as usize]),
             ),
-            WcolColumn::DictId { .. } => unreachable!("the scanner lends no dictionary ids"),
+            WcolColumn::DictId { present, .. } => (
+                present[row],
+                match column.entry(row).expect("an entry of each row's") {
+                    Some(Entry::Bytes(value)) => hex(value),
+                    Some(_) => unreachable!("only text has places in a dictionary"),
+                    None => String::new(),
+                },
+            ),
         };
         add(digest, if present == 0 { "\\N" } else { &value });
     }
@@ -99,6 +106,7 @@ pub struct Run {
     pub batch_rows: usize,
     pub memory_bytes: usize,
     pub text_bytes: usize,
+    pub dictionary_bytes: usize,
     /// The rows read, one range after another: all of the file's, if none is given.
     pub rows: Vec<Range<u64>>,
     /// Completes the reads in flight in an order of this seed's.
@@ -112,6 +120,7 @@ impl Default for Run {
             batch_rows: 8192,
             memory_bytes: 256 << 20,
             text_bytes: 256 << 20,
+            dictionary_bytes: 256 << 20,
             rows: Vec::new(),
             seed: 1,
             filter: Filter::default(),
@@ -142,18 +151,11 @@ pub fn scan(file: &[u8], columns: &[usize], run: &Run) -> WcolResult<Vec<Digest>
 pub fn text(file: &[u8]) -> WcolResult<Vec<Option<Vec<u8>>>> {
     let mut rows = Vec::new();
     batches(file, &[0], &Run::default(), |batch| {
-        let WcolColumn::Utf8 {
-            offsets,
-            bytes,
-            present,
-            ..
-        } = batch.column(0)
-        else {
-            panic!("no text");
-        };
-        rows.extend((0..batch.rows).map(|row| {
-            let value = &bytes[offsets[row] as usize..offsets[row + 1] as usize];
-            (present[row] != 0).then(|| value.to_vec())
+        let column = batch.column(0);
+        rows.extend((0..batch.rows).map(|row| match column.entry(row) {
+            Ok(Some(Entry::Bytes(value))) => Some(value.to_vec()),
+            Ok(None) => None,
+            _ => panic!("no text"),
         }));
     })?;
     Ok(rows)
@@ -189,6 +191,7 @@ pub fn filtered(
             batch_rows: run.batch_rows,
             memory_bytes: run.memory_bytes,
             text_bytes: run.text_bytes,
+            dictionary_bytes: run.dictionary_bytes,
         },
         &run.filter,
     )?;

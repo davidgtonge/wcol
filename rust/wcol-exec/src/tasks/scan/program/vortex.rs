@@ -29,10 +29,11 @@ pub struct VortexInput {
 /// The most text a batch holds in one column, and so the longest value read.
 pub const TEXT_BYTES: usize = 2 << 20;
 
-/// A batch's text is its own, and there are no dictionaries: a scanner lends their values.
+/// A batch's text is its own. Of a dictionary larger than this the values are lent: the default
+/// writer's are seldom as large.
 pub const BUDGETS: Budgets = Budgets {
     page_bytes: TEXT_BYTES,
-    dictionary_bytes: 0,
+    dictionary_bytes: 2 << 20,
     string_bytes: 1 << 20,
 };
 

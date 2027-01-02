@@ -39,6 +39,10 @@ what its least and greatest values are. Where they show that no row passes a com
 read. Of floats, of zones without a value, and of bounds the file does not know or keeps in an encoding
 that is not read, they show nothing, and the rows are tested one by one.
 
+**A text that repeats is looked at once** where the file holds the column's texts in a dictionary: a
+`LIKE`, a `GROUP BY` or a function of the text works on its entries. Not over a dictionary of more
+than 2 MiB, nor where the query gives rows rather than groups: there each row's text is made first.
+
 **A segment is held whole** while its rows are read, one for each column. So a scan needs the
 largest segment of each column that it reads, and room to decode into. If `--memory` has less, the
 query is refused before it runs, and the message names the column that takes the most and the size

@@ -7,7 +7,7 @@ export const GITHUB = "https://github.com/davidgtonge/wcol";
 export const MAIN = `${GITHUB}/blob/main`;
 export const LATEST = `${GITHUB}/releases/latest/download`;
 /** The latest release, for the footer and the features. */
-export const RELEASE = "v0.3.0";
+export const RELEASE = "v0.4.0";
 
 const NAV = [
   ["/", "WCOL"],

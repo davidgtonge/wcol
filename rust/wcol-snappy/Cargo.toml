@@ -1,0 +1,17 @@
+[package]
+name = "wcol-snappy"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Raw Snappy blocks into and out of buffers that the caller gives, with no allocation"
+repository.workspace = true
+homepage.workspace = true
+# Older than the workspace's, for programs that are not WCOL: `core::hint::select_unpredictable` is
+# of 1.88. Clippy holds the code to it (`incompatible_msrv`).
+rust-version = "1.88"
+include.workspace = true
+keywords = ["snappy", "compression", "no-std", "parquet", "wasm"]
+categories = ["compression", "no-std::no-alloc", "wasm"]
+
+[lints]
+workspace = true

@@ -315,21 +315,29 @@ fn random_blocks_decompress_as_a_byte_at_a_time() {
 
 /// Copies from before the output or of offset 0, and a literal longer than the output, are
 /// errors with room for whole pieces too, and so are such copies among literals and copies in
-/// turn.
+/// turn, after a literal or alone.
 #[test]
 fn corrupt_elements_with_room_are_rejected() {
     let tail = literal(&[1; 100], 1);
-    for offset in [0, 9 + 20 * 8 + 2, 9 + 20 * 8 + 8] {
+    let written = 9 + 20 * 8;
+    for (low, offset) in [
+        (1, 0),
+        (1, written + 2),
+        (1, written + 8),
+        (0, 0),
+        (0, written + 1),
+    ] {
         let mut elements = vec![literal(&[7; 9], 0)];
         for _ in 0..20 {
             elements.extend([literal(&[1], 0), copy(7, 8, 2)]);
         }
-        elements.extend([literal(&[1], 0), copy(7, offset, 2), tail.clone()]);
-        let size = 9 + 21 * 8 + 100;
+        elements.extend((low > 0).then(|| literal(&[1], 0)));
+        elements.extend([copy(8 - low, offset, 2), tail.clone()]);
+        let size = written + 8 + 100;
         assert_eq!(
             decompress(&block(size, &elements), &mut vec![0; size]),
             Err(DecompressError::Element),
-            "{offset} back"
+            "{offset} back after {low}"
         );
     }
     for (seed, element, why) in [

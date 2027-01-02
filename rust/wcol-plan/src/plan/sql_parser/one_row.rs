@@ -10,7 +10,7 @@ use super::no_from::is_made;
 use super::unnest::{keep_names, resolve, Ctes};
 use super::walk::{visit_all, visit_mut};
 use super::{
-    Cte, Expr, Ident, JoinKind, Joined, Names, PlanError, SelectItem, Source, Stem, Subquery,
+    Cte, Expr, Ident, JoinKind, Joined, Name, Names, PlanError, SelectItem, Source, Stem, Subquery,
     Written,
 };
 
@@ -49,14 +49,16 @@ pub(super) fn one_row<'a>(
         let mut either = false;
         let mut value = |expr: &mut Expr<'a>| {
             let column = match *expr {
-                Expr::Qualified { table: own, column } if named(own, table.as_slice()) => column,
-                Expr::Ident(name) if named(name, &columns) => {
+                Expr::Name(Name::Column { table: own, column }) if named(own, table.as_slice()) => {
+                    column
+                }
+                Expr::Name(Name::Bare(name)) if named(name, &columns) => {
                     either |= others.as_ref().is_none_or(|others| named(name, others));
                     name
                 }
                 _ => return true,
             };
-            let query = Written::plain(vec![Expr::Ident(column)], source.clone());
+            let query = Written::plain(vec![Expr::Name(Name::Bare(column))], source.clone());
             *expr = Expr::Subquery(Subquery::made(query));
             false
         };
@@ -64,7 +66,7 @@ pub(super) fn one_row<'a>(
         let selected: Vec<_> = query.select.iter().filter_map(SelectItem::name).collect();
         let mut order_by = std::mem::take(&mut query.order_by);
         for item in &mut order_by {
-            if !matches!(item.expr, Expr::Ident(name) if named(name, &selected)) {
+            if !matches!(item.expr, Expr::Name(Name::Bare(name)) if named(name, &selected)) {
                 visit_mut(&mut item.expr, &mut value);
             }
         }

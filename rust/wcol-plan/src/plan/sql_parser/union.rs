@@ -9,7 +9,7 @@ use super::lower::same_name;
 use super::plan::output_name;
 use super::unnest::Ctes;
 use super::{
-    AggFn, Expr, Ident, Names, PlanError, SelectItem, SetOp, SetOpKind, Source, Stem, Written,
+    AggFn, Expr, Ident, Name, Names, PlanError, SelectItem, SetOp, SetOpKind, Source, Stem, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -76,7 +76,7 @@ pub(super) fn sides<'a>(
     let is = |func, at| {
         Expr::compare(
             CmpOp::Eq,
-            Expr::aggregate(func, Expr::Ident(side)),
+            Expr::aggregate(func, Expr::Name(Name::Bare(side))),
             Expr::Int(at),
         )
     };
@@ -85,7 +85,7 @@ pub(super) fn sides<'a>(
         _ => is(AggFn::Max, 0),
     });
     *op = SetOpKind::UnionAll;
-    query.group_by = columns.iter().copied().map(Expr::Ident).collect();
+    query.group_by = columns.iter().copied().map(Expr::bare).collect();
     query.select = columns.into_iter().map(named).collect();
     Ok(())
 }
@@ -117,7 +117,7 @@ pub(super) fn unwrap(operand: &mut Written<'_>) {
 
 pub(super) fn named(name: Ident<'_>) -> SelectItem<'_> {
     SelectItem {
-        expr: Expr::Ident(name),
+        expr: Expr::Name(Name::Bare(name)),
         alias: None,
     }
 }

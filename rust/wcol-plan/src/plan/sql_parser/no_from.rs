@@ -3,7 +3,7 @@
 //! the rest, so that they see a source.
 
 use super::walk::visit_queries;
-use super::{Cte, Expr, Ident, MadeRows, SelectItem, Source, Stem, Written};
+use super::{Cte, Expr, Ident, MadeRows, Name, SelectItem, Source, Stem, Written};
 
 /// `query`, each SELECT without FROM in it reading one row of a WITH query, `#one`: one step makes
 /// it, however many read it. No query can write the name of its column.
@@ -45,7 +45,10 @@ fn gives_subqueries(query: &Written<'_>) -> bool {
 /// `name AS (VALUES (0))`, its column named so too.
 fn one_row(name: Ident<'static>) -> Cte<'static> {
     let rows = MadeRows::Values(vec![vec![Expr::Int(0)]]);
-    let mut query = Written::plain(vec![Expr::Ident(Ident("col0"))], Source::Made(rows));
+    let mut query = Written::plain(
+        vec![Expr::Name(Name::Bare(Ident("col0")))],
+        Source::Made(rows),
+    );
     query.select[0].alias = Some(name);
     Cte {
         id: 0,

@@ -9,7 +9,7 @@ use super::lower::same_name;
 use super::nest_join::reads_only;
 use super::order_joins::{is_plain, keeps, JoinGraph, Leaf, Link};
 use super::walk::{children, exprs, exprs_mut, nested, nested_mut, visit_mut};
-use super::{Expr, Ident, KeyKind, MostValues, Source, Subquery, TableShape, Written};
+use super::{Expr, Ident, KeyKind, MostValues, Name, Source, Subquery, TableShape, Written};
 use std::ops::Range;
 
 /// The rows a set has to keep from the join for each row its steps read, beside what waiting for
@@ -182,7 +182,7 @@ pub(super) fn column_of<'s>(
     expr: &Expr<'_>,
     leaf: &Leaf<'_, 's>,
 ) -> Option<(&'s TableShape<'s>, usize)> {
-    let (Expr::Qualified { column, .. }, Some(shape)) = (expr, leaf.shape) else {
+    let (Expr::Name(Name::Column { column, .. }), Some(shape)) = (expr, leaf.shape) else {
         return None;
     };
     let named = |name: &&str| same_name(Ident(name), *column);

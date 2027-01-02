@@ -7,7 +7,7 @@ use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
 use super::nest_join::{named, reads_only, tables_of};
 use super::walk::visit_mut;
-use super::{Expr, Ident, Join, JoinKind, Joined, Names, Source, Stem, Written};
+use super::{Expr, Ident, Join, JoinKind, Joined, Name, Names, Source, Stem, Written};
 use wcol_predicate::CmpOp;
 
 /// The tables of `inner`, a subquery in the WHERE of `outer`, joined to those of `outer`, on what
@@ -142,15 +142,15 @@ fn rename<'a>(
 ) {
     visit_mut(expr, &mut |expr| {
         match expr {
-            Expr::Ident(column) => {
+            Expr::Name(Name::Bare(column)) => {
                 if let Some(table) = single {
-                    *expr = Expr::Qualified {
+                    *expr = Expr::Name(Name::Column {
                         table,
                         column: *column,
-                    };
+                    });
                 }
             }
-            Expr::Qualified { table, .. } if !named(*table, own) => {
+            Expr::Name(Name::Column { table, .. }) if !named(*table, own) => {
                 if let Some((_, new)) = renamed.iter().find(|(old, _)| named(*old, &[*table])) {
                     *table = *new;
                 }

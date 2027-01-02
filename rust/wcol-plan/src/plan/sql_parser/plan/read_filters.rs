@@ -4,7 +4,7 @@ use super::filter::{collect_filter, terms};
 use super::{round_beside_singles, settled, Column, Columns};
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::walk::visit_mut;
-use crate::plan::sql_parser::{Expr, Ident, JoinKind, Query, Reads};
+use crate::plan::sql_parser::{Expr, Ident, JoinKind, Name, Query, Reads};
 use wcol_exec::program::compute::{ColumnExpr, Value};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -98,11 +98,11 @@ fn own_columns(term: &mut Expr<'_>, side: Ident<'_>) -> bool {
     let mut own = true;
     visit_mut(term, &mut |expr| {
         match *expr {
-            Expr::Qualified { table, column } if same_name(table, side) => {
-                *expr = Expr::Ident(column);
+            Expr::Name(Name::Column { table, column }) if same_name(table, side) => {
+                *expr = Expr::Name(Name::Bare(column));
                 return false;
             }
-            Expr::Qualified { .. } | Expr::Ident(_) | Expr::ColumnOr { .. } => own = false,
+            Expr::Name(_) | Expr::ColumnOr { .. } => own = false,
             _ => {}
         }
         own

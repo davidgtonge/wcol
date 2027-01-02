@@ -19,9 +19,9 @@ use super::union::named;
 use super::unnest::{derived, nests, reads};
 use super::walk::{children, children_mut, exprs, nested_mut};
 use super::{
-    AggFn, BinOp, Expr, Fraction, Function, Ident, Names, Number, NumberKind, OrderItem, PlanError,
-    Quantile, QuantileOf, Query, SelectItem, SetOp, SetOpKind, Source, Stem, Subquery, TableShape,
-    TruthsOf, Window, Written,
+    AggFn, BinOp, Expr, Fraction, Function, Ident, Name, Names, Number, NumberKind, OrderItem,
+    PlanError, Quantile, QuantileOf, Query, SelectItem, SetOp, SetOpKind, Source, Stem, Subquery,
+    TableShape, TruthsOf, Window, Written,
 };
 use wcol_data::catalog::MAX_GROUP_KEYS;
 use wcol_exec::program::types::KeyOrder;
@@ -325,7 +325,10 @@ fn read<'q, 'a>(
     if let Some(having) = &mut having {
         parts.read(having)?;
     }
-    let keys = parts.keys.iter().map(|(_, name)| Expr::Ident(*name));
+    let keys = parts
+        .keys
+        .iter()
+        .map(|(_, name)| Expr::Name(Name::Bare(*name)));
     let reader = Reader {
         select,
         group_by: keys.collect(),
@@ -394,7 +397,7 @@ impl<'a> Parts<'_, 'a> {
     fn read(&mut self, expr: &mut Expr<'a>) -> Result<(), PlanError> {
         let key = |(key, _): &&(Expr<'a>, Ident<'a>)| self.groups.same(key, expr);
         if let Some((_, name)) = self.keys.iter().find(key) {
-            *expr = Expr::Ident(*name);
+            *expr = Expr::Name(Name::Bare(*name));
             return Ok(());
         }
         match expr {
@@ -403,7 +406,7 @@ impl<'a> Parts<'_, 'a> {
                 arg,
                 distinct,
             } => *expr = self.aggregate(*func, arg, *distinct)?,
-            Expr::Ident(_) | Expr::Qualified { .. } | Expr::Star => return Err(UNGROUPED),
+            Expr::Name(_) | Expr::Star => return Err(UNGROUPED),
             _ => {
                 for part in children_mut(expr) {
                     self.read(part)?;
@@ -458,7 +461,7 @@ impl<'a> Parts<'_, 'a> {
             AggFn::Count | AggFn::ApproxDistinct => Expr::Agg {
                 func,
                 distinct,
-                arg: Box::new(Expr::Ident(self.grouped(arg)?)),
+                arg: Box::new(Expr::Name(Name::Bare(self.grouped(arg)?))),
             },
         })
     }
@@ -466,7 +469,7 @@ impl<'a> Parts<'_, 'a> {
     /// `func` over the parts' `part`.
     fn over_parts(&mut self, func: AggFn, part: Expr<'a>) -> Result<Expr<'a>, PlanError> {
         let column = self.groups.column(&part).ok_or(UNGROUPED)?;
-        Ok(Expr::aggregate(func, Expr::Ident(column)))
+        Ok(Expr::aggregate(func, Expr::Name(Name::Bare(column))))
     }
 
     /// `func(arg)`, a sum, from the parts' sums. One of integers may pass the 64 bits a column
@@ -496,7 +499,7 @@ impl<'a> Parts<'_, 'a> {
     /// `f * (n - 1)` past the first, in doubles, as DuckDB has them.
     fn quantile(&mut self, quantile: Quantile, arg: &Expr<'a>) -> Result<Expr<'a>, PlanError> {
         let value = self.value(arg)?;
-        let [of, upto, all] = [value.value, value.upto, value.all].map(Expr::Ident);
+        let [of, upto, all] = [value.value, value.upto, value.all].map(Expr::bare);
         // The least value whose running count, `upto`, is far enough.
         let least = |left, op, right| {
             let reached = Expr::compare(op, left, right);
@@ -563,12 +566,12 @@ impl<'a> Value<'a> {
     /// Its running count within each of `keys`' groups, and its whole count there.
     fn running(self, keys: &[Expr<'a>]) -> [SelectItem<'a>; 2] {
         let by_value = OrderItem {
-            expr: Expr::Ident(self.value),
+            expr: Expr::Name(Name::Bare(self.value)),
             order: KeyOrder::ASCENDING,
         };
         [(vec![by_value], self.upto), (Vec::new(), self.all)].map(|(order, name)| SelectItem {
             expr: Expr::Window(Box::new(Window::new(
-                Expr::aggregate(AggFn::Sum, Expr::Ident(self.count)),
+                Expr::aggregate(AggFn::Sum, Expr::Name(Name::Bare(self.count))),
                 keys.to_vec(),
                 order,
             ))),

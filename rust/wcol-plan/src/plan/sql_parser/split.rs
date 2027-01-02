@@ -8,7 +8,7 @@ use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::unnest::derived;
 use super::walk::children_mut;
-use super::{Expr, Ident, Names, OrderItem, Query, Scope, SelectItem, Stem, Written};
+use super::{Expr, Ident, Name, Names, OrderItem, Query, Scope, SelectItem, Stem, Written};
 
 /// `query`'s groups, each item without a window and each value a window reads, nested in the row
 /// query that computes its windows, which read them by name: `#g0`, `#g1`... in `names` for each
@@ -113,7 +113,7 @@ fn lift_groups<'a>(
                     .is_some_and(|a| a.0.starts_with(Stem::Group.text()))
             };
             let name = names.made_up(Stem::Group, inner.iter().filter(hidden).count());
-            *expr = Expr::Ident(column(expr, name, inner)?);
+            *expr = Expr::Name(Name::Bare(column(expr, name, inner)?));
             Some(())
         }
     }
@@ -141,7 +141,7 @@ pub(super) fn column<'a>(
 
 /// Whether `expr` names one of `select`'s aliases, which an ORDER BY reads first.
 pub(super) fn is_alias(expr: &Expr<'_>, select: &[SelectItem<'_>]) -> bool {
-    let Expr::Ident(name) = expr else {
+    let Expr::Name(Name::Bare(name)) = expr else {
         return false;
     };
     (select.iter()).any(|item| item.alias.is_some_and(|alias| same_name(alias, *name)))

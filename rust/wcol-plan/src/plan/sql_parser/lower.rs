@@ -8,8 +8,8 @@ use super::looked_up::LookupTable;
 use super::plan::Miss;
 use super::walk::{children_mut, visit_mut};
 use super::{
-    AggFn, Answer, BinOp, Expr, Ident, JoinKind, JoinReads, OrderItem, PlanError, Query, Reads,
-    SelectItem, Subquery,
+    AggFn, Answer, BinOp, Expr, Ident, JoinKind, JoinReads, Name, OrderItem, PlanError, Query,
+    Reads, SelectItem, Subquery,
 };
 use wcol_predicate::CmpOp;
 
@@ -104,7 +104,8 @@ impl<'a> Names<'_, 'a> {
         // may be qualified, where this name is not.
         let is_key = |keys: &[Expr<'a>]| {
             let mut forms = [alias.clone(), None].into_iter().map(column);
-            let named = |form: &Expr<'a>| *form == Expr::Ident(name) && names_key(keys, name);
+            let named =
+                |form: &Expr<'a>| *form == Expr::Name(Name::Bare(name)) && names_key(keys, name);
             forms.any(|form| form.is_ok_and(|form| keys.contains(&form) || named(&form)))
         };
         match (self.aliases, &alias) {
@@ -123,7 +124,7 @@ impl<'a> Names<'_, 'a> {
         name: Ident<'a>,
         alias: Option<Expr<'a>>,
     ) -> Result<Expr<'a>, Miss<'a>> {
-        let column_or = |otherwise| column_or(Expr::Ident(name), otherwise);
+        let column_or = |otherwise| column_or(Expr::Name(Name::Bare(name)), otherwise);
         let (own, nested) = match self.read {
             Read::Table { name, .. } => (Some(*name), None),
             Read::Nested { name, nested } => (*name, Some(nested)),
@@ -202,7 +203,7 @@ impl<'a> Names<'_, 'a> {
             ([at], _) => of_side(*at),
             ([], [at]) => Ok(column_or(of_side(*at)?, alias)),
             ([], []) => alias.ok_or(Miss::Column(name.0)),
-            ([], _) => Ok(column_or(Expr::Ident(name), alias)),
+            ([], _) => Ok(column_or(Expr::Name(Name::Bare(name)), alias)),
             _ => alias.ok_or(Miss::Ambiguous {
                 name: name.0,
                 could_be: [0, 1].map(|at| (Some(sides[at].0 .0), name.0)),
@@ -225,11 +226,11 @@ fn column_or<'a>(column: Expr<'a>, otherwise: Option<Expr<'a>>) -> Expr<'a> {
 /// `expr`, a side's, each column it names qualified with the side's `name`.
 pub(super) fn qualified<'a>(mut expr: Expr<'a>, name: Ident<'a>) -> Expr<'a> {
     visit_mut(&mut expr, &mut |expr| match *expr {
-        Expr::Ident(column) => {
-            *expr = Expr::Qualified {
+        Expr::Name(Name::Bare(column)) => {
+            *expr = Expr::Name(Name::Column {
                 table: name,
                 column,
-            };
+            });
             false
         }
         _ => true,
@@ -301,7 +302,7 @@ pub(super) fn lower<'a, From>(
     };
     let order_by = query.order_by.iter().map(|item| {
         let aliases = match item.expr {
-            Expr::Ident(_) => Aliases::First(&select, &[]),
+            Expr::Name(Name::Bare(_)) => Aliases::First(&select, &[]),
             _ => Aliases::Last(&select),
         };
         Ok(OrderItem {
@@ -423,7 +424,7 @@ fn reads<'a>(
 /// `item` as written, which names its result column: a nested query's column is named as
 /// that query names it, unless aliased.
 fn written_item<'a>(item: &SelectItem<'a>, read: &Read<'_, 'a>) -> SelectItem<'a> {
-    if let (Read::Join { sides, .. }, None, Expr::Qualified { table, .. }) =
+    if let (Read::Join { sides, .. }, None, Expr::Name(Name::Column { table, .. })) =
         (read, item.alias, &item.expr)
     {
         if let Some((_, read)) = sides.iter().find(|(own, _)| same_name(*own, *table)) {
@@ -431,7 +432,9 @@ fn written_item<'a>(item: &SelectItem<'a>, read: &Read<'_, 'a>) -> SelectItem<'a
         }
     }
     if let (Read::Nested { nested, .. }, None) = (read, item.alias) {
-        if let Expr::Ident(name) | Expr::Qualified { column: name, .. } = item.expr {
+        if let Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }) =
+            item.expr
+        {
             if let Some(at) = nested.column(name) {
                 return nested.written[at].clone();
             }
@@ -545,8 +548,8 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         Ok(lowered)
     };
     Ok(match expr {
-        Expr::Ident(name) => names.resolve(None, *name)?,
-        Expr::Qualified { table, column } => names.resolve(Some(*table), *column)?,
+        Expr::Name(Name::Bare(name)) => names.resolve(None, *name)?,
+        Expr::Name(Name::Column { table, column }) => names.resolve(Some(*table), *column)?,
         Expr::Star
         | Expr::StarBut(_)
         | Expr::Int(_)
@@ -621,7 +624,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             if let Expr::Window(window) = &mut lowered {
                 // What a column of that name is, if what the query reads may have one.
                 window.alias = match window.alias {
-                    Some(Expr::Ident(name)) => names.column(None, name, None).ok(),
+                    Some(Expr::Name(Name::Bare(name))) => names.column(None, name, None).ok(),
                     _ => None,
                 };
             }

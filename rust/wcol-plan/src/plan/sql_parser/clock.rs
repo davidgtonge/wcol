@@ -6,7 +6,7 @@ use super::lower::same_name;
 use super::plan::{output_name, PlanError, MICROS_PER_DAY};
 use super::unnest::reads;
 use super::walk::{exprs, exprs_mut, visit_mut, visit_queries};
-use super::{Expr, Ident, Names, SelectItem, Source, TableShape, Written};
+use super::{Expr, Ident, Name, Names, SelectItem, Source, TableShape, Written};
 use wcol_data::date::days_from_civil;
 
 /// An instant of the years 1 to 9999: microseconds from 1970-01-01, UTC.
@@ -46,7 +46,7 @@ impl Reading {
             ("current_localtimestamp", LOCAL),
         ];
         let (name, names) = match expr {
-            Expr::Ident(name) => (name, WORDS),
+            Expr::Name(Name::Bare(name)) => (name, WORDS),
             Expr::Call { name, args, .. } if args.is_empty() => (name, CALLS),
             _ => return None,
         };
@@ -76,7 +76,7 @@ pub fn set_clock<'a>(
     visit_queries(query, &mut |query| names_given(query, &mut given));
     let columns = || tables.iter().flat_map(|table| &table.columns);
     let is_name = |expr: &Expr<'a>| {
-        matches!(expr, Expr::Ident(word)
+        matches!(expr, Expr::Name(Name::Bare(word))
             if given.iter().any(|name| same_name(*name, *word))
                 || columns().any(|name| same_name(Ident(name), *word)))
     };
@@ -135,7 +135,7 @@ fn names_given<'a>(query: &Written<'a>, given: &mut Vec<Ident<'a>>) {
     let own = |item: &SelectItem<'a>| {
         let alias = item.alias?;
         let same = Reading::of(&item.expr)
-            .is_some_and(|own| Reading::of(&Expr::Ident(alias)) == Some(own));
+            .is_some_and(|own| Reading::of(&Expr::Name(Name::Bare(alias))) == Some(own));
         (!same).then_some(alias)
     };
     given.extend(query.select.iter().filter_map(own));

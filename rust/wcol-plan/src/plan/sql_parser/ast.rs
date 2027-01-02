@@ -64,7 +64,7 @@ impl<'a> Reads<'a> {
 }
 
 /// The two tables a JOIN reads, each under the name that qualifies its columns in the query
-/// ([`Expr::Qualified`]), left then right; which rows it keeps; and its ON, lowered, with the
+/// ([`Name::Column`]), left then right; which rows it keeps; and its ON, lowered, with the
 /// right side's own filter, which a LEFT, SEMI or ANTI JOIN applies before it pairs rows (the
 /// left side's is in the query's WHERE): `None` where neither is.
 #[derive(Debug, Clone, PartialEq)]
@@ -280,7 +280,10 @@ impl<'a> SelectItem<'a> {
     pub(in crate::plan) fn name(&self) -> Option<Ident<'a>> {
         match (self.alias, &self.expr) {
             (Some(alias), _) => Some(alias),
-            (None, Expr::Ident(name) | Expr::Qualified { column: name, .. }) => Some(*name),
+            (
+                None,
+                Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }),
+            ) => Some(*name),
             (None, _) => None,
         }
     }
@@ -418,6 +421,16 @@ impl Number<'_> {
     }
 }
 
+/// What a name in an expression is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Name<'a> {
+    /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
+    /// it names a side's column.
+    Column { table: Ident<'a>, column: Ident<'a> },
+    /// A name alone: the column of the one table read, or an alias of the SELECT.
+    Bare(Ident<'a>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<'a> {
     Star,
@@ -431,13 +444,7 @@ pub enum Expr<'a> {
         table: Option<Ident<'a>>,
         exclude: Vec<Ident<'a>>,
     },
-    Ident(Ident<'a>),
-    /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
-    /// it names a side's column.
-    Qualified {
-        table: Ident<'a>,
-        column: Ident<'a>,
-    },
+    Name(Name<'a>),
     Int(i64),
     Number(Number<'a>),
     /// A string literal's value: the SQL text's, unless a `''` in it is unescaped.
@@ -552,10 +559,9 @@ pub enum Expr<'a> {
         column: u32,
         kind: NumberKind,
     },
-    /// A name that only the table's columns settle: `column`, an [`Expr::Ident`] or
-    /// [`Expr::Qualified`], where there is one, else `otherwise`, what the query itself names
-    /// so. Lowering gives it ([`super::lower`]), and planning, which knows the columns, settles
-    /// it.
+    /// A name that only the table's columns settle: `column`, an [`Expr::Name`], where there is
+    /// one, else `otherwise`, what the query itself names so. Lowering gives it
+    /// ([`super::lower`]), and planning, which knows the columns, settles it.
     ColumnOr {
         column: Box<Expr<'a>>,
         otherwise: Box<Expr<'a>>,
@@ -573,6 +579,10 @@ pub enum Expr<'a> {
 
 /// The expressions the parser, the rewrites and planning make.
 impl<'a> Expr<'a> {
+    pub(super) fn bare(name: Ident<'a>) -> Self {
+        Self::Name(Name::Bare(name))
+    }
+
     pub(super) fn binary(op: BinOp, left: Self, right: Self) -> Self {
         let (left, right) = (Box::new(left), Box::new(right));
         Self::Binary { op, left, right }

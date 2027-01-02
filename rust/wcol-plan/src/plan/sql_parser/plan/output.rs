@@ -4,7 +4,8 @@ use super::columns::find_column;
 use super::scaled::Groups;
 use super::{window, Column, Columns, NumberKind, OutputItem, OutputSource};
 use crate::plan::sql_parser::{
-    AggFn, BinOp, Expr, Fraction, Function, Ident, Quantile, QuantileAs, QuantileOf, SelectItem,
+    AggFn, BinOp, Expr, Fraction, Function, Ident, Name, Quantile, QuantileAs, QuantileOf,
+    SelectItem,
 };
 use std::ops::Range;
 use wcol_data::catalog::ColumnKind;
@@ -78,11 +79,11 @@ fn item_name(item: &SelectItem<'_>, columns: &[Column<'_>]) -> String {
         // A column is named as the table names it, however the query spells it.
         (
             None,
-            Expr::Ident(Ident(name))
-            | Expr::Qualified {
+            Expr::Name(Name::Bare(Ident(name)))
+            | Expr::Name(Name::Column {
                 column: Ident(name),
                 ..
-            },
+            }),
         ) => find_column(name, columns)
             .map_or(*name, |id| columns[id as usize].name)
             .to_string(),
@@ -111,8 +112,8 @@ pub(in crate::plan::sql_parser) fn unfiltered<'e, 'a>(mut arg: &'e Expr<'a>) -> 
 pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
     match expr {
         Expr::Star => "*".to_string(),
-        Expr::Ident(Ident(name)) => name.to_string(),
-        Expr::Qualified { table, column } => format!("{}.{}", table.0, column.0),
+        Expr::Name(Name::Bare(Ident(name))) => name.to_string(),
+        Expr::Name(Name::Column { table, column }) => format!("{}.{}", table.0, column.0),
         Expr::Int(value) => value.to_string(),
         Expr::Number(number) => number.double().unwrap_or_default().to_string(),
         Expr::Str(value) => format!("'{value}'"),

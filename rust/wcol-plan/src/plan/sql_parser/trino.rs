@@ -10,7 +10,7 @@ use super::lower::same_name;
 use super::split::is_alias;
 use super::walk::{children, children_mut, exprs_mut, has_query, size, visit_queries};
 use super::{
-    AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, MadeRows, Names as MadeUp,
+    AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, MadeRows, Name, Names as MadeUp,
     PlanError, Query, SelectItem, Source, TableShape, TruthsOf, Written,
 };
 use regex::Pattern;
@@ -112,8 +112,8 @@ impl<'c, 'a> Names<'c, 'a> {
         };
         for (at, SelectItem { expr, alias }) in aliased.iter().enumerate() {
             let Some(Ident(alias)) = alias else { continue };
-            let itself = matches!(expr, Expr::Ident(Ident(name))
-                | Expr::Qualified { column: Ident(name), .. } if name.eq_ignore_ascii_case(alias));
+            let itself = matches!(expr, Expr::Name(Name::Bare(Ident(name)))
+                | Expr::Name(Name::Column { column: Ident(name), .. }) if name.eq_ignore_ascii_case(alias));
             let others = (aliased.iter().take(at)).filter_map(|item| Some(item.alias?.0));
             let mut names = columns.iter().map(|(name, _)| *name).chain(others);
             if starts_with_col(alias) {
@@ -149,7 +149,9 @@ impl<'c, 'a> Names<'c, 'a> {
     /// Whether a value of `expr` may be one of a column of `kind`, or computed from one.
     fn may_be(&self, expr: &Expr<'_>, kind: Alike) -> bool {
         match expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => self.is(name.0, kind),
+            Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }) => {
+                self.is(name.0, kind)
+            }
             Expr::Agg {
                 func: AggFn::Count, ..
             } => false,
@@ -190,7 +192,7 @@ impl<'c, 'a> Names<'c, 'a> {
     /// Whether `expr`, already read, is a DOUBLE for certain.
     fn is_double(&self, expr: &Expr<'_>) -> bool {
         match expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
+            Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }) => {
                 self.is_only(name.0, Alike::Double)
             }
             Expr::Number(number) => number.is_double(),
@@ -217,7 +219,7 @@ impl<'c, 'a> Names<'c, 'a> {
     /// Whether `expr`, already read, is a DATE for certain.
     fn is_date(&self, expr: &Expr<'_>) -> bool {
         match expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
+            Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }) => {
                 self.is_only(name.0, Alike::Date)
             }
             Expr::Cast { to, .. } => to.name.eq_ignore_ascii_case("date"),
@@ -246,7 +248,7 @@ impl<'c, 'a> Names<'c, 'a> {
             return Err("GROUPING SETS, a ROLLUP or a CUBE");
         }
         let twice = |expr: &Expr<'a>| match *expr {
-            Expr::Ident(name) => {
+            Expr::Name(Name::Bare(name)) => {
                 let named =
                     |item: &&SelectItem<'a>| item.name().is_some_and(|own| same_name(own, name));
                 is_alias(expr, select) && select.iter().filter(named).count() > 1
@@ -300,7 +302,7 @@ impl<'c, 'a> Names<'c, 'a> {
     /// Make `expr` the one that means here what it means in Trino.
     fn read(&self, expr: &mut Expr<'a>) -> Check {
         match expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
+            Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }) => {
                 if self.is(name.0, Alike::No) {
                     return Err("a column of an unlike type");
                 }

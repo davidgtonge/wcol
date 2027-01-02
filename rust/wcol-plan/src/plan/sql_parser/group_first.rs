@@ -13,7 +13,9 @@ use super::nest_join::{named, nests_reader, reads_only, tables, tables_of};
 use super::order_joins::{JoinGraph, Leaf};
 use super::unnest::{derived, keep_names};
 use super::walk::{children, visit_mut};
-use super::{AggFn, Expr, Ident, Join, JoinKind, Joined, Names, SelectItem, Source, Stem, Written};
+use super::{
+    AggFn, Expr, Ident, Join, JoinKind, Joined, Name, Names, SelectItem, Source, Stem, Written,
+};
 use wcol_predicate::CmpOp;
 
 /// The rows that a key has to have on average in its table for them to be grouped first. Rows of
@@ -179,7 +181,7 @@ pub(super) fn added_up<'a>(func: AggFn, of_each: Expr<'a>) -> Option<Expr<'a>> {
 fn reads_beside_aggregates(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
     match expr {
         Expr::Agg { .. } => false,
-        Expr::Qualified { table, .. } => named(*table, tables),
+        Expr::Name(Name::Column { table, .. }) => named(*table, tables),
         expr => (children(expr).into_iter()).any(|part| reads_beside_aggregates(part, tables)),
     }
 }
@@ -223,7 +225,7 @@ impl<'a> Made<'a> {
             return None;
         };
         // Of a padded row an expression may be anything, and a column is NULL.
-        let is_of_rows = !self.pads || matches!(**arg, Expr::Qualified { .. });
+        let is_of_rows = !self.pads || matches!(**arg, Expr::Name(Name::Column { .. }));
         if !is_of_rows || !reads_only(arg, &self.of) {
             return None;
         }
@@ -249,10 +251,10 @@ impl<'a> Made<'a> {
             });
             alias
         });
-        Expr::Qualified {
+        Expr::Name(Name::Column {
             table: self.name,
             column,
-        }
+        })
     }
 }
 

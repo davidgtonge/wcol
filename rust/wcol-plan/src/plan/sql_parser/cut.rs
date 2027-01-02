@@ -11,7 +11,7 @@
 use super::fuse::conjuncts;
 use super::lower::same_name;
 use super::walk::{nested_mut, visit_all};
-use super::{Expr, Function, Ident, Join, Query, Source, Window, Written};
+use super::{Expr, Function, Ident, Join, Name, Query, Source, Window, Written};
 use wcol_predicate::CmpOp;
 
 /// The most a WHERE lets a column be, and the table it names it with.
@@ -172,8 +172,10 @@ fn bound<'a>(conjunct: &Expr<'a>) -> Option<Bound<'a>> {
         _ => return None,
     };
     let (table, column, value) = match (&**left, &**right) {
-        (Expr::Ident(column), Expr::Int(value)) => (None, *column, *value),
-        (Expr::Qualified { table, column }, Expr::Int(value)) => (Some(*table), *column, *value),
+        (Expr::Name(Name::Bare(column)), Expr::Int(value)) => (None, *column, *value),
+        (Expr::Name(Name::Column { table, column }), Expr::Int(value)) => {
+            (Some(*table), *column, *value)
+        }
         _ => return None,
     };
     let most = match op {

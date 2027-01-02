@@ -14,7 +14,7 @@ use super::unnest::{
 };
 use super::walk::{children_mut, exprs_mut, visit_queries};
 use super::{
-    AggFn, Expr, Ident, PlanError, Query, SelectItem, Source, Subquery, TableShape, Written,
+    AggFn, Expr, Ident, Name, PlanError, Query, SelectItem, Source, Subquery, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -131,7 +131,7 @@ pub(super) fn semi_join<'a>(
         let read = branch_read(&rest.from.source, ctes).map(|left| (left, true));
         let fused = own.into_iter().chain(read).find_map(|(left, reads)| {
             let column = |column: &Ident<'a>| match reads {
-                false => Some(Expr::Ident(*column)),
+                false => Some(Expr::Name(Name::Bare(*column))),
                 true => output_expr(&left, *column),
             };
             let keys = semi
@@ -298,9 +298,7 @@ struct Side {
 /// read either.
 fn reads_of<'a>(inner: &Written<'a>, outer: Ident<'a>, expr: &Expr<'a>) -> Side {
     let of_outer = |expr: &Expr<'a>| outer_column(inner, outer, expr).is_some();
-    let of_own = |expr: &Expr<'a>| {
-        matches!(expr, Expr::Ident(_) | Expr::Qualified { .. }) && !of_outer(expr) || nests(expr)
-    };
+    let of_own = |expr: &Expr<'a>| matches!(expr, Expr::Name(_)) && !of_outer(expr) || nests(expr);
     Side {
         own: reads(expr, &of_own),
         outer: reads(expr, &of_outer),
@@ -352,7 +350,7 @@ pub(super) fn outer_column<'a>(
 ) -> Option<Ident<'a>> {
     let own = inner.name();
     match *expr {
-        Expr::Qualified { table, column }
+        Expr::Name(Name::Column { table, column })
             if same_name(table, outer) && !own.is_some_and(|own| same_name(own, table)) =>
         {
             Some(column)

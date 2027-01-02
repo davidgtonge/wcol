@@ -50,10 +50,7 @@ impl Columns<'_, '_> {
         }
         let id = self.as_operand(id)?;
         if self.ty(id) == Some(Type::Float) {
-            let named = matches!(
-                value,
-                Expr::Ident(_) | Expr::Qualified { .. } | Expr::Resolved { .. }
-            );
+            let named = matches!(value, Expr::Name(_) | Expr::Resolved { .. });
             if self.jumping([value])? == NumberKind::Single && !named {
                 return Err(PlanError::Unsupported(
                     "a cast of a computed FLOAT to a DECIMAL: write CAST(x AS DOUBLE) for the FLOAT",

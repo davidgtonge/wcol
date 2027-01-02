@@ -14,8 +14,8 @@ use super::scalar::{Lookup, FIRST_GROUPS};
 use super::unnest::{column_of, derived, nests, reads, resolve, Ctes};
 use super::walk::{children, exprs, nested, nested_mut, visit_all, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, SelectItem, Source, Stem, Subquery,
-    Written,
+    Expr, Ident, Join, JoinKind, Joined, Name, Names, PlanError, SelectItem, Source, Stem,
+    Subquery, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -132,8 +132,8 @@ fn exists_join<'a>(
     let (mut selected, mut on) = equated(&of_outer, keys, beside, names);
     for conjunct in &mut residual {
         visit_mut(conjunct, &mut |expr| {
-            let column = matches!(expr, Expr::Ident(_) | Expr::Qualified { .. })
-                && outer_column(inner, outer, expr).is_none();
+            let column =
+                matches!(expr, Expr::Name(_)) && outer_column(inner, outer, expr).is_none();
             if column {
                 *expr = beside_column(expr, &mut selected, beside, names);
             }
@@ -173,10 +173,12 @@ pub(super) fn joins_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Resu
     let with_table = |expr: &mut Expr<'a>, aliases: &[Ident<'a>]| {
         visit_mut(expr, &mut |expr| {
             match *expr {
-                Expr::Ident(column) if !aliases.iter().any(|own| same_name(*own, column)) => {
+                Expr::Name(Name::Bare(column))
+                    if !aliases.iter().any(|own| same_name(*own, column)) =>
+                {
                     let own = made.iter().find(|(_, columns)| columns.contains(&column));
                     let table = own.map_or(outer, |(table, _)| *table);
-                    *expr = Expr::Qualified { table, column };
+                    *expr = Expr::Name(Name::Column { table, column });
                 }
                 _ => {}
             }
@@ -297,7 +299,7 @@ fn columns_read<'a>(query: &Written<'a>, table: Ident<'a>) -> Option<Vec<SelectI
     let mut left = exprs(query);
     while let Some(expr) = left.pop() {
         match *expr {
-            Expr::Qualified { table: of, column } if same_name(of, table) => {
+            Expr::Name(Name::Column { table: of, column }) if same_name(of, table) => {
                 let named =
                     |item: &SelectItem<'a>| item.alias.is_some_and(|own| same_name(own, column));
                 if !columns.iter().any(named) {
@@ -305,7 +307,7 @@ fn columns_read<'a>(query: &Written<'a>, table: Ident<'a>) -> Option<Vec<SelectI
                     columns.push(SelectItem { expr, alias });
                 }
             }
-            Expr::Ident(name) if !aliases.contains(&name) => return None,
+            Expr::Name(Name::Bare(name)) if !aliases.contains(&name) => return None,
             _ => left.extend(children(expr)),
         }
     }
@@ -337,10 +339,10 @@ fn holds<'a>(expr: &Expr<'a>, part: &Expr<'a>) -> bool {
 
 /// A set's value, as the join with it reads it.
 fn value<'a>() -> Expr<'a> {
-    Expr::Qualified {
+    Expr::Name(Name::Column {
         table: BESIDE,
         column: VALUE,
-    }
+    })
 }
 
 /// [`set_joined`], in place, the query half rewritten where it is not.
@@ -504,10 +506,10 @@ fn beside_column<'a>(
         });
         name
     });
-    Expr::Qualified {
+    Expr::Name(Name::Column {
         table: beside,
         column,
-    }
+    })
 }
 
 /// `query`, which names what it reads `outer`, reading it joined to `rows`, under their name, on

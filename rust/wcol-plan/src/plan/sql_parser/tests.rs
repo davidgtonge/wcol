@@ -103,7 +103,7 @@ fn a_quoted_word_is_a_name() {
     assert_eq!(query.alias, Some(Ident("fetch")));
     for word in ["both", "leading", "trailing"] {
         let sql = format!(r#"SELECT TRIM("{word}") FROM hits"#);
-        let trimmed = Expr::call("TRIM", [Expr::Ident(Ident(word))]);
+        let trimmed = Expr::call("TRIM", [Expr::Name(Name::Bare(Ident(word)))]);
         assert_eq!(parse_query(&sql).unwrap().select[0].expr, trimmed);
     }
 }
@@ -117,7 +117,7 @@ fn parse_approx_count_distinct() {
     match &q.select[0].expr {
         Expr::Agg { func, arg, .. } => {
             assert_eq!(*func, AggFn::ApproxDistinct);
-            assert!(matches!(arg.as_ref(), Expr::Ident(_)));
+            assert!(matches!(arg.as_ref(), Expr::Name(Name::Bare(_))));
         }
         _ => panic!("expected Agg"),
     }
@@ -178,7 +178,7 @@ fn parse_function_call() {
         Expr::Call { name, args, .. } => {
             assert_eq!(name.0, "length");
             assert_eq!(args.len(), 1);
-            assert!(matches!(args[0], Expr::Ident(_)));
+            assert!(matches!(args[0], Expr::Name(Name::Bare(_))));
         }
         _ => panic!("expected Call"),
     }
@@ -211,7 +211,7 @@ fn parse_in() {
             negated,
         } => {
             assert!(!negated);
-            assert!(matches!(left.as_ref(), Expr::Ident(_)));
+            assert!(matches!(left.as_ref(), Expr::Name(Name::Bare(_))));
             assert_eq!(values.len(), 2);
         }
         _ => panic!("expected In"),
@@ -359,7 +359,7 @@ fn parse_case_when() {
     };
     assert_eq!(branches.len(), 1);
     assert!(matches!(branches[0].0, Expr::And(..)));
-    assert_eq!(branches[0].1, Expr::Ident(Ident("Referer")));
+    assert_eq!(branches[0].1, Expr::Name(Name::Bare(Ident("Referer"))));
     assert_eq!(otherwise.as_deref(), Some(&Expr::Str("".into())));
     assert_eq!(q.select[0].alias, Some(Ident("Src")));
 
@@ -437,7 +437,7 @@ fn casts_bind_tighter_than_arithmetic() {
         left: Box::new(left),
         right: Box::new(right),
     };
-    let a = || Expr::Ident(Ident("a"));
+    let a = || Expr::Name(Name::Bare(Ident("a")));
     assert_eq!(
         item("SELECT CAST(a AS DOUBLE PRECISION) / 2 FROM t"),
         binary(BinOp::Div, cast(a(), "DOUBLE"), Expr::Int(2))
@@ -471,7 +471,10 @@ fn concat_binds_looser_than_arithmetic() {
         left: Box::new(left),
         right: Box::new(right),
     };
-    let (b, c) = (Expr::Ident(Ident("b")), Expr::Ident(Ident("c")));
+    let (b, c) = (
+        Expr::Name(Name::Bare(Ident("b"))),
+        Expr::Name(Name::Bare(Ident("c"))),
+    );
     let joined = binary(
         BinOp::Concat,
         Expr::Str("a".into()),
@@ -572,14 +575,14 @@ fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
     let names: Vec<_> = q.select.iter().map(|item| item.expr.clone()).collect();
     assert_eq!(
         names,
-        ["CounterID", "count", "Search Phrase"].map(|name| Expr::Ident(Ident(name)))
+        ["CounterID", "count", "Search Phrase"].map(|name| Expr::Name(Name::Bare(Ident(name))))
     );
     assert_eq!(q.select[2].alias, Some(Ident("from")));
     assert_eq!(q.from.source, Source::Named(Ident("hits")));
     let Some(Expr::Compare { left, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
-    assert_eq!(left.as_ref(), &Expr::Ident(Ident("select")));
+    assert_eq!(left.as_ref(), &Expr::Name(Name::Bare(Ident("select"))));
     for sql in [
         "SELECT \"a FROM t",
         "SELECT \"\" FROM t",
@@ -603,7 +606,7 @@ fn every_word_of_sql_is_a_name_in_quotes() {
                  timestamp timestamptz to trailing trim true try_cast unbounded union using when \
                  where with within";
     for word in words.split_whitespace() {
-        let column = Expr::Ident(Ident(word));
+        let column = Expr::Name(Name::Bare(Ident(word)));
         let sql = format!(
             r#"WITH "{word}" AS (SELECT 1 AS k)
                SELECT "{word}", COUNT(*) "{word}", SUM("{word}") OVER () "{word}", 'x' "{word}"
@@ -637,10 +640,10 @@ fn an_aggregate_is_called_by_its_name() {
     let query = parse_query(r#"SELECT "count"(*), "SUM"(a), max, "min" FROM t"#).unwrap();
     let items: Vec<_> = query.select.iter().map(|item| &item.expr).collect();
     assert_eq!(*items[0], Expr::aggregate(AggFn::Count, Expr::Star));
-    let a = Expr::Ident(Ident("a"));
+    let a = Expr::Name(Name::Bare(Ident("a")));
     assert_eq!(*items[1], Expr::aggregate(AggFn::Sum, a));
-    assert_eq!(*items[2], Expr::Ident(Ident("max")));
-    assert_eq!(*items[3], Expr::Ident(Ident("min")));
+    assert_eq!(*items[2], Expr::Name(Name::Bare(Ident("max"))));
+    assert_eq!(*items[3], Expr::Name(Name::Bare(Ident("min"))));
 }
 
 /// A set operation reaches no plan as written: it is refused by name ([`super::unnest`]
@@ -845,7 +848,7 @@ fn comments_are_whitespace() {
     // A comment ends a token, and `-` before a number is still a minus.
     let q = parse_query("SELECT SUM(ResolutionWidth --100\n) FROM hits").unwrap();
     assert!(
-        matches!(&q.select[0].expr, Expr::Agg { arg, .. } if **arg == Expr::Ident(Ident("ResolutionWidth")))
+        matches!(&q.select[0].expr, Expr::Agg { arg, .. } if **arg == Expr::Name(Name::Bare(Ident("ResolutionWidth"))))
     );
     let q = parse_query("SELECT COUNT(*) FROM t WHERE a = - 1").unwrap();
     assert!(matches!(q.where_, Some(Expr::Compare { .. })));
@@ -932,10 +935,10 @@ fn a_table_alias_and_columns_named_with_a_table() {
     assert_eq!((table(&q), q.alias), ("hits", Some(Ident("h"))));
     assert_eq!(
         q.select[0].expr,
-        Expr::Qualified {
+        Expr::Name(Name::Column {
             table: Ident("h"),
             column: Ident("URL")
-        }
+        })
     );
     let q = parse_query("SELECT COUNT(*) FROM hits h WHERE \"h\".\"a\" = 1 LIMIT 1").unwrap();
     assert_eq!(q.alias, Some(Ident("h")));
@@ -1543,8 +1546,8 @@ fn keywords_name_columns() {
     let aliases: Vec<_> = q.select.iter().map(|item| item.alias).collect();
     let named = |name| Some(Ident(name));
     assert_eq!(aliases, [named("count"), named("end"), named("sum"), None]);
-    assert_eq!(q.select[3].expr, Expr::Ident(Ident("max")));
-    assert_eq!(q.order_by[0].expr, Expr::Ident(Ident("min")));
+    assert_eq!(q.select[3].expr, Expr::Name(Name::Bare(Ident("max"))));
+    assert_eq!(q.order_by[0].expr, Expr::Name(Name::Bare(Ident("min"))));
     assert!(parse_query("SELECT a end FROM t").is_err());
     assert!(parse_query("SELECT a AS 1 FROM t").is_err());
 }
@@ -1774,7 +1777,7 @@ fn group_by_all_is_the_items_that_read_a_column_and_hold_no_aggregate() {
     }
     // Quoted, `all` is a column.
     let quoted = parse_query(r#"SELECT COUNT(*) FROM t GROUP BY "all""#).unwrap();
-    assert_eq!(quoted.group_by, [Expr::Ident(Ident("all"))]);
+    assert_eq!(quoted.group_by, [Expr::Name(Name::Bare(Ident("all")))]);
     assert!(parse_query("SELECT a FROM t GROUP BY ALL, a").is_err());
 }
 
@@ -1804,7 +1807,7 @@ fn order_by_all_is_every_item_by_its_place() {
         assert_eq!(refused, Err("ORDER BY ALL of a *: name its columns"));
     }
     let quoted = ordered(r#"SELECT a FROM t ORDER BY "all""#).unwrap();
-    assert_eq!(quoted[0].expr, Expr::Ident(Ident("all")));
+    assert_eq!(quoted[0].expr, Expr::Name(Name::Bare(Ident("all"))));
 }
 
 /// A bare `ALL` names no column, as in DuckDB, whose parser refuses each of these; in quotes, of

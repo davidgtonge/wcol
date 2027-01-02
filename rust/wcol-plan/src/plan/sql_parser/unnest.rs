@@ -35,8 +35,8 @@ use super::split::split;
 use super::union::{each_once, sides, union, unwrap};
 use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
-    Source, Stem, Subquery, TableShape, Written,
+    Expr, Ident, Join, JoinKind, Joined, Name, Names, OrderItem, PlanError, Query, SelectItem,
+    SetOpKind, Source, Stem, Subquery, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -271,8 +271,10 @@ fn rename_joined<'a>(
     let mut rename = |expr: &mut Expr<'a>, aliases: &[Ident<'a>]| {
         visit_mut(expr, &mut |expr| {
             let (table, column) = match *expr {
-                Expr::Qualified { table, column } => (Some(table), column),
-                Expr::Ident(column) if !aliases.iter().any(|a| same_name(*a, column)) => {
+                Expr::Name(Name::Column { table, column }) => (Some(table), column),
+                Expr::Name(Name::Bare(column))
+                    if !aliases.iter().any(|a| same_name(*a, column)) =>
+                {
                     (None, column)
                 }
                 _ => return true,
@@ -282,7 +284,7 @@ fn rename_joined<'a>(
                     && table.is_none_or(|table| same_name(table, *side))
             });
             match (found.next(), found.next()) {
-                (Some((.., Some(joined))), None) => *expr = Expr::Ident(*joined),
+                (Some((.., Some(joined))), None) => *expr = Expr::Name(Name::Bare(*joined)),
                 (Some((.., None)), None) => given = false,
                 _ => {}
             }
@@ -306,7 +308,7 @@ fn rename_joined<'a>(
         rename(having, &not_keys);
     }
     for OrderItem { expr, .. } in &mut query.order_by {
-        let key = matches!(expr, Expr::Ident(_));
+        let key = matches!(expr, Expr::Name(Name::Bare(_)));
         rename(expr, if key { &aliases } else { &[] });
     }
     given
@@ -337,14 +339,14 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
             .name()
             .filter(|_| unique && join.kind == JoinKind::Inner)?;
         let is_key = move |expr: &Expr<'a>| {
-            matches!(*expr, Expr::Qualified { table, column: own }
+            matches!(*expr, Expr::Name(Name::Column { table, column: own })
                 if same_name(table, name) && same_name(own, column))
         };
         let pairs = [(a, b), (b, a)].into_iter();
         let (_, key) = pairs
             .into_iter()
             .find(|(own, key)| is_key(own) && column_of(key, rows_name).is_some())?;
-        let mut keys = Written::plain(vec![Expr::Ident(column)], side.source.clone());
+        let mut keys = Written::plain(vec![Expr::Name(Name::Bare(column))], side.source.clone());
         keys.alias = side.alias;
         Some((rows.clone(), (**key).clone(), keys, is_key))
     });
@@ -426,7 +428,7 @@ pub(super) fn branch_through<'a>(query: &Written<'a>, ctes: &Ctes<'a>) -> Option
         .map(|item| {
             let column = column_of(&item.expr, name)?;
             let expr = output_expr(&branch, column)?;
-            let renamed = expr != Expr::Ident(column);
+            let renamed = expr != Expr::Name(Name::Bare(column));
             Some(SelectItem {
                 alias: item.alias.or(renamed.then_some(column)),
                 expr,
@@ -478,8 +480,8 @@ pub(super) fn hidden<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> bool {
 /// The column `expr` names, unqualified or qualified by `table`.
 pub(super) fn column_of<'a>(expr: &Expr<'a>, table: Ident<'a>) -> Option<Ident<'a>> {
     match *expr {
-        Expr::Ident(column) => Some(column),
-        Expr::Qualified { table: own, column } if same_name(own, table) => Some(column),
+        Expr::Name(Name::Bare(column)) => Some(column),
+        Expr::Name(Name::Column { table: own, column }) if same_name(own, table) => Some(column),
         _ => None,
     }
 }

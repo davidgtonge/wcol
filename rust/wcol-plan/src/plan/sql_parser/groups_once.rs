@@ -10,7 +10,7 @@ use super::nest_join::{nests_reader, tables_of};
 use super::over_groups::{ungrouped_ordinals, Groups};
 use super::unnest::{keep_names, reads};
 use super::walk::{exprs, visit_mut};
-use super::{Cte, Expr, Names, Source, Stem, Subquery, Written};
+use super::{Cte, Expr, Name, Names, Source, Stem, Subquery, Written};
 
 /// `query`, with its groups in a WITH query, where a value in it is over the rows of its own join.
 /// `None` where none is, or one of them is not what groups add up to.
@@ -98,7 +98,7 @@ fn add_up<'a>(value: &mut Expr<'a>, groups: &mut Groups<'_, 'a>) -> Option<()> {
             return true;
         };
         let column = groups.column(expr).filter(|_| !distinct);
-        match column.and_then(|column| added_up(func, Expr::Ident(column))) {
+        match column.and_then(|column| added_up(func, Expr::Name(Name::Bare(column)))) {
             Some(over) => *expr = over,
             None => are_all = false,
         }

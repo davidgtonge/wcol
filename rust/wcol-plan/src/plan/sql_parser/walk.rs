@@ -130,8 +130,7 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         Expr::Star
         | Expr::StarBut(_)
         | Expr::StarOf { .. }
-        | Expr::Ident(_)
-        | Expr::Qualified { .. }
+        | Expr::Name(_)
         | Expr::Int(_)
         | Expr::Ints(_)
         | Expr::Number(_)
@@ -199,8 +198,7 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
         Expr::Star
         | Expr::StarBut(_)
         | Expr::StarOf { .. }
-        | Expr::Ident(_)
-        | Expr::Qualified { .. }
+        | Expr::Name(_)
         | Expr::Int(_)
         | Expr::Ints(_)
         | Expr::Number(_)

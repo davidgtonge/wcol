@@ -5,7 +5,8 @@ use super::unnest::reads;
 use super::values::written;
 use super::walk::{children, children_mut, visit_mut, visit_queries};
 use super::{
-    CastKind, Expr, Ident, MadeRows, Names, PlanError, SelectItem, Source, Stem, Value, Written,
+    CastKind, Expr, Ident, MadeRows, Name, Names, PlanError, SelectItem, Source, Stem, Value,
+    Written,
 };
 use wcol_data::date::{days_from_text, shift};
 
@@ -149,7 +150,7 @@ fn take<'a>(expr: &mut Expr<'a>) -> Option<Series<'a>> {
     if let Some(series) = Series::of(expr).filter(|series| series.name.0 == "unnest") {
         let call = Some(output_name(expr));
         let name = Stem::Unnest.name();
-        *expr = Expr::Ident(name);
+        *expr = Expr::Name(Name::Bare(name));
         return Some(Series {
             name,
             call,
@@ -162,7 +163,7 @@ fn take<'a>(expr: &mut Expr<'a>) -> Option<Series<'a>> {
 /// Name, in `names`, each SELECT item of `query` and of those it nests that [`Series::take`] made
 /// read a column, and that has no alias, as DuckDB names what the query wrote.
 pub fn name_unnested<'a>(query: &mut Written<'a>, names: &'a Names) {
-    let is_column = |expr: &Expr<'_>| *expr == Expr::Ident(Stem::Unnest.name());
+    let is_column = |expr: &Expr<'_>| *expr == Expr::Name(Name::Bare(Stem::Unnest.name()));
     visit_queries(query, &mut |query| {
         let Source::Nested { query: made, .. } = &query.from.source else {
             return;
@@ -179,7 +180,7 @@ pub fn name_unnested<'a>(query: &mut Written<'a>, names: &'a Names) {
                 let mut written = item.expr.clone();
                 visit_mut(&mut written, &mut |expr| {
                     if is_column(expr) {
-                        *expr = Expr::Ident(call);
+                        *expr = Expr::Name(Name::Bare(call));
                     }
                     true
                 });

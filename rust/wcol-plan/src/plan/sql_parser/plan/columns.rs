@@ -9,7 +9,7 @@ use super::truth::NO_NUMBER;
 use super::{interval, scaled, Column, Miss, NumberKind, Numbers, PlanError, TYPED};
 use crate::plan::sql_parser::fold::{self, is_constant};
 use crate::plan::sql_parser::lower::same_name;
-use crate::plan::sql_parser::{BinOp, CastKind, Expr, Function, Ident, Number};
+use crate::plan::sql_parser::{BinOp, CastKind, Expr, Function, Ident, Name, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
 use wcol_exec::program::result_columns::Print;
@@ -81,7 +81,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             return Ok(constant);
         }
         match expr {
-            Expr::Ident(_) | Expr::Qualified { .. } => Ok(column_id(expr, self.table)?),
+            Expr::Name(_) => Ok(column_id(expr, self.table)?),
             Expr::Resolved { column, .. } => Ok(*column),
             Expr::Found { key, rows, column } => {
                 let (key, of) = (self.resolve(key)?, rows.clone());
@@ -536,8 +536,8 @@ pub(super) fn column_id<'n>(
     columns: &'n [Column<'n>],
 ) -> Result<u32, Miss<'n>> {
     let (table, name) = match *expr {
-        Expr::Ident(Ident(name)) => return find_column(name, columns),
-        Expr::Qualified { table, column } => (table, column.0),
+        Expr::Name(Name::Bare(Ident(name))) => return find_column(name, columns),
+        Expr::Name(Name::Column { table, column }) => (table, column.0),
         _ => return Err(Miss::NotAName),
     };
     let of_side = |column: &Column<'_>| column.side.is_some_and(|own| same_name(Ident(own), table));

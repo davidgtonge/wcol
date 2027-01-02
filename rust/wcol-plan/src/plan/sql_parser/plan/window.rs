@@ -75,7 +75,7 @@ pub(super) fn plan_window(
             column_id(alias, cols.table),
             Err(Miss::Column(_) | Miss::Table(_) | Miss::NotAName)
         );
-        if !absent || !matches!(alias, Expr::Ident(_) | Expr::Qualified { .. }) {
+        if !absent || !matches!(alias, Expr::Name(_)) {
             return Err(PlanError::Unsupported(
                 "a QUALIFY by a window's alias that is a column's name too",
             ));

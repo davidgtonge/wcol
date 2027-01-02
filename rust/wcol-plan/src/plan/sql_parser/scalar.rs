@@ -15,7 +15,7 @@ use super::split::{column, is_alias, nest};
 use super::unnest::{column_of, covers, derived, hidden, nests, output_expr, reads, resolve, Ctes};
 use super::walk::{children, children_mut, visit_all, visit_mut};
 use super::{
-    AggFn, Expr, Ident, Names, OrderItem, PlanError, SelectItem, Source, Stem, Subquery,
+    AggFn, Expr, Ident, Name, Names, OrderItem, PlanError, SelectItem, Source, Stem, Subquery,
     TableShape, Written,
 };
 use wcol_predicate::CmpOp;
@@ -117,7 +117,7 @@ fn or_zero<'a>(lookup: &Lookup<'a>) -> Expr<'a> {
     };
     let mut value = lookup.value.clone();
     visit_mut(&mut value, &mut |expr| {
-        if matches!(*expr, Expr::Ident(name) if count(name)) {
+        if matches!(*expr, Expr::Name(Name::Bare(name)) if count(name)) {
             *expr = Expr::coalesce([expr.clone(), Expr::Int(0)]);
             return false;
         }
@@ -167,7 +167,7 @@ pub(super) fn named<'a>(
             for column in own.ok_or(PlanError::Unsupported(
                 "a * of a table without known columns, beside a correlated subquery",
             ))? {
-                let expr = column.name().map(Expr::Ident);
+                let expr = column.name().map(Expr::bare);
                 let expr = expr.ok_or(PlanError::Unsupported(
                     "a * of a column without a name, beside a correlated subquery",
                 ))?;
@@ -223,8 +223,8 @@ fn lookup<'a>(
     let (value, aggregates) = over_aggregates(value, at, names);
     // Besides its aggregates the value reads its reader's columns alone.
     let own = |expr: &Expr<'a>| match expr {
-        Expr::Ident(name) => !aggregates.iter().any(|item| item.alias == Some(*name)),
-        Expr::Qualified { .. } => outer_column(subquery, outer, expr).is_none(),
+        Expr::Name(Name::Bare(name)) => !aggregates.iter().any(|item| item.alias == Some(*name)),
+        Expr::Name(Name::Column { .. }) => outer_column(subquery, outer, expr).is_none(),
         _ => nests(expr) || has_window(expr),
     };
     if aggregates.is_empty() || reads(&value, &own) {
@@ -300,7 +300,7 @@ fn over_aggregates<'a>(
                 });
                 name
             });
-            *expr = Expr::Ident(name);
+            *expr = Expr::Name(Name::Bare(name));
         }
         !aggregate
     });
@@ -376,7 +376,7 @@ fn cut_by<'a>(query: &Written<'a>, groups: &Branch<'a>) -> Option<(Vec<OrderItem
     let mut held = true;
     for item in &mut order {
         visit_mut(&mut item.expr, &mut |expr| {
-            let named = matches!(expr, Expr::Ident(_) | Expr::Qualified { .. });
+            let named = matches!(expr, Expr::Name(_));
             let own = column_of(expr, outer).and_then(|own| output_expr(groups, own));
             held &= !nests(expr) && (!named || own.is_some());
             *expr = own.unwrap_or_else(|| std::mem::replace(expr, Expr::Null));
@@ -396,7 +396,7 @@ fn in_full<'a>(order: &[OrderItem<'a>], select: &[SelectItem<'a>]) -> Option<Vec
                 let star = upto.iter().any(|item| item.expr.is_star());
                 upto.last().filter(|_| !star)?.expr.clone()
             }
-            Expr::Ident(name) if is_alias(&item.expr, select) => {
+            Expr::Name(Name::Bare(name)) if is_alias(&item.expr, select) => {
                 let named = |item: &&SelectItem<'a>| item.alias.is_some_and(|own| own == name);
                 select.iter().find(named)?.expr.clone()
             }
@@ -663,13 +663,7 @@ fn lift_groups<'a>(
         return (children_mut(expr).into_iter())
             .try_for_each(|part| lift_groups(part, query, outer, inner, names));
     }
-    let of_rows = |expr: &Expr<'a>| {
-        nests(expr)
-            || matches!(
-                expr,
-                Expr::Ident(_) | Expr::Qualified { .. } | Expr::Agg { .. }
-            )
-    };
+    let of_rows = |expr: &Expr<'a>| nests(expr) || matches!(expr, Expr::Name(_) | Expr::Agg { .. });
     if !reads(expr, &of_rows) {
         return Some(());
     }
@@ -678,7 +672,7 @@ fn lift_groups<'a>(
             .try_for_each(|part| lift_groups(part, query, outer, inner, names));
     }
     let name = names.made_up(Stem::Group, inner.len());
-    *expr = Expr::Ident(column(expr, name, inner)?);
+    *expr = Expr::Name(Name::Bare(column(expr, name, inner)?));
     Some(())
 }
 

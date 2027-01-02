@@ -112,6 +112,43 @@ fn random_texts_round_trip() {
     }
 }
 
+/// Columns of numbers in no order, as most are: each like an earlier one but for its low bytes, or
+/// the same as one not long before; and cut anywhere in the last few.
+#[test]
+fn numbers_round_trip() {
+    let mut below = random(0x6a09_e667_f3bc_c909);
+    for _ in 0..60 {
+        let (width, kinds) = ([4, 8][below(2)], [30, 3000, 1 << 24][below(3)]);
+        let again = [2, 10, 50][below(3)];
+        let mut column: Vec<u8> = Vec::new();
+        while column.len() < 6000 {
+            let last = column.len() / width;
+            if last > 0 && below(again) == 0 {
+                let from = (last - 1 - below(last.min(100))) * width;
+                column.extend_from_within(from..from + width);
+            } else {
+                let number = 0x0102_0304_0000_0000 + below(kinds) as u64;
+                column.extend(&number.to_le_bytes()[..width]);
+            }
+        }
+        for len in column.len() - 40..=column.len() {
+            block(&column[..len], 1 << 14);
+        }
+    }
+}
+
+/// With room for less than a block takes, whatever is missing, the error says so.
+#[test]
+fn every_lack_of_room_is_an_error() {
+    let text = b"the cat sat on the mat and the cat ran ".repeat(3);
+    let text = [&text, &[7; 200][..], &text, b"and then it stopped"].concat();
+    let (len, mut table) = (block(&text, 256).len(), [0; 256]);
+    for room in 0..len {
+        let got = compress(&text, &mut vec![0; room], &mut table);
+        assert_eq!(got, Err(CompressError::OutputFull), "{room} of {len}");
+    }
+}
+
 /// Bytes with nothing to find take a literal for every 64 KiB.
 #[test]
 fn noise_is_literals() {

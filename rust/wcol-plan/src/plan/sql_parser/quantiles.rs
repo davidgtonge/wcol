@@ -131,7 +131,8 @@ pub(super) fn has_spread(expr: &Expr<'_>) -> bool {
     aggregates(expr, |func| matches!(func, AggFn::Spread(_)))
 }
 
-fn aggregates(expr: &Expr<'_>, of: fn(AggFn) -> bool) -> bool {
+/// Whether `expr` has an aggregate of its query's rows that is one `of` takes.
+pub(super) fn aggregates(expr: &Expr<'_>, of: fn(AggFn) -> bool) -> bool {
     match expr {
         // The planner refuses it.
         Expr::Window(_) => false,

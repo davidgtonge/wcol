@@ -9,7 +9,7 @@ use wcol_snappy::{compress, decompress, decompressed_len, max_compressed_len, Co
 /// `input` and that it takes its room exactly.
 fn block(input: &[u8], slots: usize) -> Vec<u8> {
     // What the table holds does not matter.
-    let mut table = vec![0xa5a5_a5a5; slots];
+    let mut table = vec![0xa5a5; slots];
     let mut out = vec![0; max_compressed_len(input.len())];
     let len = compress(input, &mut out, &mut table).unwrap();
     out.truncate(len);
@@ -20,8 +20,8 @@ fn block(input: &[u8], slots: usize) -> Vec<u8> {
     let mut exact = vec![0; len];
     assert_eq!(compress(input, &mut exact, &mut table), Ok(len));
     assert!(exact == out, "the same each time");
-    if let Some((_, short)) = exact.split_last_mut() {
-        let got = compress(input, short, &mut table);
+    for room in [0, len / 2, len - 1] {
+        let got = compress(input, &mut exact[..room], &mut table);
         assert_eq!(got, Err(CompressError::OutputFull));
     }
     out
@@ -32,21 +32,60 @@ fn block(input: &[u8], slots: usize) -> Vec<u8> {
 fn repeats_are_copies_and_the_rest_literals() {
     assert_eq!(block(b"", 64), [0]);
     assert_eq!(block(b"abc", 64), b"\x03\x08abc");
+    assert_eq!(block(b"wcolwcolwcol!", 64), b"\x0d\x0cwcol\x11\x04\x00!");
+    assert_eq!(block(&[7; 65], 64), [65, 0, 7, 63 << 2 | 2, 1, 0]);
+}
+
+/// With no slots, literals alone: one for every 64 KiB, its length in the tag or in one or two bytes
+/// after it.
+#[test]
+fn literals_of_any_length() {
+    let bytes = [7; (1 << 16) + 1];
+    let literals = |len: usize, tags: &[u8]| {
+        let got = block(&bytes[..len], 0);
+        assert_eq!(got.len(), len + tags.len(), "{len}");
+        assert!(got.starts_with(tags), "{len}: {:?}", &got[..tags.len()]);
+    };
+    literals(60, &[60, 59 << 2]);
+    literals(61, &[61, 60 << 2, 60]);
+    literals(256, &[0x80, 2, 60 << 2, 255]);
+    literals(257, &[0x81, 2, 61 << 2, 0, 1]);
+    literals(1 << 16, &[0x80, 0x80, 4, 61 << 2, 0xff, 0xff]);
+    let two = block(&bytes, 0);
     assert_eq!(
-        block(b"abcdabcdabcd!", 64),
-        b"\x0d\x0cabcd\x1e\x04\x00\x00!"
+        (two.len(), &two[two.len() - 2..]),
+        (bytes.len() + 7, &[0, 7][..])
     );
-    // With no slots, literals alone, of 60 bytes at most.
-    let long = [7; 130];
-    let literals = [
-        &[130, 1, 59 << 2][..],
-        &long[..60],
-        &[59 << 2],
-        &long[..60],
-        &[9 << 2],
-        &long[..10],
-    ];
-    assert_eq!(block(&long, 0), literals.concat());
+}
+
+/// A repeat's copies, as the format has them: of 64 bytes at most and 4 at least, in two bytes where
+/// they say it.
+#[test]
+fn copies_of_any_length_and_offset() {
+    let mut below = random(0x0123_4567_89ab_cdef);
+    let noise: Vec<u8> = (0..200).map(|_| 1 + below(255) as u8).collect();
+    // `noise`'s first `len` bytes again, `offset` after them, past a run of zeros.
+    let copies = |offset: usize, len: usize| {
+        let mut text = noise.clone();
+        text.resize(offset, 0);
+        text.extend_from_slice(&noise[..len]);
+        let before = block(&text[..offset], 1 << 14);
+        let got = block(&text, 1 << 14);
+        // All that differs before them is the uncompressed length, in the first three bytes.
+        assert_eq!(got[3..before.len()], before[3..]);
+        got[before.len()..].to_vec()
+    };
+    // 50,000 is 0xc350, and 1,000 is 0x3e8.
+    let far = |len: u8| [(len - 1) << 2 | 2, 0x50, 0xc3];
+    assert_eq!(copies(50_000, 4), far(4));
+    assert_eq!(copies(50_000, 64), far(64));
+    assert_eq!(copies(50_000, 65), [far(61), far(4)].concat());
+    assert_eq!(copies(50_000, 130), [far(64), far(62), far(4)].concat());
+    assert_eq!(copies(1000, 4), [3 << 5 | 1, 0xe8]);
+    assert_eq!(copies(1000, 11), [3 << 5 | 7 << 2 | 1, 0xe8]);
+    assert_eq!(copies(1000, 12), [11 << 2 | 2, 0xe8, 3]);
+    assert_eq!(copies(2047, 5), [7 << 5 | 1 << 2 | 1, 0xff]);
+    assert_eq!(copies(2048, 5), [4 << 2 | 2, 0, 8]);
 }
 
 /// Random texts of few letters and of many, with earlier parts of them again, each through tables
@@ -73,36 +112,37 @@ fn random_texts_round_trip() {
     }
 }
 
-/// Bytes with nothing to find take all the room there is but for a shorter length, and no cut of
-/// them in two makes them longer.
+/// Bytes with nothing to find take a literal for every 64 KiB.
 #[test]
-fn the_longest_block_is_of_literals() {
+fn noise_is_literals() {
     let mut below = random(0x9e37_79b9_7f4a_7c15);
-    let noise: Vec<u8> = (0..6000).map(|_| below(256) as u8).collect();
-    for len in [1, 59, 60, 61, 120, 121, 6000] {
-        let bytes_of_len = if len < 128 { 1 } else { 2 };
+    let noise: Vec<u8> = (0..70_000).map(|_| below(256) as u8).collect();
+    for (len, tags) in [
+        (1, 1),
+        (60, 1),
+        (61, 2),
+        (257, 3),
+        (1 << 16, 3),
+        (70_000, 6),
+    ] {
+        let bytes_of_len = [0x80, 0x4000].iter().filter(|&&next| len >= next).count() + 1;
         let got = block(&noise[..len], 1 << 14).len();
-        assert_eq!(got, max_compressed_len(len) - 5 + bytes_of_len, "{len}");
-    }
-    // The shortest copies there are, each after the longest literal or a byte more.
-    for between in [60, 61] {
-        let text: Vec<u8> = noise
-            .chunks(between)
-            .flat_map(|part| [b"wcol", part].concat())
-            .collect();
-        assert!(block(&text, 1 << 14).len() <= max_compressed_len(text.len()));
+        assert_eq!(got, bytes_of_len + len + tags, "{len}");
     }
 }
 
-/// A copy reaches 65,535 bytes back and no farther.
+/// However long nothing repeats, what does after it is found: from the next 64 KiB on at the latest.
 #[test]
-fn repeats_are_found_as_far_back_as_a_copy_reaches() {
+fn repeats_are_found_after_noise() {
     let mut below = random(0x1234_5678_9abc_def1);
-    let noise: Vec<u8> = (0..65_536).map(|_| below(256) as u8).collect();
-    let near = block(&noise[1..].repeat(2), 1 << 16).len();
-    assert!(near < 130_000, "{near}");
-    let far = block(&noise.repeat(2), 1 << 16).len();
-    assert!(far > 131_072, "{far}");
+    let noise: Vec<u8> = (0..60_000).map(|_| below(256) as u8).collect();
+    let text: String = (0..1000)
+        .map(|n| format!("{n}: the cat sat on the mat and the cat ran\n"))
+        .collect();
+    for (len, most) in [(2000, 2200), (60_000, 1 << 16)] {
+        let got = block(&[&noise[..len], text.as_bytes()].concat(), 1 << 14).len();
+        assert!(got < most + text.len() / 5, "{len}: {got}");
+    }
 }
 
 /// Of a table whose length is not a power of two, as much is used as is one.

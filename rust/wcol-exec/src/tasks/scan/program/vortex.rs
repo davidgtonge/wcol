@@ -50,12 +50,23 @@ pub fn batch_rows(columns: usize, most: u32) -> u32 {
     most.min(rows)
 }
 
-/// The room a scan of `file` is given for what its footer does not tell: a batch's text in each
-/// text column, and the text of its dictionary.
-pub fn text_room(file: &Footer) -> usize {
-    const MOST: usize = 32 << 20;
+/// The room a scan of `file` is given for what its footer does not tell: in each text column a
+/// batch's text and a dictionary's, and in each of numbers the dictionary that a segment may hold,
+/// of as many values as its rows or its type have.
+pub fn values_room(file: &Footer) -> usize {
+    const MOST_TEXT: usize = 32 << 20;
     let texts = file.columns.iter().filter(|column| is_text(column.ty));
-    (texts.count() * 4 * TEXT_BYTES).min(MOST)
+    let numbers = file.columns.iter().filter_map(|column| {
+        let Type::Number(ptype) = column.ty else {
+            return None;
+        };
+        let rows = column.chunks.iter().map(|chunk| chunk.rows).max()?;
+        let values = 1_u64.checked_shl(8 * ptype.width() as u32);
+        let values = rows.min(values.unwrap_or(u64::MAX));
+        Some(usize::try_from(values).map_or(usize::MAX, |n| n.saturating_mul(VALUE_BYTES)))
+    });
+    let text = (texts.count() * 4 * TEXT_BYTES).min(MOST_TEXT);
+    numbers.fold(text, usize::saturating_add)
 }
 
 pub fn is_text(ty: Type) -> bool {

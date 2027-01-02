@@ -730,7 +730,7 @@ fn decode_dictionary(
     // A value or an offset, and a presence, before any text.
     let len = usize::try_from(dictionary.len).unwrap_or(usize::MAX);
     let fixed = len.saturating_mul(planned.data.row_bytes());
-    room.take(fixed, "a dictionary larger than the budget")?;
+    room.take(fixed, "a dictionary")?;
     let shape = Shape {
         len,
         nullable: column.nullable,

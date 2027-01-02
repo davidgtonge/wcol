@@ -14,10 +14,7 @@ use wcol_data::error::ErrorClass;
 use wcol_host::run_native::Threads;
 
 fn fixture(name: &str) -> PathBuf {
-    let fixtures = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../wcol-vortex/tests/fixtures"
-    );
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../wcol-vortex/tests/fixtures");
     Path::new(fixtures).join(name)
 }
 
@@ -72,7 +69,11 @@ fn assert_same(name: &str, sql: &str, run: &FileRun<'_>) {
             .unwrap_or_else(|why| panic!("{sql}, over {kind}: {why}"))
     };
     let (vortex, parquet) = (answer("vortex"), answer("parquet"));
-    let rows = |answer: &str| answer.split_once("\"rows\":").map(|(_, rows)| rows.to_owned());
+    let rows = |answer: &str| {
+        answer
+            .split_once("\"rows\":")
+            .map(|(_, rows)| rows.to_owned())
+    };
     assert!(rows(&parquet).is_some_and(|rows| rows != "[]}"), "{sql}");
     assert!(
         same_answer(&vortex, &parquet, true),
@@ -100,7 +101,11 @@ fn queries_answer_as_over_parquet_in_little_memory() {
 /// Every encoding and type that is read, each with NULLs and without.
 #[test]
 fn every_column_reads_as_over_parquet() {
-    let leaves = table_answer(&fixture("small.parquet"), "SELECT * FROM t LIMIT 1", &untyped(1));
+    let leaves = table_answer(
+        &fixture("small.parquet"),
+        "SELECT * FROM t LIMIT 1",
+        &untyped(1),
+    );
     let answer: serde_json::Value = serde_json::from_str(&leaves.unwrap()).unwrap();
     let columns = answer["columns"].as_array().unwrap();
     assert_eq!(columns.len(), 43);
@@ -138,7 +143,10 @@ fn a_vortex_table_joins_a_parquet_one() {
             ("small.vortex", "long.vortex"),
         ] {
             let joined = answer(left, right);
-            assert!(same_answer(&joined, &expected, true), "{left}, {right}: {joined}");
+            assert!(
+                same_answer(&joined, &expected, true),
+                "{left}, {right}: {joined}"
+            );
         }
     }
 }
@@ -159,7 +167,10 @@ fn what_is_not_read_is_refused_by_name() {
     let (file, run) = (fixture("long.vortex"), run(1, FILE_BUDGET));
     let two = [("t", vec![file.clone(), file.clone()])];
     let (failed, why) = staged_tables_answer(&two, "SELECT COUNT(*) FROM t", &run).unwrap_err();
-    assert_eq!((failed, why.class()), (Failed::Planning, ErrorClass::Refused));
+    assert_eq!(
+        (failed, why.class()),
+        (Failed::Planning, ErrorClass::Refused)
+    );
     let message = "table t has several files: a table of Vortex has one";
     assert!(why.to_string().contains(message), "{why}");
 }
@@ -202,7 +213,9 @@ fn a_damaged_file_is_an_error_or_an_answer() {
         answer(&whole[..len], &format!("cut to {len} bytes"));
     }
     let footer = whole.len() - (6 << 10);
-    let places = (0..footer).step_by(1201).chain((footer..whole.len()).step_by(37));
+    let places = (0..footer)
+        .step_by(1201)
+        .chain((footer..whole.len()).step_by(37));
     for at in places {
         let mut bytes = whole.clone();
         bytes[at] ^= 0xff;

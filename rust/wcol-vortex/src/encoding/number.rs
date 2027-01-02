@@ -234,9 +234,7 @@ pub(crate) fn numbers<'a, T: Value>(
             )?;
             if !cache.contains_key(&node.key()) {
                 let bytes = len.saturating_mul(size_of::<T>() + 1);
-                decoder
-                    .room
-                    .take(bytes, "a dictionary larger than the budget")?;
+                decoder.room.take(bytes, "a dictionary")?;
                 let mut values = Out::default();
                 let of = Shape { len, ..shape };
                 let child = decoder.child(node, 1)?;

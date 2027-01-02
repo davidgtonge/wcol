@@ -215,9 +215,9 @@ fn size_scanner(
 }
 
 #[cfg(feature = "vortex")]
-/// Say what `program`'s scanner of a Vortex file may hold: its segments, a batch and room for text,
-/// or as much of that as its floor has in `memory`. An error says which column's segment does not
-/// fit, as the host would know of the whole floor alone.
+/// Say what `program`'s scanner of a Vortex file may hold: its segments, a batch and room for text
+/// and dictionaries, or as much of that as its floor has in `memory`. An error says which column's
+/// segment does not fit, as the host would know of the whole floor alone.
 fn size_vortex(program: &mut ScanProgram, memory: Option<usize>) -> WcolResult<()> {
     let beside = scan_floor(program)?;
     let batch_rows = program.batch_rows as usize;
@@ -227,7 +227,7 @@ fn size_vortex(program: &mut ScanProgram, memory: Option<usize>) -> WcolResult<(
     let has = memory.map_or(usize::MAX, |memory| memory.saturating_sub(beside));
     let least = input.file.least_bytes(batch_rows, has)?;
     let bytes = least
-        .saturating_add(vortex::text_room(&input.file))
+        .saturating_add(vortex::values_room(&input.file))
         .min(has);
     input.memory_bytes = bytes as u64;
     Ok(())

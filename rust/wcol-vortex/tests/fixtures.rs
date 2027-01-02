@@ -94,7 +94,7 @@ fn a_column_may_be_left_out() {
 /// Scans share a file by its rows, which may be cut within any column's chunks.
 #[test]
 fn rows_read_in_parts_are_those_read_at_once() {
-    for name in ["small", "numbers", "strings", "fsst"] {
+    for name in ["small", "long", "numbers", "strings", "fsst"] {
         let (file, expected) = fixture(name);
         let rows = footer(&file, 1 << 16).expect("a footer").rows;
         let columns: Vec<usize> = (0..expected.len()).collect();

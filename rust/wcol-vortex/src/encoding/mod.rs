@@ -12,12 +12,12 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
+use crate::damaged;
 use crate::proto::{scalar, Message, Scalar};
 use crate::segment::{ArrayId, Node, Segment};
 use crate::types::PType;
-use crate::{damaged, refused};
 
 pub(crate) use number::{numbers, Out, Value};
 pub(crate) use text::{text, Text};
@@ -46,11 +46,15 @@ impl Room {
         }
     }
 
-    /// Takes `bytes`, or refuses `what` they are for.
+    /// Takes `bytes` for `what`, or refuses it.
     pub fn take(&self, bytes: usize, what: &'static str) -> WcolResult<()> {
         let Some(left) = self.left.get().checked_sub(bytes) else {
             self.lacked.set(true);
-            return Err(refused(what));
+            let left = self.left.get();
+            let why = format!(
+                "Vortex: {what} takes {bytes} bytes, and the scan's memory has {left} left"
+            );
+            return Err(WcolError::new(ErrorClass::Refused, why));
         };
         self.left.set(left);
         Ok(())

@@ -30,7 +30,8 @@ impl PType {
             .ok_or_else(|| damaged("an unknown number type"))
     }
 
-    pub(crate) fn width(self) -> usize {
+    /// The bytes of a number of this type.
+    pub fn width(self) -> usize {
         match self {
             Self::U8 | Self::I8 => 1,
             Self::U16 | Self::I16 | Self::F16 => 2,

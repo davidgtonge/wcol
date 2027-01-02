@@ -8,6 +8,7 @@ members = [
   "wcol-athena",
   "wcol-cache",
   "wcol-lake",
+  "wcol-tables",
   "wcol-request",
   "wcol-exec",
   "wcol-plan",
@@ -56,6 +57,26 @@ undocumented_unsafe_blocks = "warn"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# What no loop over rows or bytes runs is made small rather than fast. The parser of regular
+# expressions runs once as a scan opens: a pattern takes some microseconds more, or 0.7 ms if it is
+# as large as a scan takes. The HTTP crates read a remote file's address and headers, a few times a
+# request. The search itself stays at 3, as do TLS and `ureq`, which all of a file's bytes go
+# through: made small, they make a read over HTTPS take more CPU.
+[profile.release.package.regex-syntax]
+opt-level = "z"
+[profile.release.package.http]
+opt-level = "z"
+[profile.release.package.httparse]
+opt-level = "z"
+[profile.release.package.url]
+opt-level = "z"
+[profile.release.package.idna]
+opt-level = "z"
+[profile.release.package.percent-encoding]
+opt-level = "z"
+[profile.release.package.form_urlencoded]
+opt-level = "z"
 
 # Scanner v2's differential tests decode the hits subset with both scanners. At opt-level 1 they
 # finish in seconds rather than minutes, with overflow checks and debug assertions still on.

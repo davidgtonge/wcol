@@ -1,18 +1,20 @@
 //! A column's pages: encoded from the rows held of it, and gathered for the chunk they make.
 
+use std::cell::RefCell;
+
 use compact_parquet_thrift::encode::{
-    scratch_len, write_row_group, ChunkPlace, ChunkStats, Column, ColumnValues, EncodeError,
+    self, scratch_len, write_row_group, ChunkPlace, ChunkStats, Column, ColumnValues, EncodeError,
     ValueRange,
 };
-
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_snappy::{max_compressed_len, CompressError};
 
 use super::dictionary::Dictionary;
 use super::held::Chunk;
 use super::ParquetSinkColumn;
 use crate::codec::Codec;
 
-/// Slots of the table Snappy finds repeats with: a page of 64 KiB, its window, fills it.
+/// Slots of the table Snappy finds repeats with: the most it uses.
 const SNAPPY_SLOTS: usize = 1 << 14;
 
 /// `values` as the dictionary `ids` index.
@@ -129,7 +131,7 @@ pub(super) struct PageEncoder {
     codec: Codec,
     out: Vec<u8>,
     scratch: Vec<u8>,
-    snappy_table: Vec<u32>,
+    snappy_table: Vec<u16>,
 }
 
 impl PageEncoder {
@@ -150,18 +152,6 @@ impl PageEncoder {
     ) -> WcolResult<(Vec<u8>, ChunkPlace)> {
         let rows = chunk.rows;
         let num_rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
-        let slices = chunk.values.slices();
-        let values = chunk.values.encoded(schema, &slices);
-        let column = Column {
-            name: &schema.name,
-            rows,
-            codec: self.codec.code(),
-            present: schema.optional.then_some(&chunk.present[..]),
-            values: match &chunk.ids {
-                Some(ids) => with_ids(values, ids)?,
-                None => values,
-            },
-        };
         // The most each page's body takes: a dictionary's entries, and a data page's levels
         // and values. The scratch holds one at a time, and the output both as they are stored.
         let (dictionary, values) = chunk.page_bytes();
@@ -173,10 +163,35 @@ impl PageEncoder {
         if self.codec == Codec::Snappy && self.snappy_table.is_empty() {
             self.snappy_table = vec![0; SNAPPY_SLOTS];
         }
+        let table = RefCell::new(&mut self.snappy_table[..]);
+        let snappy =
+            |body: &[u8], out: &mut [u8]| compress_snappy(body, out, &mut table.borrow_mut());
+        let codec = match self.codec {
+            Codec::Uncompressed => encode::Codec::Uncompressed,
+            Codec::Snappy => encode::Codec::Compressed {
+                code: self.codec.code(),
+                compress: &snappy,
+            },
+            // Refused as the sink opens.
+            Codec::Gzip | Codec::Zstd => {
+                return Err("the parquet writer compresses with Snappy alone".into())
+            }
+        };
+        let slices = chunk.values.slices();
+        let values = chunk.values.encoded(schema, &slices);
+        let column = Column {
+            name: &schema.name,
+            rows,
+            codec,
+            present: schema.optional.then_some(&chunk.present[..]),
+            values: match &chunk.ids {
+                Some(ids) => with_ids(values, ids)?,
+                None => values,
+            },
+        };
         let mut places = [ChunkPlace::default()];
         let (out, scratch) = (&mut self.out, &mut self.scratch);
-        let table = &mut self.snappy_table;
-        match write_row_group(out, num_rows, &[column], &mut places, scratch, table) {
+        match write_row_group(out, num_rows, &[column], &mut places, scratch) {
             Ok(len) => Ok((out[..len].to_vec(), places[0])),
             // The room is the most the pages take, so the bounds it is made of are wrong.
             Err(EncodeError::OutputFull) => Err(WcolError::new(
@@ -187,15 +202,20 @@ impl PageEncoder {
         }
     }
 
-    /// The most a page body of `len` bytes takes as the file stores it. Snappy at its worst
-    /// finds no repeat, and gives every 60 bytes a tag and the body a length of 5 bytes at
-    /// most: counted here as a byte in 32, and 16.
+    /// The most a page body of `len` bytes takes as the file stores it.
     fn stored(&self, len: usize) -> usize {
         match self.codec {
-            Codec::Snappy => len + len / 32 + 16,
+            Codec::Snappy => max_compressed_len(len),
             _ => len,
         }
     }
+}
+
+fn compress_snappy(body: &[u8], out: &mut [u8], table: &mut [u16]) -> encode::Result<usize> {
+    wcol_snappy::compress(body, out, table).map_err(|err| match err {
+        CompressError::InputTooLong => EncodeError::Overflow,
+        CompressError::OutputFull => EncodeError::OutputFull,
+    })
 }
 
 /// Room for the headers of a data page and a dictionary's: 96 bytes each at most.

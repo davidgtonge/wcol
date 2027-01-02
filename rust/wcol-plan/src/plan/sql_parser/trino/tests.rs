@@ -334,6 +334,15 @@ fn says_what_may_differ() {
             "an alias",
         ),
         (
+            "SELECT a.id AS id, b.id AS id FROM t a JOIN t b ON a.url = b.url ORDER BY id DESC",
+            "ORDER BY a name",
+        ),
+        (
+            "SELECT a.id, b.id AS id FROM t a JOIN t b ON a.url = b.url \
+             ORDER BY a.url, ID NULLS FIRST",
+            "ORDER BY a name",
+        ),
+        (
             "SELECT DISTINCT ON (url) id FROM t ORDER BY url, id",
             "QUALIFY",
         ),

@@ -3,7 +3,7 @@
 
 use wcol_parquet::Budgets;
 
-use crate::program::codec::push_var;
+use crate::program::codec::{push_var, push_var_ids, push_var_list};
 use crate::program::cursor::Cursor;
 use crate::program::error::Malformed;
 
@@ -67,12 +67,11 @@ impl CsvInput {
         push_var(out, u64::from(self.source));
         out.push(self.dialect.delimiter);
         push_var(out, u64::from(self.dialect.columns));
-        super::push_var_ids(out, &self.columns);
-        push_var(out, self.splits.len() as u64);
-        for split in &self.splits {
+        push_var_ids(out, &self.columns);
+        push_var_list(out, &self.splits, |split, out| {
             push_var(out, split.start);
             push_var(out, split.end);
-        }
+        });
     }
 
     pub(super) fn decode(cur: &mut Cursor<'_>) -> Result<Self, Malformed> {

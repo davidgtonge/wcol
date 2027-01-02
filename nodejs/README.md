@@ -158,7 +158,8 @@ while it runs alone:
 | `threads`, not given | The cores, which they share | One for each core |
 
 - **With a small `memory`, a query may be refused** that runs without `concurrency`, as its part is
-  too small for it. With more, it may write to temporary files sooner, and take longer.
+  too small for it. With less than 1 MiB for each, every query is. With more, it may write to
+  temporary files sooner, and take longer.
 - **With fewer `threads` than queries at once,** each still has one, so more than you gave run.
 
 `query()` is for one query. Nothing limits how many of them run at once, each with memory of its own.
@@ -236,6 +237,9 @@ query(tables, sql, {
 
 - `memory` is for one query. Five queries at once may use five times as much. A connection's is for
   [all its queries together](#several-queries-at-once), and so are its `threads`.
+- The process takes more than `memory`: up to 150 MiB more in our runs on Linux with 4 cores, about 60
+  of them for Node.js itself. In a container, leave 256 MiB beside it: 1,280 MiB in all for a `memory`
+  of 1 GiB. Rows that you keep come on top.
 - What queries have freed goes back to the system a second after the last one ends.
 - Past its memory, a query writes to temporary files. If it cannot, it is refused.
 - Integer columns that hold dates can be named:

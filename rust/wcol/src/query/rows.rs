@@ -8,12 +8,14 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
-use wcol_plan::plan::job_plan::{answer_columns, answer_types, plan_rows, JobPlan, Savings};
+use wcol_plan::plan::job_plan::{
+    answer_columns, answer_types, plan_rows, JobPlan, PlanRequest, Savings,
+};
 use wcol_plan::plan::{ExecutionPlan, ResultType};
 
 use super::{Batch, Column, Query, BATCH_ROWS};
 use crate::native_job::{last_graph, run_steps, Runner};
-use wcol_host::run_native::Threads;
+use wcol_host::run_native::{Executor, Threads};
 
 /// The most rows of a batch [`Query::rows`] gives, and bytes, where its memory allows them: a
 /// library that reads batches takes about as long for a small one as for a large one.
@@ -38,9 +40,15 @@ impl Planned {
 }
 
 impl Query {
+    /// What is planned for all of its rows, to run on `threads`.
+    fn rows_request(&self, threads: Threads) -> PlanRequest {
+        let workers = Executor::from(threads).workers();
+        self.request(self.rows_job(0, workers), BATCH_ROWS)
+    }
+
     /// Plan it to run on `threads`, but run none of it.
     pub fn planned(self, threads: Threads) -> WcolResult<Planned> {
-        let request = self.request(self.rows_job(0, threads.into()), BATCH_ROWS);
+        let request = self.rows_request(threads);
         let first = plan_rows(&request, &[], Savings::default())?;
         let other;
         let columns = match last_graph(&first) {
@@ -86,7 +94,7 @@ impl Query {
         stop: &AtomicBool,
         begin: impl FnOnce(Vec<Column>, usize) -> WcolResult<To>,
     ) -> WcolResult<()> {
-        let request = self.request(self.rows_job(0, threads.into()), BATCH_ROWS);
+        let request = self.rows_request(threads);
         self.run(threads.into(), stop, |on| {
             let planned;
             let job = match first {
@@ -364,7 +372,7 @@ mod tests {
                 ..Runner::new(&[], threads.into())
             };
             let query = query(*memory);
-            let request = query.request(query.rows_job(0, threads.into()), BATCH_ROWS);
+            let request = query.rows_request(threads);
             let fits = |most_tasks| {
                 let savings = Savings {
                     most_tasks,

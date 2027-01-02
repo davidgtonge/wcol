@@ -8,6 +8,7 @@
 //! again on each call, so the page may move in memory between calls.
 
 mod data;
+mod nested;
 
 use compact_parquet_thrift::parquet::{page_header, PageHeader};
 use compact_parquet_thrift::Error as Thrift;
@@ -18,6 +19,7 @@ use crate::encoding::{self, supported, Encoding, Physical};
 use crate::Malformed;
 
 pub use data::{dictionary, DataPage, DictEmit, Out};
+pub use nested::{NestedColumn, NestedError, NestedFile, Slot, Value};
 
 /// What a page needs to know of its column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,9 +300,8 @@ impl Header {
         }
     }
 
-    /// Decompress the page's stored bytes `body`, all of them, into `page`: for tests, as a scan
-    /// feeds a page its bytes as they arrive.
-    #[cfg(any(test, feature = "test-support"))]
+    /// Decompress the page's stored bytes `body`, all of them, into `page`: for a file held whole,
+    /// as a scan feeds a page its bytes as they arrive.
     pub fn decompress(
         &self,
         body: &[u8],

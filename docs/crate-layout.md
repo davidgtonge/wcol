@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with twenty-five crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with twenty-seven crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -30,7 +30,8 @@ wcol-lake             wcol-plan, wcol-remote, wcol-cache, wcol-data
 wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan
 wcol-reducer-server   wcol-host, wcol-exec, wcol-data, wcol-http
-wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-request, wcol-http
+wcol-tables           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake
+wcol-server           wcol, wcol-tables, wcol-host, wcol-plan, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-request, wcol-http
 wcol-arrow            wcol, wcol-data
 wcol-nodejs           wcol, wcol-arrow, wcol-host, wcol-plan, wcol-exec, wcol-data
 wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
@@ -47,7 +48,7 @@ wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 
 **[`wcol-predicate`](../rust/wcol-predicate/)** is the predicate vocabulary (`Predicate`), its compilation, and the kernels that evaluate a predicate over a batch into a selection mask. The planner writes predicates and task programs carry them.
 
-**[`wcol-snappy`](../rust/wcol-snappy/)** compresses and decompresses raw Snappy blocks, in buffers that its caller gives. It allocates nothing and knows nothing of Parquet. `wcol-parquet` decompresses pages with it. The Parquet writer's pages are still compressed by `compact-parquet-thrift`, whose own copy of the compressor goes once it is built on this crate.
+**[`wcol-snappy`](../rust/wcol-snappy/)** compresses and decompresses raw Snappy blocks, in buffers that its caller gives. It allocates nothing and knows nothing of Parquet. `wcol-parquet` decompresses pages with it, and its writer compresses them: `compact-parquet-thrift` encodes a page and is given the compressor.
 
 **[`wcol-parquet`](../rust/wcol-parquet/)** is the scanner and the Parquet writer. It decodes column chunks into batches within one memory budget, sized when the scanner is built. It does no I/O: the host performs the reads it asks for. It also holds the footer reader and the footer plan that the planner reads. Its own notes are in `rust/wcol-parquet/docs/`.
 
@@ -57,7 +58,7 @@ wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 
 **[`wcol-iceberg`](../rust/wcol-iceberg/)** reads an Iceberg table's metadata, manifest lists and manifests, and writes them for an append, without I/O. It refuses what it does not know rather than pass over it.
 
-**[`wcol-delta`](../rust/wcol-delta/)** reads a Delta Lake table's log, without I/O: the columns of one of its versions, and the files that hold its rows with the rows deleted from each and the values of its partition. What the two formats have alike is `wcol-iceberg`'s: the column types, the ranges of a file's values, the constants that its partition has, the bitmaps of deleted rows, and the bound on the memory that metadata takes. It refuses a table that uses a feature it does not know, and one whose log needs a checkpoint. `wcol-plan` plans with it under the feature `delta`, as it does an Iceberg table's files, and `wcol` reads the log of a table in a folder under its own feature of that name. Both are off unless asked for: `cargo build -p wcol --features delta` makes a command that takes such a folder in place of a file.
+**[`wcol-delta`](../rust/wcol-delta/)** reads a Delta Lake table's log, without I/O: the columns of one of its versions, and the files that hold its rows with the rows deleted from each and the values of its partition. What the two formats have alike is `wcol-iceberg`'s: the column types, the ranges of a file's values, the constants that its partition has, the bitmaps of deleted rows, and the bound on the memory that metadata takes. Where the log has a checkpoint, a version is read from the newest whole one and the commits after it. It refuses a table that uses a feature it does not know, and one that needs a checkpoint named by a UUID. `wcol-plan` turns a checkpoint, which is Parquet, into the text of a commit, and plans with this crate under the feature `delta`, as it does an Iceberg table's files, and `wcol` reads the log of a table in a folder under its own feature of that name. Both are off unless asked for: `cargo build -p wcol --features delta` makes a command that takes such a folder in place of a file.
 
 **[`wcol-remote`](../rust/wcol-remote/)** reads files in S3 and at URLs by byte ranges: the HTTP client, its bound on requests at once, retries, request signatures, the AWS settings and a role's keys. It also asks services small questions, as a catalog's and AWS's own APIs. It knows nothing of queries or Parquet.
 
@@ -93,6 +94,8 @@ wcol-exec/src/
 
 **[`wcol-lake`](../rust/wcol-lake/)** says which files an Iceberg table of a catalog is of now, and which of those a query may need. The catalog is one of the Iceberg REST protocol, or AWS Glue. `wcol-plan` reads the metadata and names the next files to read; this crate fetches them and keeps them in memory. It opens no data file and runs no query, so it knows nothing of the native host.
 
+**[`wcol-tables`](../rust/wcol-tables/)** keeps tables open between queries, and opens them for each query, which `wcol` then plans and runs. A table is of files on this machine, in S3 and at URLs, or, with its feature `iceberg`, an Iceberg one (`wcol-lake`). Files stay open with their footers, and blocks of those elsewhere are in one `wcol-cache`. It does nothing of its own between calls, and knows nothing of who asks: a program that has it says when a table is looked at again and how many queries run at once.
+
 **[`wcol-athena`](../rust/wcol-athena/)** puts Amazon Athena beside a query server. It hands Athena what the server did not answer, and answers Athena's own API, so that Athena's clients need only the server's address. Of the server it knows one trait, `Here`: answer this SQL while the request lasts, or say why not. It has no engine.
 
 ### Programs
@@ -107,7 +110,7 @@ wcol-exec/src/
 
 **[`wcol-reducer-server`](../rust/wcol-reducer-server/)** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol-host` and has no reduction, scheduling or spill logic of its own.
 
-**[`wcol-server`](../rust/wcol-server/)** answers SQL over HTTP, of files on its machine, in S3 and at URLs, and of Iceberg tables ([server.md](server.md)). Queries run on `wcol`'s native host, a bounded number at once. Between them it keeps files open with their footers, of Iceberg tables (`wcol-lake`) their metadata too, and blocks of files elsewhere in one `wcol-cache`. With `--athena`, and only then, `wcol-athena` stands beside it ([athena.md](athena.md)). It alone turns on `wcol-plan`'s `trino` feature.
+**[`wcol-server`](../rust/wcol-server/)** answers SQL over HTTP, of files on its machine, in S3 and at URLs, and of Iceberg tables ([server.md](server.md)). `wcol-tables` keeps the tables open and `wcol` runs the queries, of which the server lets a bounded number run at once. It looks every few seconds at whether each table changed. With `--athena`, and only then, `wcol-athena` stands beside it ([athena.md](athena.md)). It alone turns on `wcol-plan`'s `trino` feature and `wcol-tables`' `iceberg`.
 
 **[`wcol-nodejs`](../rust/wcol-nodejs/)** is the native add-on of the `@wcol/node` npm package (`nodejs/`). All of its `unsafe` is in `src/napi.rs`.
 

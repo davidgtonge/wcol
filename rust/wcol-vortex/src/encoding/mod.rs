@@ -76,6 +76,11 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    /// Whether this decoding is a step of a search.
+    pub fn searching(self) -> bool {
+        self.searches > 0
+    }
+
     pub fn root(self) -> WcolResult<Node<'a>> {
         self.segment.root(self.ids)
     }

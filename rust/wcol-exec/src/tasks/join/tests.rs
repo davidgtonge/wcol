@@ -1,4 +1,3 @@
-use super::program::KINDS;
 use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
@@ -19,6 +18,15 @@ use wcol_data::{
     WcolColumn,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
+
+const KINDS: [JoinKind; 6] = [
+    JoinKind::Inner,
+    JoinKind::Full,
+    JoinKind::Outer(Side::Build),
+    JoinKind::Outer(Side::Probe),
+    JoinKind::Semi,
+    JoinKind::Anti,
+];
 
 const SLOT: usize = 16 << 10;
 

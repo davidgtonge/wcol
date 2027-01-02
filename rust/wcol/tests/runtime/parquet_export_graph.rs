@@ -42,13 +42,13 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         files: ExportFiles::Planned,
         target_file_bytes: 999_999_999,
         target_row_group_rows: 4096,
-        idempotency_key: None,
     };
     let hints = PlannerHints {
         hash_reducers: Some(2),
         ..PlannerHints::default()
     };
     let job = Job {
+        idempotency_key: None,
         request,
         dialect: Dialect::default(),
         home: Vec::new(),

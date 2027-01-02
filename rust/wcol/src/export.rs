@@ -113,8 +113,8 @@ pub fn parquet_job(
         },
     };
     Job {
+        idempotency_key: None,
         request: JobRequest::Parquet {
-            idempotency_key: None,
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: Some(sql.into()),
             to: ExportTo::Host,

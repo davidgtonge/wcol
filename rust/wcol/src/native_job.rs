@@ -7,6 +7,7 @@
 //! whose answer is Parquet files runs its steps here too, and its last graph in
 //! [`export`](crate::export).
 
+use std::any::Any;
 use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +40,13 @@ mod step_tables;
 /// The stop of a run that nothing ends early.
 pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
 
+/// What reads files ahead of a graph's scans, which ask for a column's pages as they come to them,
+/// one wait after another.
+pub trait Ahead: Sync {
+    /// Begin to read what `exec`'s scans may. That ends once what this returns is dropped.
+    fn begin(&self, exec: &ExecutionPlan) -> Box<dyn Any>;
+}
+
 /// What a job's graphs, its steps' and its last, run over, on and within.
 #[derive(Clone, Copy)]
 pub struct Runner<'a> {
@@ -52,6 +60,8 @@ pub struct Runner<'a> {
     pub answer: u64,
     /// Once it is set, from any thread, a job ends with an error.
     pub stop: &'a AtomicBool,
+    /// What reads beside each graph while it runs, if anything does.
+    pub ahead: Option<&'a dyn Ahead>,
 }
 
 impl<'a> Runner<'a> {
@@ -63,6 +73,7 @@ impl<'a> Runner<'a> {
             memory: u64::MAX,
             answer: u64::MAX,
             stop: &NEVER,
+            ahead: None,
         }
     }
 
@@ -100,6 +111,7 @@ impl<'a> Runner<'a> {
             u64::MAX => u64::MAX,
             memory => memory.saturating_sub(tables.held()),
         };
+        let _reading = self.ahead.map(|ahead| ahead.begin(exec));
         run_until_stopped(exec, &sources, self.executor, memory, self.stop, sink)
     }
 
@@ -205,11 +217,11 @@ pub struct JobRun {
     pub graphs: Vec<GraphRun>,
 }
 
-/// A table of a native job: its name, how many files it has, and its columns read as other
-/// types. A job's files are listed table by table, in the tables' order.
+/// A table of a native job: its name, where its files are, and its columns read as other types. A
+/// job's files are listed table by table, in the tables' order.
 pub struct NativeTable<'a> {
     pub name: &'a str,
-    pub files: usize,
+    pub location: TableLocation,
     pub types: Vec<(String, Logical)>,
 }
 
@@ -218,7 +230,7 @@ impl<'a> NativeTable<'a> {
     pub fn one(name: &'a str) -> Self {
         Self {
             name,
-            files: 1,
+            location: TableLocation::Host { files: 1 },
             types: Vec::new(),
         }
     }
@@ -227,7 +239,7 @@ impl<'a> NativeTable<'a> {
     pub(crate) fn source(&self) -> NamedObject {
         NamedObject {
             table: self.name.into(),
-            location: TableLocation::Host { files: self.files },
+            location: self.location.clone(),
             types: self.types.clone(),
         }
     }
@@ -239,8 +251,8 @@ impl<'a> NativeTable<'a> {
 /// planned to fit. It is of no time yet ([`clock`]).
 pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: PlannerHints) -> Job {
     Job {
+        idempotency_key: None,
         request: JobRequest::Json {
-            idempotency_key: None,
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: sql.into(),
             row_cap,
@@ -301,19 +313,15 @@ pub fn plan(request: &PlanRequest) -> WcolResult<JobPlan> {
 /// Run `job`, which `request` planned, and print its last graph's rows. A failure keeps its class
 /// ([`wcol_host::run_native::NativeError::class`]).
 pub fn run_job(on: &Runner, request: &PlanRequest, job: &JobPlan) -> WcolResult<JobRun> {
-    Ok(run_job_on(on, request, job, |exec, tables| {
-        on.run_graph(exec, tables)
-    })??)
+    Ok(run_job_within(on, request, job)??)
 }
 
-/// Run `job`, which `request` planned, each of its graphs through `run_graph`, which runs it as `on`
-/// does, given the tables its steps wrote so far, and print its last one's rows. Only those are its answer: a step's that
-/// are too large are an error.
-pub fn run_job_on(
+/// [`run_job`], telling an answer with more bytes than `on` allows apart from a failure. Only its
+/// last graph's rows are its answer: a step's that are too large are an error.
+pub fn run_job_within(
     on: &Runner,
     request: &PlanRequest,
     job: &JobPlan,
-    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Result<JobRun, TooLarge>> {
     let Steps {
         mut tables,
@@ -326,7 +334,7 @@ pub fn run_job_on(
         job,
         plan_next_within,
         |job, held| on.check(job, held),
-        &mut run_graph,
+        |exec, tables| on.run_graph(exec, tables),
     )?;
     let JsonGraph {
         exec,
@@ -337,7 +345,7 @@ pub fn run_job_on(
     let json = match exec {
         ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap)?,
         ExecutionPlan::Graph(_) => {
-            let mut graph = match run_graph(exec, &mut tables)? {
+            let mut graph = match on.run_graph(exec, &mut tables)? {
                 Ok(graph) => graph,
                 Err(too_large) => return Ok(Err(too_large)),
             };

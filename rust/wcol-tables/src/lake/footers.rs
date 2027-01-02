@@ -1,24 +1,25 @@
-//! The data files of a lake's tables as a run opens them: each with its footer, kept in memory
+//! The data files of a lake's tables as a query opens them: each with its footer, kept in memory
 //! between queries.
 
 use std::sync::Arc;
 
-use wcol::remote::{open_parquet, Ranges};
+use wcol::query::RemoteVersion;
+use wcol::remote::open_parquet;
 use wcol_cache::Kept;
 use wcol_data::error::WcolResult;
 use wcol_data::stop::Until;
 use wcol_parquet::footer_plan::{Bounds, Plan, SplitHint};
 use wcol_remote::concurrent;
-use wcol_remote::s3::{Buckets, Object, S3};
+use wcol_remote::s3::{Object, S3};
 
 use crate::remote::REQUESTS;
 
-/// Memory for footers.
+/// Memory for them.
 pub const FOOTER_BYTES: u64 = 256 << 20;
 
 /// A data file as it was when its footer was read.
 pub struct DataFile {
-    pub file: Ranges<Buckets>,
+    pub file: Arc<dyn RemoteVersion>,
     /// What planning needs of it.
     pub plan: Arc<Plan>,
 }
@@ -36,21 +37,21 @@ impl Footers {
     pub fn of(
         &self,
         s3: &Arc<S3>,
-        tables: &[Vec<Object>],
+        tables: &[&[Object]],
         until: &Until,
     ) -> WcolResult<Vec<Vec<Arc<DataFile>>>> {
-        let objects: Vec<&Object> = tables.iter().flatten().collect();
+        let objects: Vec<&Object> = tables.iter().copied().flatten().collect();
         let files = concurrent::map(&objects, REQUESTS, |object| {
             self.0.get(object.to_string(), || {
                 // Its end is not kept: the cache has a small file whole from the first read of it.
                 let (file, plan) = open_parquet(s3, Object::clone(object), false, until)?;
                 let bytes = plan_bytes(&plan);
-                let plan = Arc::new(plan);
+                let (file, plan) = (Arc::new(file), Arc::new(plan));
                 Ok((bytes, Arc::new(DataFile { file, plan })))
             })
         })?;
         let mut files = files.into_iter();
-        let own = |table: &Vec<Object>| files.by_ref().take(table.len()).collect();
+        let own = |table: &&[Object]| files.by_ref().take(table.len()).collect();
         Ok(tables.iter().map(own).collect())
     }
 }

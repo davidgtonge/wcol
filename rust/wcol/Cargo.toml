@@ -25,7 +25,7 @@ wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator", "native"] }
 wcol-plan = { path = "../wcol-plan", features = ["native"] }
 wcol-host = { path = "../wcol-host" }
-compact-parquet-thrift = "0.4.0"
+compact-parquet-thrift = "0.5.0"
 serde_json = "1"
 # The command's signals and the bench's counts of the process.
 libc = "0.2"
@@ -46,6 +46,8 @@ serde = { version = "1", features = ["derive"] }
 # Tests read answers back exactly: WCOL writes a double in all its digits, and serde_json's
 # default parser overflows on f64::MAX's 309.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Compresses the pages of files that tests write.
+wcol-snappy = { path = "../wcol-snappy" }
 # The crate's own tests and examples, with the fakes they use (`test-support`).
 wcol = { path = ".", default-features = false, features = ["test-support"] }
 

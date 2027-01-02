@@ -29,7 +29,7 @@ type Library = typeof OURS | "snap" | "C++ snappy" | "minlz";
 type Work = "decompress" | "compress";
 type Column = { readonly name: string; readonly raw: number; readonly rows: ReadonlyMap<string, { readonly decompress: number; readonly compress: number; readonly block: number }> };
 /** What was run (`run` in the file). The first is the one that the page's tables show. */
-type Run = "x86-64-v3" | "x86-64-v3 gcc" | "x86-64" | "blocks of 64 KiB" | "blocks of 4 KiB" | "arm64" | "decisions" | "one check";
+type Run = "x86-64-v3" | "x86-64-v3 gcc" | "x86-64" | "blocks of 64 KiB" | "blocks of 4 KiB" | "arm64" | "decisions";
 type Field = "run" | "date" | "column" | "library" | "raw_bytes" | "block_bytes" | "decompress_gb_s" | "compress_gb_s";
 
 const all = parseCsv<Field>(fs.readFileSync(path.join(ROOT, RESULTS), "utf8"));
@@ -53,7 +53,11 @@ const geomean = (values: readonly number[]) => Math.exp(sum(values.map(Math.log)
 const over = (run: Run, work: Work, library: string, name: string = OURS) =>
   geomean(columnsOf(run).filter(repeats).map(({ rows }) => rows.get(name)![work] / rows.get(library)![work]));
 
-export const speeds = { over, columnsOf, repeats };
+/** The columns with repeats for which we are slower than `library`. */
+const behind = (work: Work, library: Library) =>
+  columnsOf("x86-64-v3").filter(({ rows, ...column }) => repeats({ rows, ...column }) && rows.get(OURS)![work] < rows.get(library)![work]).map(({ name }) => name);
+
+export const speeds = { over, columnsOf, repeats, behind };
 
 const LIBRARIES: Readonly<Record<Work, readonly Library[]>> = { decompress: [OURS, "snap", "C++ snappy", "minlz"], compress: [OURS, "snap", "C++ snappy"] };
 
@@ -99,16 +103,17 @@ vmovdqu  ymmword ptr [r8 + rbx], ymm0  ; to the output`;
 export function snappyPage(): string {
   const columns = columnsOf("x86-64-v3");
   const some = columns.filter(repeats);
-  const slowerThanSnap = some.filter(({ rows }) => rows.get(OURS)!.decompress < rows.get("snap")!.decompress).map(({ name }) => name);
+  const behindSnap = (work: Work) => listed(behind(work, "snap").map((name) => `<code>${name}</code>`));
+  const withoutRepeats = (work: Work) => geomean(columns.filter((column) => !repeats(column)).map(({ rows }) => rows.get(OURS)![work] / rows.get("snap")![work]));
   const share = (library: Library) => sum(some.map(({ rows }) => rows.get(library)!.block)) / sum(some.map(({ raw }) => raw));
   const unchecked = (work: Work) => Math.round(100 * (over("decisions", work, OURS, "unsafe, no checks") - 1));
 
   return `<p>Snappy is a compression format from Google, made to be fast rather than small. Parquet files often use it, and then undoing it can be a large part of a query's time. So WCOL has a Snappy crate of its own, <a href="${GITHUB}/tree/main/${CRATE}"><code>wcol-snappy</code></a>. It is in our repository, and not yet on crates.io.</p>
 <p>The fastest Snappy libraries use raw pointers, which in Rust means <code>unsafe</code>. This crate has none, and the compiler refuses any (<code>#![forbid(unsafe_code)]</code>). Here is what we did instead, and what it costs:</p>
 <ul>
-<li><strong>Decompressing</strong> is ${times(over("x86-64-v3", "decompress", "snap"))} times as fast as with <code>snap</code>, the usual Rust crate, on an x86-64 machine. Google's C++ library is faster there, built with Clang: we reach ${percent(over("x86-64-v3", "decompress", "C++ snappy"))} of its speed. On an Apple M4 we were ahead of both, on average.</li>
-<li><strong>Compressing</strong> is slower than with either: ${percent(over("x86-64-v3", "compress", "snap"))} of <code>snap</code>'s speed, and ${percent(over("x86-64-v3", "compress", "C++ snappy"))} of the C++ library's. The blocks are as small as theirs.</li>
-<li><strong>Safety is not free.</strong> The checks that are left cost about ${unchecked("decompress")}%.</li>
+<li><strong>Decompressing</strong> is ${times(over("x86-64-v3", "decompress", "snap"))} times as fast as with <code>snap</code>, the usual Rust crate, on an x86-64 machine. Google's C++ library, built with Clang, is about level with us there: we were ${Math.round(100 * (over("x86-64-v3", "decompress", "C++ snappy") - 1))}% ahead on average, but it was ahead on ${behind("decompress", "C++ snappy").length} of the ${some.length} columns, and a second run had no difference. On an Apple M4 we were ahead of both.</li>
+<li><strong>Compressing</strong> is ${times(over("x86-64-v3", "compress", "snap"))} times as fast as with <code>snap</code>, and at ${percent(over("x86-64-v3", "compress", "C++ snappy"))} of the C++ library's speed. The blocks are as small as theirs.</li>
+<li><strong>Safety costs little.</strong> Without the checks that are left, decompressing would be about ${unchecked("decompress")}% faster, and compressing no faster that we could measure.</li>
 </ul>
 <p>All the numbers are <a href="#measured">further down</a>.</p>
 
@@ -125,13 +130,13 @@ ${table(["Bytes", "What they say", "Output so far"], [
 <h2 id="checks">One check for many bytes</h2>
 <p>Safe Rust checks each access to a slice, unless the compiler can prove that it is in bounds. With so few bytes an element, a few checks for each would be a large part of the work. So the loop checks once for a whole element, in a way that the compiler can build on. This is all of it:</p>
 ${excerpt("decompress.rs", "while let Some(next) = rest.first_chunk::<SLOP>()")}
-<p><code>SLOP</code> is 80. The first line asks for the next 80 bytes of input, and gets a reference to an array of exactly 80, or nothing. The length is part of the type, so nothing that reads from <code>next</code> needs a check. The second line does the same for 80 bytes of output. An element that the tag describes is at most 64 bytes long, so both hold for all that follows.</p>
-<p>The third check is <code>offset &lt;= pos</code>: a copy must not start before the output does. Every decompressor needs that one, whatever its language, or a damaged block could read memory that is not its own.</p>
+<p><code>SLOP</code> is 80. The first line asks for the next 80 bytes of input, and gets a reference to an array of exactly 80, or nothing. The length is part of the type, so nothing that reads from <code>next</code> needs a check. The second line does the same for the output: <code>last</code> is the last place that has 80 bytes after it. An element that the tag describes is at most 64 bytes long, so both hold for all that follows.</p>
+<p>The third check is on <code>from</code>: a copy must not start before the output does, and its offset must not be 0. Every decompressor needs that one, whatever its language, or a damaged block could read memory that is not its own. An offset that reaches too far back makes the subtraction wrap around, to a number past <code>pos</code>. So one comparison finds both faults.</p>
 <p>We read the machine code, as Rust 1.94 makes it for a processor with AVX2. An element of up to 32 bytes takes five branches, which mostly go the same way each time, and moves with this:</p>
 ${codeBox("x86-64", escaped(MACHINE_CODE))}
-<p>That is what a pointer would give. Of the five branches, one is a check that can never fail and that the compiler did not see through: that <code>pos</code> is inside the output. An element longer than 32 bytes has two more like it.</p>
-<p><strong>What those checks cost:</strong> we made a copy of the crate with <code>unsafe</code> in place of the checks left in its hot loops. It decompressed ${unchecked("decompress")}% faster, and compressed ${unchecked("compress")}% faster. We leave that on the table.</p>
-<p><strong>How a check is written matters.</strong> Comparing <code>pos</code> with a limit worked out before the loop takes one comparison, where the code above has two. But the compiler then no longer knew that the slices were in bounds, and checked each of them. That version was ${Math.round(100 * (1 - over("one check", "decompress", OURS, "one comparison for the room")))}% slower.</p>
+<p>That is what a pointer would give. And each of the five branches asks something that has to be asked: whether there is room in the input, and in the output, whether the copy starts inside the output, whether it overlaps what it writes, and whether it is longer than 32 bytes. The compiler proved the rest from those.</p>
+<p><strong>What those checks cost:</strong> we made a copy of the crate with <code>unsafe</code> in place of the checks left in its hot loops. It decompressed ${unchecked("decompress")}% faster, and compressed at the same speed, to within 1%. We leave that on the table.</p>
+<p><strong>How a check is written matters.</strong> The loop used to ask whether <code>out[pos..]</code> had 80 bytes. That is two comparisons, as <code>pos</code> might be past the end. Comparing with <code>last</code> alone is one, but at first it won nothing: the compiler no longer knew that the slices were in bounds, and checked each of them. It took the third check as it is now, and slices written as <code>out[from..from + 32]</code>, for it to see that they are. With all of these the loop is 8% faster than before.</p>
 
 <h2 id="decompressing">Decompressing</h2>
 
@@ -151,15 +156,17 @@ ${excerpt("decompress.rs", "fn piece(")}
 <h3>Write a repeated value, do not copy it</h3>
 <p>A column with runs of the same number becomes copies from 1, 2, 4 or 8 bytes back. Each such copy reads what it has just written, and must wait for it. It is quicker to read the value once, and write it over and over into 64 bytes:</p>
 ${excerpt("decompress.rs", "fn repeat<const N")}
-<p>The split at <code>pos</code> shows the compiler that what is read and what is written are apart. For 1, 2, 4 and 8 bytes alike, with AVX2 this becomes one instruction that fills a 32-byte register, and two stores.</p>
+<p>The value is copied out first, so the compiler sees that what is read and what is written are apart. For 1, 2, 4 and 8 bytes alike, with AVX2 this becomes one instruction that fills a 32-byte register, and two stores.</p>
 
 <h3>Take numbers two elements at a time</h3>
 <p>Numbers in no order still share their high bytes. So each becomes a short literal, for the low bytes, and a short copy, for the rest. The two together fit in one word of 8 bytes. A second loop, for these alone, reads that word, builds the number with shifts and masks, and writes it as one word:</p>
-${excerpt("decompress.rs", "let low = u64::MAX", "out[pos..][..8]")}
+${excerpt("decompress.rs", "let high = u64::MAX", "out[pos..][..8]")}
 <p>It has to branch to see whether the next two elements are such a pair, and text would make it guess wrong. So it is tried between stretches of the main loop, and half as often each time that it finds nothing.</p>
+<p>Now and then a number is the same as one shortly before it, and is a copy with no literal. This loop used to stop there. Going to the main loop and back cost several wrong guesses, and <code>snap</code> was faster on some of these columns. Now such a number costs one wrong guess, as long as they come at least 64 bytes apart. Where they are closer, the main loop is better.</p>
 
 <h3>Do the rest exactly</h3>
-<p>The fast loops stop 80 bytes before the end of the input or the output, and at anything unusual: a literal of more than 60 bytes, a copy with a four-byte offset, a damaged element. A plain function then takes one element, to the byte, with every check. All errors come from there, so the fast loops need no error paths.</p>
+<p>The fast loops stop 80 bytes before the end of the input or the output, and at anything unusual: a literal of more than 60 bytes, a copy with a four-byte offset, a damaged element. A plain function then takes one element, with every check. All errors come from there, so the fast loops need no error paths.</p>
+<p>In Parquet many blocks are mostly end: the dictionary of a column with few values can be a few hundred bytes long. So even there a short element moves as 16 bytes, for as long as there is room for them.</p>
 
 <h3>What each of these is worth</h3>
 <p>We undid them one at a time, and decompressed the ${some.length} columns below again. 1.00 would be the speed of the crate as it is. The changed copies are not in the repository, but their results are in the CSV file below.</p>
@@ -167,15 +174,17 @@ ${undoneTable()}
 
 <h2 id="compressing">Compressing</h2>
 <p>The method is Google's, and <code>snap</code> has it too. A table remembers where each four bytes were last seen. Where the same four come again, the compressor writes a copy, as long as the repeat goes on. Otherwise it moves ahead, a little faster for each time that it finds nothing. This is how it looks for a repeat:</p>
-${excerpt("compress.rs", "while let Some(word) = chunk::<4>(block, at)", "}")}
+${excerpt("compress.rs", "fn look_up(")}
+<p>The <code>slot</code> in the table says where these four bytes may have been, and now gets the place where they are.</p>
 <ul>
+<li><strong>The next four bytes, without reading them again.</strong> In a column of numbers, one copy comes after another, and the place to look at next is known only once the length of the last copy is. A load from there, one from the table and one from the place it names would each wait for the one before. But to find the length, the compressor has just read the bytes around the copy's end. So it shifts the next four out of those, which is sooner than a load. That made it 8% faster.</li>
 <li><strong>Places of 16 bits.</strong> The input is compressed 64 KiB at a time, so a place in it fits a <code>u16</code>, and a table of 16,384 takes 32 KiB. Against 32-bit places that was 4% faster on columns with repeats, and 17% on those without.</li>
-<li><strong>A table index that is always inside.</strong> The number of slots is a power of two, and a slot is <code>hash &amp; (slots - 1)</code>. The compiler sees that this is below the length, and drops the check.</li>
-<li><strong>A check that stays.</strong> The table only ever holds places in this block, but the compiler cannot know that. <code>snap</code> skips the check, with <code>unsafe</code> and a comment that says why it is sound. We keep it. Places are added up as <code>usize</code> from a <code>u32</code>, which cannot overflow on a 64-bit machine, so the check is one comparison.</li>
+<li><strong>A table index that is always inside.</strong> The full table is passed as an array, <code>&amp;mut [u16; 1 &lt;&lt; 14]</code>. A hash has 14 bits, so the compiler sees that it is below the length, and there is no check. That was worth 6%. In a smaller table a slot is <code>hash &amp; (slots - 1)</code>, which it sees through too.</li>
+<li><strong>A check that stays.</strong> The table only ever holds places before this one, but the compiler cannot know that. <code>snap</code> skips the check, with <code>unsafe</code> and a comment that says why it is sound. We ask whether <code>from &lt; at</code>, which is always so. It is one comparison, and as <code>at</code> is known to be inside, <code>from</code> then is too.</li>
 <li><strong>Eight bytes at a time.</strong> To see how long a repeat is, it compares two words of 8 bytes. If they differ, the number of zero bits at the end of their XOR says at which byte.</li>
-<li><strong>The short forms.</strong> A copy takes two bytes or three, depending on how long and how far it is. For numbers in no order that is a coin toss, so both are made and one is picked without a branch. A literal of up to 16 bytes moves as 16.</li>
+<li><strong>The short forms.</strong> A copy takes two bytes or three, depending on how long and how far it is. For numbers in no order that is a coin toss, so both are made, from one sum, and one is picked without a branch. Either is written as four bytes, where there is room. A literal of up to 16 bytes moves as 16.</li>
 </ul>
-<p>Together these made the crate's first, plain compressor 1.5 times as fast on columns with repeats, and 85 times on those without, where skipping ahead is everything. That it is still behind <code>snap</code> and the C++ library is only partly the checks. We have not found the rest.</p>
+<p>Together these made the crate's first, plain compressor 1.7 times as fast on columns with repeats, and 85 times on those without, where skipping ahead is everything.</p>
 
 <h2 id="given-up">What we gave up</h2>
 <ul>
@@ -192,6 +201,9 @@ ${excerpt("compress.rs", "while let Some(word) = chunk::<4>(block, at)", "}")}
 <li><strong>Byte shuffles.</strong> With the SIMD types of nightly Rust, one instruction can spread a short pattern over a register. That made user ids 29% faster on Arm. On x86-64 they took more than twice as long, as the standard library there did the shuffle a byte at a time. Writing a repeated value, as above, came later and needs no nightly Rust.</li>
 <li><strong>Two elements for each check, or both possible next tags read at once.</strong> Both were slower.</li>
 <li><strong>Remembering the last 32 elements,</strong> to know when to try the loop for numbers. Keeping that record made text 1 to 5% slower.</li>
+<li><strong>No guess at all for a number that is a copy alone.</strong> The loop for numbers can take one without a branch. That was fastest on x86-64, but 10 to 20% slower on an Apple M4, where a longer chain from tag to tag costs more than the wrong guesses.</li>
+<li><strong>Room after the input,</strong> so that the compressor can read 16 bytes from any place in a block. Said in a type, that removes most of its checks. It was 1% faster on x86-64 and 5% on an Apple M4, but the last block has no such room, and needs code of its own.</li>
+<li><strong>One check of the output for a literal and a copy together,</strong> when compressing. It was 4% slower.</li>
 </ul>
 
 <h2 id="measured">How fast it is</h2>
@@ -201,12 +213,13 @@ ${speedTable("decompress")}
 ${speedTable("compress")}
 <p>The blocks are ${LIBRARIES.compress.map((library) => `${(100 * share(library)).toFixed(1)}%`).join(", ")} of the size of the data, in the same order.</p>
 <ul>
-<li><strong>Where <code>snap</code> decompresses faster:</strong> ${listed(slowerThanSnap)}. They are all numbers, and <code>ps_partkey</code> is all but a tie. We do not know yet why these and not the others.</li>
-<li><strong>Without repeats</strong> the block is one long literal, or a few. Then this measures copying memory, and all are about as fast.</li>
+<li><strong>Where <code>snap</code> decompresses faster:</strong> ${behindSnap("decompress")}. It holds times that are close to each other. Most of its elements are copies from 8 or 16 bytes back, which wait for what was written just before, and a longer copy ends the loop for numbers about every 22 numbers.</li>
+<li><strong>Where <code>snap</code> compresses faster:</strong> ${behindSnap("compress")}. Their repeats are long. We measure the long ones in a function of their own, which made the short ones faster, and there are far more of those.</li>
+<li><strong>Without repeats</strong> the block is one long literal, or a few. Then this measures copying memory, and all are about as fast. We are ${Math.round(100 * (1 - withoutRepeats("decompress")))}% behind <code>snap</code> there, and ${Math.round(100 * (1 - withoutRepeats("compress")))}% when compressing.</li>
 <li><strong>The C++ compiler matters.</strong> These are numbers for Clang. Built with GCC 14, the C++ library decompressed at less than half that speed, and we were ${times(over("x86-64-v3 gcc", "decompress", "C++ snappy"))} times as fast.</li>
 <li><strong>Older processors.</strong> Built for any x86-64 processor, without AVX2 and the like, we were ${times(over("x86-64", "decompress", "snap"))} times as fast as <code>snap</code> at decompressing, and ${times(over("x86-64", "decompress", "C++ snappy"))} times as fast as the C++ library.</li>
-<li><strong>Small blocks.</strong> With the data cut into 4 KiB, we compressed at ${percent(over("blocks of 4 KiB", "compress", "snap"))} of <code>snap</code>'s speed, and ${percent(over("blocks of 4 KiB", "compress", "C++ snappy"))} of the C++ library's.</li>
-<li><strong>Apple M4.</strong> On a laptop that was busy with other work, so that only the ratios mean much, we decompressed ${times(over("arm64", "decompress", "snap"))} times as fast as <code>snap</code>, and ${times(over("arm64", "decompress", "C++ snappy"))} times as fast as the C++ library. We compressed at ${percent(over("arm64", "compress", "snap"))} and ${percent(over("arm64", "compress", "C++ snappy"))} of their speed.</li>
+<li><strong>Small blocks.</strong> With the data cut into 4 KiB, we compressed as fast as <code>snap</code>, and at ${percent(over("blocks of 4 KiB", "compress", "C++ snappy"))} of the C++ library's.</li>
+<li><strong>Apple M4.</strong> On a laptop that was busy with other work, so that only the ratios mean much, we decompressed ${times(over("arm64", "decompress", "snap"))} times as fast as <code>snap</code>, and ${times(over("arm64", "decompress", "C++ snappy"))} times as fast as the C++ library. We compressed ${times(over("arm64", "compress", "snap"))} times as fast as <code>snap</code>, and at ${percent(over("arm64", "compress", "C++ snappy"))} of the C++ library's speed.</li>
 </ul>
 
 <h3>The libraries</h3>
@@ -218,12 +231,12 @@ ${table(["Library", "Version", "Unsafe code"], [
   ])}
 
 <h3>The machine, and how to run it</h3>
-<p>An AMD Ryzen 5 3600 with Debian 13, on 2 January 2027, with Rust 1.94.0 and Clang 21, both building for <code>x86-64-v3</code>. Other programs ran on the machine, so we counted only the time that our thread had a processor, and took the median round. A second run gave the same means to within 2%. We have not run this comparison on other x86-64 processors.</p>
+<p>An AMD Ryzen 5 3600 with Debian 13, on 2 January 2027, with Rust 1.94.0 and Clang 21, both building for <code>x86-64-v3</code>. Other programs ran on the machine, so we counted only the time that our thread had a processor, and took the median round. A second run gave the same ratios to within 4%. We have not run this comparison on other x86-64 processors.</p>
 <p>The program is in <a href="${GITHUB}/tree/main/scripts/snappy-bench"><code>scripts/snappy-bench</code></a>, and the results, with all ${columns.length} columns, in <a href="${MAIN}/${RESULTS}">a CSV file</a>. It takes any Parquet file with Snappy pages. This runs it on the sample in the repository:</p>
 ${snippet("git clone https://github.com/davidgtonge/wcol && cd wcol\nCXX=clang++ scripts/snappy-bench/run.sh 2 0 $PWD/data/hits_subset_500k.parquet URL,Title,UserID")}
 
 <h2 id="which">Which one to use</h2>
-<p>If you can have C++ in your build, Google's library compresses fastest where there is something to compress, and on the x86-64 machine we tried it decompresses fastest too. In Rust, <code>snap</code> compresses faster than we do. It also has the framed format, and far more programs have relied on it. <code>wcol-snappy</code> is for you if you mostly read, want no <code>unsafe</code> and no allocation, or build for WebAssembly or without the standard library.</p>
+<p>If you can have C++ in your build, Google's library, built with Clang, compresses fastest where there is something to compress. In Rust, <code>wcol-snappy</code> was faster than <code>snap</code> in both directions on the two machines we tried, for most columns with repeats. It has no <code>unsafe</code>, allocates nothing, and builds for WebAssembly and without the standard library. But <code>snap</code> has the framed format, and far more programs have relied on it.</p>
 <p>Many of the ideas here are not ours. Google's decompressor also moves a fixed number of bytes and picks without a branch, and our compressor follows its plan. What we add is a way to say this in safe Rust.</p>
-<p>WCOL as a whole does have some <code>unsafe</code>, and the <a href="/security/">Security page</a> lists every file. The diary has <a href="${MAIN}/docs/diary/experiments/snappy-and-nightly-simd.md">more on the experiments</a>, and the pull requests have the rest: <a href="${GITHUB}/pull/938">the decompressor's latest changes</a>, and <a href="${GITHUB}/pull/1000">the compressor's</a>.</p>`;
+<p>WCOL as a whole does have some <code>unsafe</code>, and the <a href="/security/">Security page</a> lists every file. The diary has <a href="${MAIN}/docs/diary/experiments/snappy-and-nightly-simd.md">more on the experiments</a>, and the pull requests have the rest: <a href="${GITHUB}/pull/938">the decompressor's changes</a>, <a href="${GITHUB}/pull/1000">the compressor's</a>, and <a href="${GITHUB}/pull/1036">the last ones to both</a>.</p>`;
 }

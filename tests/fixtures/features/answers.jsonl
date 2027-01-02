@@ -1375,6 +1375,7 @@
 {"id":"MT173","ordered":true,"rows":[[4,37],[0,36],[6,33],[2,32],[8,29]]}
 {"id":"MT174","rows":[[8,20,35],[8,20,80],[8,20,125],[8,20,170],[8,20,215]]}
 {"id":"MT182","ordered":true,"rows":[[23,299],[16,298],[2,296]]}
+{"id":"MT183","ordered":true,"rows":[[30,6],[7,7],[35,8]]}
 {"id":"MT175","ordered":true,"rows":[["Lima",-31],[null,-30],["Rome",-29]]}
 {"id":"MT176","ordered":true,"rows":[["Norway",219],["Italy",244]]}
 {"id":"MT177","ordered":true,"rows":[["Oslo",1,4],["Oslo",1,7],["Oslo",1,14],["Oslo",1,18],["Oslo",1,21]]}

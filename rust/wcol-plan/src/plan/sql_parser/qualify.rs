@@ -5,6 +5,7 @@
 //! sides and a subquery's outer columns by those names.
 
 use super::lower::same_name;
+use super::over_groups::ungrouped_ordinals;
 use super::plan::output_name;
 use super::quantiles::has_quantile;
 use super::split::is_alias;
@@ -200,10 +201,11 @@ fn qualify_in<'a: 't, 't>(
     if let Some(expr) = &mut query.qualify {
         naming.name(expr, &aliases, false)?;
     }
+    let keys = ungrouped_ordinals(query);
     if let Some(having) = &mut query.having {
         naming.name(having, &aliases, true)?;
         if joined {
-            spell_aliases(having, &query.select, &query.group_by);
+            spell_aliases(having, &query.select, &keys);
         }
     }
     // A UNION ALL of two columns of one name keeps its `*`, which has no places to order by.

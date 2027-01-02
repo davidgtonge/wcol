@@ -258,6 +258,10 @@ fn an_alias_read_after_a_joins_groups_is_its_expression() {
         "SELECT COUNT(*) AS y FROM a, b GROUP BY b.y HAVING y > 1",
         "SELECT COUNT(*) AS y FROM a, b GROUP BY b.y HAVING b.y > 1",
     );
+    qualifies(
+        "SELECT COUNT(*) AS y, y FROM a, b GROUP BY 2 HAVING y > 1",
+        "SELECT COUNT(*) AS y, b.y FROM a, b GROUP BY 2 HAVING b.y > 1",
+    );
     // A query is run once.
     let query = "SELECT (SELECT MAX(z) FROM c) AS m FROM a, b ORDER BY m + 1, 1";
     qualifies(query, query);

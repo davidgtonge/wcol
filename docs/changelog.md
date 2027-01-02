@@ -2,6 +2,20 @@
 
 What each release changed for the people who use it. [The releases](https://github.com/davidgtonge/wcol/releases) on GitHub have the programs, and longer notes on the older versions. WCOL is still experimental.
 
+## Not released yet
+
+### A wrong answer, now right
+
+- **`ORDER BY` an alias could put the rows in the order of another column, in v0.2.4 and v0.3.0, with no error.** With a `LIMIT`, they could be the wrong rows too. It took an alias that is also the name of an earlier column of the `SELECT`, and `ORDER BY` with that name alone, as in `SELECT city, SUM(pages) AS city … ORDER BY city`. Most such queries of one table were right. Wrong were those with `ROLLUP`, `CUBE`, `GROUPING SETS`, `MEDIAN` or another quantile, `QUALIFY` or `DISTINCT ON`, those that compute with aggregates, such as a `CASE` of a `SUM`, and nested queries with a `LIMIT`. So were joins of three tables or more, and of a table to a query of one row. After an `INTERSECT` or `EXCEPT`, where such a name is the earlier column's, the order was the alias's. Releases before v0.2.4 may have it too: we did not try them. In those releases, give the column an alias that no other column has as its name.
+
+### More SQL
+
+- **Joins on no equality, and `CROSS JOIN`,** of two tables whose rows make at most 10 million pairs. So a table can be joined to a short list, or to price bands as `ON v.price >= r.least AND v.price < r.most`, by every kind of join. ([#950](https://github.com/davidgtonge/wcol/issues/950))
+
+### Changed
+
+- **`ORDER BY` an alias that the `SELECT` gives twice is the last of the two, as in DuckDB.** `SELECT id AS q, -id AS q … ORDER BY q` was in the order of the first. `DISTINCT ON` takes the last too. After an `INTERSECT` or `EXCEPT` the name is still the first's, as it is in DuckDB. In Trino's SQL such an `ORDER BY` is refused, as Trino does.
+
 ## v0.3.0
 
 1 January 2027. WCOL's engine is on crates.io, for programs in Rust. This release also puts right a wrong answer that v0.2.4 can give with little memory, so move to it if you use v0.2.4. Two kinds of query that were refused now run.

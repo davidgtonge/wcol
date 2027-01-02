@@ -169,7 +169,7 @@ fn malformed(what: &str) -> WcolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::iceberg_files::without_rows;
+    use crate::plan::lake_files::without_rows;
     use wcol_data::error::ErrorClass;
     use wcol_iceberg::{Column, ColumnType};
 

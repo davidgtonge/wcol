@@ -19,7 +19,7 @@ wcol-aggregate        wcol-data (the WCS1 envelope only)
 wcol-predicate        wcol-data
 wcol-parquet          wcol-data, wcol-predicate
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
-wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg
+wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg, wcol-delta
 wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data
 wcol                  wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
 wcol-request          wcol-http, wcol-data
@@ -51,7 +51,7 @@ wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 
 **[`wcol-iceberg`](../rust/wcol-iceberg/)** reads an Iceberg table's metadata, manifest lists and manifests, and writes them for an append, without I/O. It refuses what it does not know rather than pass over it.
 
-**[`wcol-delta`](../rust/wcol-delta/)** reads a Delta Lake table's log, without I/O: the columns of one of its versions, and the files that hold its rows with the rows deleted from each. What the two formats have alike is `wcol-iceberg`'s: the column types, the ranges of a file's values, the bitmaps of deleted rows, and the bound on the memory that metadata takes. It refuses a table that uses a feature it does not know, and one whose log needs a checkpoint. Nothing uses it yet.
+**[`wcol-delta`](../rust/wcol-delta/)** reads a Delta Lake table's log, without I/O: the columns of one of its versions, and the files that hold its rows with the rows deleted from each. What the two formats have alike is `wcol-iceberg`'s: the column types, the ranges of a file's values, the bitmaps of deleted rows, and the bound on the memory that metadata takes. It refuses a table that uses a feature it does not know, and one whose log needs a checkpoint. `wcol-plan` plans with it under the feature `delta`, as it does an Iceberg table's files, and `wcol` reads the log of a table in a folder under its own feature of that name. Both are off unless asked for: `cargo build -p wcol --features delta` makes a command that takes such a folder in place of a file.
 
 **[`wcol-remote`](../rust/wcol-remote/)** reads files in S3 and at URLs by byte ranges: the HTTP client, its bound on requests at once, retries, request signatures, the AWS settings and a role's keys. It also asks services small questions, as a catalog's and AWS's own APIs. It knows nothing of queries or Parquet.
 

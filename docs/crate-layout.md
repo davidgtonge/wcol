@@ -19,7 +19,7 @@ wcol-cache            wcol-data (its errors)
 wcol-aggregate        wcol-data (the WCS1 envelope only)
 wcol-predicate        wcol-data
 wcol-parquet          wcol-data, wcol-predicate, wcol-snappy
-wcol-vortex           wcol-data
+wcol-vortex           wcol-data, wcol-predicate
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-vortex, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-vortex, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg, wcol-delta
 wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data

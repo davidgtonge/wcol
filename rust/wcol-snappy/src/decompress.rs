@@ -196,13 +196,13 @@ fn elements(
                 (rest, pos) = numbers(rest, pos, out);
             }
             let near = rest.len().min(stretch + SLOP);
-            if let Some((&tag, after)) = rest[..near].split_first() {
-                let (left, end) = quick(usize::from(tag), after, pos, out);
+            if near > SLOP {
+                let (left, end) = quick(usize::from(rest[0]), &rest[1..near], pos, out);
                 (rest, pos) = (&rest[near - left..], end);
-            }
-            // Where the stretch ended within a number, the next round finds the one after it.
-            if !is_apart(rest) {
-                (rest, pos) = numbers(rest, pos, out);
+                // Where the stretch ended within a number, the next round finds the one after it.
+                if !is_apart(rest) {
+                    (rest, pos) = numbers(rest, pos, out);
+                }
             }
             stretch = match before - rest.len() > stretch + SLOP {
                 true => SHORT,
@@ -222,7 +222,11 @@ fn elements(
         match element(tag, value, pos, out)? {
             Element::Literal(len) => {
                 let n = len.min(rest.len());
-                out[pos..pos + n].copy_from_slice(&rest[..n]);
+                // A short one as 16 bytes where it can, as its own length would be a call.
+                match (n, rest.first_chunk(), out[pos..].first_chunk_mut::<PIECE>()) {
+                    (..=PIECE, Some(bytes), Some(room)) => *room = *bytes,
+                    _ => out[pos..pos + n].copy_from_slice(&rest[..n]),
+                }
                 (pos, rest) = (pos + n, &rest[n..]);
                 if n < len {
                     break Stage::Literal { left: len - n };
@@ -543,12 +547,15 @@ fn expand(out: &mut [u8], pos: usize, from: usize, len: usize) {
     forward::<8>(out, to, from, end.saturating_sub(to));
 }
 
-/// `copy_back` exactly, near the output's end: one byte is a fill, and longer patterns are
-/// copied a whole period at a time, each from the same source.
+/// `copy_back` near the output's end, in `out` from `pos` on: a short one as 16 bytes where there
+/// are as many, since its own length would be a call; else exactly. One byte is a fill, and longer
+/// patterns are copied a whole period at a time, each from the same source.
 #[inline(never)]
 fn copy_back_exact(out: &mut [u8], pos: usize, offset: usize, len: usize) {
     let from = pos - offset;
-    if offset >= len {
+    if offset >= PIECE / 2 && len <= PIECE && out.len() - pos >= PIECE {
+        forward::<{ PIECE / 2 }>(out, pos, from, PIECE);
+    } else if offset >= len {
         out.copy_within(from..from + len, pos);
     } else if offset == 1 {
         let byte = out[from];

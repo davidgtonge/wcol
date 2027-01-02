@@ -83,7 +83,7 @@ export type GraphJobContext = {
   /** When each running attempt last heard from a task (in memory on the coordinator). */
   liveness: Liveness;
   /** This object's coordinator Wasm: planning and the attempt's coordinator tasks. Dropped after each attempt. */
-  wasm: ObjectWasm;
+  wasm: Pick<ObjectWasm, "load" | "reset">;
   /** The numeric `WCOL_*` settings, parsed from `env` once. */
   settings: JobSettings;
 };

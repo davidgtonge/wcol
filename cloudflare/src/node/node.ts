@@ -247,6 +247,7 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
         this.requireHeld(execution);
         return wasm.load();
       },
+      ended: wasm.ended,
     };
   }
 

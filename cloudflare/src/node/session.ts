@@ -1,5 +1,5 @@
 import { isSharedJob } from "../job-id.ts";
-import { createNodeWasm, objectWasm, type ObjectWasm } from "../wasm.ts";
+import { keepNodeWasm, objectWasm, takeNodeWasm, type ObjectWasm } from "../wasm.ts";
 import { emptyHashIngress, type GraphDoLocationHint, type GraphTaskEnv, type GraphTaskNode, type HashIngressHolder, type ReducerNode } from "./types.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
@@ -73,8 +73,7 @@ export function graphSlotObjectName(jobId: string, attempt: number, slot: number
 /**
  * The name of the object whose container reduces at plan slot `slot`: for a job on the shared
  * objects, that of every such job of deploy `deployId`, which keeps its container between them.
- * Its nodes are its own all the same: each run of Wasm leaves its memory to the isolate until that
- * collects it, and the isolates of reused nodes ran out.
+ * Its nodes are its own all the same.
  */
 export function containerObjectName(jobId: string, attempt: number, slot: number, deployId: string | undefined): string {
   return isSharedJob(jobId) ? `shared:${deployId ?? ""}:a${attempt}:s${slot}` : graphSlotObjectName(jobId, attempt, slot);
@@ -108,8 +107,8 @@ export function reducerStub(
   }
 }
 
-/** A task's Wasm, as the task sees it: the node drops it. */
-export type NodeWasm = Pick<ObjectWasm, "load">;
+/** A task's Wasm, as the task sees it: the node gives it up. */
+export type NodeWasm = Pick<ObjectWasm, "load" | "ended">;
 
 /**
  * Abort a hash attempt only after this long with no progress.
@@ -139,8 +138,9 @@ export type HeldNode = {
   /** The execution's hash session, if it is a reducer's: the edges it takes, and its latch. */
   readonly ingress: HashIngressHolder;
   /**
-   * The execution's own Wasm, made if its task loads it and dropped when the node releases it. A
-   * resident session keeps the instance it was loaded into (`ResidentGraph`).
+   * The execution's own Wasm, taken if its task loads it and given up when the node releases it:
+   * to the isolate's next task (`keepNodeWasm`) if its own ended well, else to nobody. A resident
+   * session keeps the instance it was loaded into (`ResidentGraph`).
    */
   readonly wasm: ObjectWasm;
   /** The execution that held the node before this one, if any. */
@@ -180,7 +180,7 @@ export function claimNode(
     execution: { id: nextId, jobId: params.jobId, executionAttempt: params.executionAttempt, step: params.step, expiresAt: now + NODE_HASH_LEASE_MS },
     abort: new AbortController(),
     ingress: emptyHashIngress(),
-    wasm: objectWasm(createNodeWasm),
+    wasm: objectWasm(takeNodeWasm, keepNodeWasm),
     before: lastEndOf(hold),
   };
 }

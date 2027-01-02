@@ -1,4 +1,5 @@
 /** Run one node program on the stream-pool engine, and stream its bytes back over RPC. */
+import { isolateWasm } from "../wasm.ts";
 import { coordinatorName } from "../job-id.ts";
 import { errorReceipt, WcolError } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
@@ -206,6 +207,7 @@ function reportRun(options: Pick<RunProgramOptions, "env" | "params" | "poolLayo
     hostBytes: run.hostBytes.snapshot(),
     budgetShare: run.budgetShare,
     isolatePeak: run.isolatePeak,
+    isolateWasm: isolateWasm(),
   }));
   background(
     writeTaskTiming(env, params, {

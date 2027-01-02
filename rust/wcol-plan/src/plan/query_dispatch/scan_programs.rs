@@ -387,6 +387,7 @@ mod tests {
             rows: 1,
             chunks: (0..columns).map(chunk).collect(),
             deleted: Default::default(),
+            constants: Default::default(),
         }
     }
 

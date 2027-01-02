@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use wcol_exec::program::types::CLAIM_SOURCE;
 use wcol_exec::tasks::scan::program::Keep;
+use wcol_parquet::footer_plan::Constants;
 
 /// A row group the plan reads, and the node it is placed on.
 pub(super) struct Unit {
@@ -17,6 +18,8 @@ pub(super) struct Unit {
     pub(super) rows: u64,
     /// Of them, those its table has deleted.
     pub(super) deleted: Arc<[u32]>,
+    /// What they have of the columns their object lacks.
+    pub(super) constants: Constants,
     /// A read of each column chunk it decodes, as its scan reads them.
     pub(super) chunks: Vec<IngestGroupChunk>,
     pub(super) origin: u64,
@@ -58,13 +61,15 @@ pub(super) fn resolve(
         .collect();
     let mut kept: Vec<_> = groups
         .iter()
-        .filter(|(_, _, chunks)| {
+        .filter(|((_, object), _, chunks)| {
             let ruled_out = |test: &Predicate| {
                 let (column, mut chunks) = (test.column(), chunks.iter());
                 let chunk = chunks.find(|chunk| Some(chunk.column) == column);
-                chunk
-                    .and_then(|chunk| chunk.int_range)
-                    .is_some_and(|(min, max)| !test.may_pass_int_range(min, max))
+                chunk.is_some_and(|chunk| match chunk.int_range {
+                    _ if chunk.length == 0 => !absent_may_pass(test, chunk, object, metadata),
+                    Some((min, max)) => !test.may_pass_int_range(min, max),
+                    None => false,
+                })
             };
             !no_row_can_pass(&plan.filter, &ruled_out)
         })
@@ -83,6 +88,28 @@ pub(super) fn resolve(
             row_group_unit(plan, metadata, *object, *row_group, chunks)
         })
         .collect()
+}
+
+/// Whether a row of `object` may pass `test`, of a column it lacks, whose chunk there is `chunk`:
+/// they all have one constant, or NULL.
+fn absent_may_pass(
+    test: &Predicate,
+    chunk: &ChunkMeta,
+    object: &ParquetObject,
+    metadata: &ParquetMetadataCatalog,
+) -> bool {
+    let of_null = matches!(test, Predicate::IsNull { negated: false, .. });
+    let mut constants = object.constants.iter();
+    let Some((_, value)) = constants.find(|(column, _)| *column == chunk.column) else {
+        return of_null;
+    };
+    let is_text = metadata.physical(chunk.column) == Some(PhysicalType::ByteArray);
+    !of_null
+        && match (chunk.int_range, value) {
+            (Some((min, max)), _) => test.may_pass_int_range(min, max),
+            (None, Some(text)) if is_text => test.may_pass_text_range(text, text),
+            (None, _) => true,
+        }
 }
 
 /// The rows of `units`, their deleted rows among them.
@@ -111,6 +138,7 @@ fn no_rows(plan: &WcolLogicalPlan, metadata: &ParquetMetadataCatalog) -> Unit {
         row_group: 0,
         rows: 0,
         deleted: Arc::default(),
+        constants: Constants::default(),
         chunks: chunks.collect(),
         origin: 0,
         weight: 1,
@@ -224,6 +252,7 @@ pub(super) fn row_group_unit(
         row_group,
         rows,
         deleted: object.deleted(row_group),
+        constants: Arc::clone(&object.constants),
         chunks: reads,
         origin,
         weight: bytes.max(1),

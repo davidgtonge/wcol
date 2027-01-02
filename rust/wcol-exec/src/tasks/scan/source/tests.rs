@@ -150,6 +150,7 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
             rows: 10,
             chunks: vec![chunk(4, None), chunk(7, range)],
             deleted: Default::default(),
+            constants: Default::default(),
         })
         .collect();
     let mut skipping = Skipping::new(&groups, &[4, 7], 8);
@@ -312,6 +313,7 @@ fn short_of_room(file: &[u8], size: u64) -> ParquetScan {
                 int_range: None,
             }],
             deleted: Default::default(),
+            constants: Default::default(),
         }],
         scan: ScannerSettings {
             page_bytes: 100,
@@ -390,4 +392,86 @@ fn a_scan_with_no_room_for_a_page_ends_and_does_not_ask_for_ever() {
         );
     }
     assert!(past_bound.growth().is_none(), "there is none to ask for");
+}
+
+/// A file of none of its columns, whose rows all have the same: the scan reads nothing of it.
+#[test]
+fn a_scan_makes_the_rows_of_columns_its_files_lack() {
+    use wcol_data::WcolColumn;
+    let (id, url) = (7i64.to_le_bytes(), b"/a");
+    let group = |row_group, constants| IngestGroup {
+        source: 0,
+        row_group,
+        rows: 700,
+        chunks: [0, 2].map(IngestGroupChunk::absent).into(),
+        deleted: Default::default(),
+        constants,
+    };
+    let value = |bytes: &[u8]| Some(bytes.into());
+    let told = [(0, value(&id)), (2, value(url))].into();
+    // `url` is NULL in the second, and `id` cannot be.
+    let parquet = RowGroups {
+        groups: vec![group(0, told), group(1, [(0, value(&id))].into())],
+        scan: ScannerSettings {
+            window: 2,
+            reads: 2,
+            read_bytes: 1 << 10,
+            ..ScannerSettings::default()
+        },
+    };
+    let program = ScanProgram {
+        batch_rows: 512,
+        catalog: catalog(),
+        source: ScanSource {
+            input: ScanInput::Parquet(parquet.clone()),
+            claim_units: Vec::new(),
+        },
+        computed: Vec::new(),
+        filter: Vec::new(),
+        output: ScanOutput::Combine(Vec::new()),
+    };
+    let open = |parquet: &RowGroups| {
+        ParquetScan::open(&program, parquet, Dictionaries::Lent, Fusion::default())
+    };
+    let mut scan = open(&parquet).unwrap();
+    let (mut rows, mut nulls) = (0, 0);
+    loop {
+        let mut views = Vec::new();
+        let batch = match scan.next(&mut views).unwrap() {
+            Next::Stepped => continue,
+            Next::Rows(batch, _) => batch,
+            Next::Done => break,
+            other => panic!("{other:?}"),
+        };
+        rows += batch.row_count;
+        for column in batch.columns {
+            let present = column.present();
+            if present.contains(&0) {
+                assert!(column.column() == 2 && present.iter().all(|&byte| byte == 0));
+                nulls += present.len();
+                continue;
+            }
+            let WcolColumn::DictId {
+                ids, dictionary, ..
+            } = column
+            else {
+                panic!("{column:?}");
+            };
+            assert!(ids.iter().all(|&id| id == 0));
+            let entries = match column.column() {
+                0 => Entries::Int64(&id),
+                _ => Entries::Bytes(&[2], url),
+            };
+            assert_eq!(dictionary.as_entries(), entries);
+        }
+    }
+    assert_eq!((rows, nulls), (1400, 700));
+
+    // One that its table cannot tell is not taken for NULL.
+    let untold = RowGroups {
+        groups: vec![group(0, [(0, value(&id)), (2, None)].into())],
+        ..parquet.clone()
+    };
+    let error = open(&untold).err().unwrap();
+    assert_eq!(error.class(), ErrorClass::Bug);
 }

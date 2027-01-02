@@ -1,7 +1,7 @@
 use super::*;
 use crate::FoundBy;
 use serde_json::json;
-use wcol_iceberg::{Bounds, ColumnType};
+use wcol_iceberg::{Bounds, ColumnType, Constant};
 
 fn column(id: i32, name: &str, column_type: ColumnType) -> Column {
     Column {
@@ -174,16 +174,19 @@ fn a_partitions_value_is_told_from_null_and_from_none() {
         read(&[&[action]], &[&table().columns[2]])
     };
     let file = &of(json!({"c3": "2026-01-02"})).unwrap()[0];
-    assert_eq!((&file.partitioned[..], file.ranges.len()), (&[3][..], 1));
+    assert_eq!(file.partitioned, [(3, Constant::Int(20_455))]);
+    assert_eq!(file.ranges, [(3, Bounds::Int(20_455, 20_455))]);
     for none in [Json::Null, json!("")] {
         let file = &of(json!({ "c3": none })).unwrap()[0];
-        assert_eq!((file.partitioned.len(), file.ranges.len()), (0, 0));
+        assert_eq!(file.partitioned, [(3, Constant::Null)]);
+        assert!(file.ranges.is_empty());
     }
     // Taken for NULL, a value its writer left out would be a wrong answer.
     for wrong in [
         json!({}),
         json!({"day": "2026-01-02"}),
         json!({"c3": 1}),
+        json!({"c3": "2026-02-30"}),
         Json::Null,
     ] {
         let read = of(wrong.clone());

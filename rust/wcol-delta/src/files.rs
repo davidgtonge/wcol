@@ -3,26 +3,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value as Json;
-use wcol_iceberg::{json_bytes, range_bytes, Column, Ranges, Room};
+use wcol_iceberg::{
+    constant_bytes, json_bytes, range_bytes, Column, Constant, Constants, Ranges, Room,
+};
 
 use crate::log::{lines, take, text, Action, Commit};
 use crate::path::within_table;
 use crate::table::Table;
-use crate::value::{between, only};
+use crate::value::{between, constant, only};
 use crate::vector::{identity, DeletionVector, Stored};
 use crate::{malformed, Error};
 
 /// A Parquet file of rows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DataFile {
     /// Within the table's folder.
     pub path: String,
     /// Of the columns asked for ([`Table::files`]), where it is known: what its writer said, then
     /// its partition.
     pub ranges: Ranges,
-    /// The columns, by id, whose one value in the file its partition holds, if not NULL: the file
-    /// itself lacks them, as most writers leave them out.
-    pub partitioned: Vec<i32>,
+    /// The value of each of the table's partition columns in all its rows, in place of any that the
+    /// file itself has: most writers leave them out.
+    pub partitioned: Constants,
     /// Which of its rows are deleted, if any are.
     pub deleted: Option<DeletionVector>,
 }
@@ -128,7 +130,7 @@ impl DataFile {
             None => 0,
         };
         let fixed = 4 * size_of::<Self>() + 4 * self.path.len() + 2 * deleted;
-        fixed as u64 + range_bytes(&self.ranges) + 32 * self.partitioned.capacity() as u64
+        fixed as u64 + range_bytes(&self.ranges) + 3 * constant_bytes(&self.partitioned)
     }
 }
 
@@ -185,25 +187,24 @@ impl Table {
     /// The file at `path` of `add`, an action's, with the ranges of `ranged`'s columns.
     fn data_file(&self, path: String, add: &Json, ranged: &[&Column]) -> Result<DataFile, Error> {
         let partition = &add["partitionValues"];
-        let mut partitioned = Vec::new();
+        let mut partitioned = Constants::with_capacity(self.partitions.len());
         let mut of_partition = Ranges::new();
         for &place in &self.partitions {
             let (column, name) = (&self.columns[place], &self.physical[place]);
             let value = match partition.get(name) {
-                // An empty text is NULL too, of any type.
-                Some(Json::Null) => continue,
-                Some(Json::String(value)) if value.is_empty() => continue,
-                Some(Json::String(value)) => value,
+                Some(Json::Null) => Constant::Null,
+                Some(Json::String(value)) => constant(column.column_type, value)
+                    .map_err(|why| why.within(format!("column {}", column.name)))?,
                 _ => {
                     let why = format!("a file without its partition's {}", column.name);
                     return Err(malformed(why));
                 }
             };
-            partitioned.push(column.id);
             if ranged.iter().any(|ranged| ranged.id == column.id) {
-                let bounds = only(column.column_type, value);
+                let bounds = only(column.column_type, &value);
                 of_partition.extend(bounds.map(|bounds| (column.id, bounds)));
             }
+            partitioned.push((column.id, value));
         }
         let mut ranges = self.said(add, ranged);
         ranges.append(&mut of_partition);

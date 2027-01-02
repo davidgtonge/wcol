@@ -27,7 +27,7 @@ use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scann
 use wcol_aggregate::combine::Route;
 use wcol_parquet::footer::PageRanges;
 
-const SCAN_WIRE_VERSION: u8 = 21;
+const SCAN_WIRE_VERSION: u8 = 22;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = Vec::new();
@@ -156,6 +156,15 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
             push_var(out, u64::from(row - next));
             next = row + 1;
         }
+        push_var(out, group.constants.len() as u64);
+        for (column, value) in group.constants.iter() {
+            push_var(out, u64::from(*column));
+            out.push(u8::from(value.is_some()));
+            if let Some(value) = value {
+                push_u32(out, value.len() as u32);
+                out.extend_from_slice(value);
+            }
+        }
     }
 }
 
@@ -194,6 +203,13 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
                     row.ok_or(Malformed::Invalid("a deleted row past 32 bits"))
                 })?
             },
+            constants: cur
+                .var_list(|cur| {
+                    let column = cur.var_u32()?;
+                    let value = cur.option("constant's flag", |cur| Ok(cur.bytes()?.into()))?;
+                    Ok((column, value))
+                })?
+                .into(),
         })
     })?;
     Ok(RowGroups { groups, scan })

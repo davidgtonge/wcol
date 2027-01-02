@@ -155,7 +155,13 @@ impl ScanInput {
 
 /// The bytes `groups` take in a decoded program.
 pub fn groups_bytes(groups: &[IngestGroup]) -> usize {
-    let group = |g: &IngestGroup| vec_bytes(&g.chunks) + vec_bytes(&g.deleted);
+    let group = |g: &IngestGroup| {
+        let constants = g.constants.iter().filter_map(|(_, value)| value.as_deref());
+        vec_bytes(&g.chunks)
+            + vec_bytes(&g.deleted)
+            + vec_bytes(&g.constants)
+            + constants.map(<[u8]>::len).sum::<usize>()
+    };
     vec_bytes(groups) + groups.iter().map(group).sum::<usize>()
 }
 

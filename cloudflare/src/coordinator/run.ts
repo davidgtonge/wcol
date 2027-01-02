@@ -13,7 +13,7 @@ import {
 } from "../../../src/runtime/coordinator/run-graph.ts";
 import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import { r2Bucket, readSources } from "../node/program.ts";
-import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
 import { FOOTER_READS, graphOf, planNext, type Prepared, writtenFooter } from "./plan.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
@@ -25,7 +25,7 @@ import type { GraphJobContext, LiveAttempt } from "./context.ts";
 import { type GraphJobRecord, jobBucket, type ModelTrainingSummary, taskSources } from "./record.ts";
 import type { ModelArtifact } from "./publish.ts";
 import { liveGraph } from "./live.ts";
-import { takesEdges } from "../../../src/runtime/execution-graph.ts";
+import { attemptKey, takesEdges } from "../../../src/runtime/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
 import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
@@ -53,7 +53,8 @@ function registerLive(ctx: GraphJobContext, jobId: string, attempt: number, prep
     coordinatorColo: null,
     sourceBytes: prepared.descriptor.sources.reduce((sum, source) => sum + source.size, 0),
   };
-  // One coordinator per job, so this holds that job's latest attempt only.
+  // One job at a time, so this holds the last one's latest attempt only.
+  ctx.live.clear();
   ctx.live.set(jobId, entry);
   void coloOnce().then((colo) => {
     entry.coordinatorColo = colo;

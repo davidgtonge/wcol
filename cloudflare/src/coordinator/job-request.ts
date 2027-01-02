@@ -9,7 +9,7 @@ import type { JobSource } from "../../../src/runtime/coordinator/plan-dispatch.t
 import { containerPlanKnobs, parseReducerRequest, type ReducerRequest } from "./reducer-choice.ts";
 import type { GraphJobEnv } from "./env.ts";
 import { parseJsonObject } from "../http.ts";
-import { wholeSetting } from "./settings.ts";
+import { wholeSetting } from "../setting.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 export type JobRequest = {

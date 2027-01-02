@@ -129,6 +129,25 @@ after(() => {
   fs.rmSync(spillRoot, { recursive: true, force: true });
 });
 
+describe("a reducer's object that is still starting", () => {
+  it("is sent no edge, which a dropped connection would lose", { timeout: 20_000 }, async () => {
+    // As on Cloudflare: a call that drops on its way to such an object is sent again by the
+    // runtime, unless it carries a stream.
+    const started = new Set<string>();
+    const before: ClusterOptions["before"] = async ({ name, method }) => {
+      if (method === "reach") {
+        await sleep(50);
+        started.add(name);
+      }
+      if (method === "acceptEdge" && !started.has(name)) throw new Error("Network connection lost.");
+    };
+    const jobs = cluster(jobBucket(source), { before });
+    const { body } = await jobs.submit(jobBody("starting", "node"));
+    assert.deepEqual(rowsOf(body), expectedRows());
+    assert.equal((await jobs.status("starting")).executionAttempt, 1);
+  });
+});
+
 describe("heartbeat timing", () => {
   it("sends at most one beat per interval, the first an interval after the task starts", () => {
     let now = 0;
@@ -193,7 +212,7 @@ describe("attempt liveness", () => {
   it("runs a hash job again at once when a prepared reducer's object loses its session unseen", { timeout: 60_000 }, async () => {
     const jobId = "lost-reducer";
     // Slots 0 and 1 scan, 2 and 3 reduce: the scans' edges reach an instance nobody prepared.
-    const jobs = cluster(jobBucket(source), { replaced: (name) => name === graphSlotObjectName(jobId, 1, 3) });
+    const jobs = cluster(jobBucket(source), { replaced: (name) => name === graphSlotObjectName(jobId, 1, 3, undefined) });
     const answer = await jobs.submit(jobBody(jobId, "node"));
     assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
     assert.deepEqual(rowsOf(answer.body), expectedRows());

@@ -5,13 +5,11 @@ import {
   chooseReducers,
   CONTAINER_REDUCERS,
   containerPlanKnobs,
-  NODE_REDUCER_MEMORY_BYTES,
   parseReducerRequest,
 } from "../cloudflare/src/coordinator/reducer-choice.ts";
 import { containerGroupBytes } from "../cloudflare/src/node/containers.ts";
 
 const MIB = 1024 * 1024;
-const GIB = 1024 * MIB;
 const auto = { runtime: "auto", instance: "basic" } as const;
 
 describe("reducer choice", () => {
@@ -23,22 +21,18 @@ describe("reducer choice", () => {
     });
   });
 
-  it("keeps groups that fit node reducers on Durable Objects", () => {
-    assert.equal(chooseReducers(auto, 0).runtime, "node");
-    assert.equal(chooseReducers(auto, 100 * MIB).runtime, "node");
-    assert.equal(chooseReducers(auto, NODE_REDUCER_MEMORY_BYTES).runtime, "node");
+  it("starts containers for hash reducers, and nothing for a job without them", () => {
+    assert.equal(chooseReducers(auto, { hashed: false, containers: true }).runtime, "node");
+    assert.deepEqual(chooseReducers(auto, { hashed: true, containers: true }), { runtime: "container", instance: "basic", reason: "the plan has hash reducers" });
   });
 
-  it("moves groups node reducers would spill into containers", () => {
-    // Q32 on full hits: about 100M groups.
-    const choice = chooseReducers(auto, 100_000_000 * 128);
-    assert.equal(choice.runtime, "container");
-    assert.match(choice.reason, /exceeds the 2\.0 GiB node reducers hold/);
+  it("keeps hash reducers on Durable Objects where the deployment has no containers", () => {
+    assert.deepEqual(chooseReducers(auto, { hashed: true, containers: false }), { runtime: "node", reason: "this deployment has no containers" });
   });
 
-  it("honours an explicit runtime whatever the estimate", () => {
-    assert.equal(chooseReducers({ runtime: "node", instance: "basic" }, 40 * GIB).runtime, "node");
-    assert.equal(chooseReducers({ runtime: "container", instance: "basic" }, 0).runtime, "container");
+  it("honours an explicit runtime whatever the plan", () => {
+    assert.equal(chooseReducers({ runtime: "node", instance: "basic" }, { hashed: true, containers: true }).runtime, "node");
+    assert.equal(chooseReducers({ runtime: "container", instance: "basic" }, { hashed: false, containers: true }).runtime, "container");
   });
 
   it("plans container reducers with the instance's budget and the measured count", () => {

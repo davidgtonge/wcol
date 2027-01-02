@@ -61,7 +61,7 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 ```
 
 ```json
-{"jobId":"totals","kind":"parquet","state":"accepted"}
+{"jobId":"shared_totals","kind":"parquet","state":"accepted"}
 ```
 
 The job goes on after the request returns. Ask until it is done:
@@ -90,7 +90,7 @@ npx wrangler r2 object get my-bucket/exports/totals/_manifest.json --pipe --remo
   "layout": "partitioned",
   "parts": [
     {
-      "objectKey": "_jobs/totals/1200000000000000/1/part.parquet",
+      "objectKey": "_jobs/shared_totals/1200000000000000/1/part.parquet",
       "bytes": 9323
     }
   ]
@@ -99,7 +99,7 @@ npx wrangler r2 object get my-bucket/exports/totals/_manifest.json --pipe --remo
 
 WCOL writes the manifest last, when every file is complete. So if the manifest is there, the result is whole. If the job failed, there is no manifest.
 
-- The files themselves are under `_jobs/`, in a folder named after the job. If you set a rule in R2 that deletes old files, keep `_jobs/` out of it, or copy the files first.
+- The files themselves are under `_jobs/`, in a folder named after the id in the answer. If you set a rule in R2 that deletes old files, keep `_jobs/` out of it, or copy the files first.
 - Use a new `prefix` for each result. A job whose `prefix` already has a manifest fails with `bad_input`, and changes nothing.
 
 ### Query the result
@@ -152,7 +152,7 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 ```
 
 ```json
-{"jobId":"sorted","kind":"parquet","state":"accepted"}
+{"jobId":"shared_sorted","kind":"parquet","state":"accepted"}
 ```
 
 ```sh
@@ -162,8 +162,8 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/sorted/0200000000000000/1/part.parquet","bytes":25520535}
-{"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22718567}
+{"objectKey":"_jobs/shared_sorted/0200000000000000/1/part.parquet","bytes":25520535}
+{"objectKey":"_jobs/shared_sorted/0300000000000000/1/part.parquet","bytes":22718567}
 ```
 
 ### Join small files
@@ -182,7 +182,7 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 ```
 
 ```json
-{"jobId":"joined","kind":"parquet","state":"accepted"}
+{"jobId":"shared_joined","kind":"parquet","state":"accepted"}
 ```
 
 ```sh
@@ -192,7 +192,7 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/joined/0000000000000000/1/part.parquet","bytes":48239006}
+{"objectKey":"_jobs/shared_joined/0000000000000000/1/part.parquet","bytes":48239006}
 ```
 
 ## A folder for each value
@@ -211,7 +211,7 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 ```
 
 ```json
-{"jobId":"split","kind":"parquet","state":"accepted"}
+{"jobId":"shared_split","kind":"parquet","state":"accepted"}
 ```
 
 ```sh
@@ -221,9 +221,9 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/split/0000000000000000/1/RegionID=229/part-0.parquet","rows":235008}
-{"objectKey":"_jobs/split/0000000000000000/1/RegionID=2/part-1.parquet","rows":89540}
-{"objectKey":"_jobs/split/0000000000000000/1/RegionID=1/part-2.parquet","rows":21015}
+{"objectKey":"_jobs/shared_split/0000000000000000/1/RegionID=229/part-0.parquet","rows":235008}
+{"objectKey":"_jobs/shared_split/0000000000000000/1/RegionID=2/part-1.parquet","rows":89540}
+{"objectKey":"_jobs/shared_split/0000000000000000/1/RegionID=1/part-2.parquet","rows":21015}
 ```
 
 - The column is in the name and no longer in the file. WCOL does not read it back from the name. To keep it, select it twice: `SELECT RegionID AS region, RegionID, …`, and partition by `region`.

@@ -17,6 +17,9 @@
 //! - `GET /progress`: the reducer's passes so far that made progress, moving data or serving
 //!   spill ([`Events::passes`]); the host beats for the reducer while it rises.
 //! - `POST /stop`: exit now; the container stops with the process.
+//! - `POST /restart`: run this program again in place of this process, for the container's next
+//!   reducer. Never answered: the process that took the request is gone, and the new one's
+//!   `/status` is `idle`.
 //! - `GET /health`: liveness.
 
 #![forbid(unsafe_code)]
@@ -26,11 +29,13 @@ mod protocol;
 
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use protocol::{
     failure_code, route, status_line, take_port, PortState, Refused, Report, Route, StartError,
@@ -66,6 +71,9 @@ const CONNECTIONS: Connections = Connections {
     reply: None,
     left: u64::MAX,
 };
+
+/// Less than the object waits for a replaced process (`RESTART_TIMEOUT_MS` in `kept-container.ts`).
+const BIND_WAIT: Duration = Duration::from_secs(1);
 
 /// The reducer's task, alone in the process: the index the executor knows it by.
 const TASK: usize = 0;
@@ -165,10 +173,23 @@ impl State {
 fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let state = Arc::new(State::new());
-    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).expect("bind reducer port");
+    let listener = bind(&format!("0.0.0.0:{port}")).expect("bind reducer port");
     wcol_http::serve(&listener, CONNECTIONS, move |request| {
         handle(&state, request)
     });
+}
+
+/// Listen on `address`, which the process this one replaced (`restart`) may hold a moment longer.
+fn bind(address: &str) -> io::Result<TcpListener> {
+    let deadline = Instant::now() + BIND_WAIT;
+    loop {
+        match TcpListener::bind(address) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            bound => return bound,
+        }
+    }
 }
 
 fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {
@@ -186,11 +207,22 @@ fn answer(state: &Arc<State>, route: Route, body: &mut dyn Read) -> Result<Reply
             text(200, &passes.to_string())
         }
         Route::Stop => std::process::exit(0),
+        Route::Restart => text(500, &format!("not restarted: {}", restart())),
         Route::Start { inputs } => start(state, inputs, body)?,
         Route::Output => output(state)?,
         Route::Input(port) => claim(state, port)?.input(state, body),
         Route::Absent(port) => claim(state, port)?.absent(),
     })
+}
+
+/// Run this program again in place of this process, whatever its reducer is doing: its memory,
+/// threads, connections and spill (files with no names) go, and the process id, which the
+/// container ends with, stays. Returns only why it could not.
+fn restart() -> io::Error {
+    match std::env::current_exe() {
+        Ok(program) => Command::new(program).exec(),
+        Err(error) => error,
+    }
 }
 
 fn start(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<Reply, Refused> {

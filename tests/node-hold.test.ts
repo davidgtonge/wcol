@@ -28,6 +28,8 @@ async function nodeOverTable() {
     onDeleteAll: async (): Promise<void> => undefined,
     reads: 0,
     alarm: null as number | null,
+    /** Why the object's instance was ended, if it was. */
+    destroyed: deferred<string>(),
   };
   const put = bucket.put.bind(bucket);
   bucket.put = async (...args: Parameters<typeof put>) => {
@@ -61,7 +63,7 @@ async function nodeOverTable() {
     },
     sql: { exec: () => [] },
   };
-  const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, { OUTPUT: bucket } as never);
+  const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined, abort: io.destroyed.resolve } as unknown as DurableObjectState, { OUTPUT: bucket } as never);
   const footer = await readParquetFooter(async (offset, length) => file.slice(offset, offset + length), file.byteLength);
   const plan = (request: object) =>
     planJob(coordinator, {
@@ -305,6 +307,40 @@ describe("a node's Wasm", () => {
   });
 });
 
+describe("a node of the shared objects", () => {
+  it("is taken by a later job from what is left of the one before, whose failure it does not tell", async () => {
+    const held = await nodeOverTable();
+    const [reading, go] = [deferred(), deferred()];
+    during(held.io, "onRead", async () => {
+      reading.resolve();
+      await go.promise;
+    });
+    const first = held.node.runParquetShardTask(shard(held)).then(() => "ran", String);
+    await reading.promise;
+    const next = { ...shard(held), jobId: "next", objectKey: "out/next.parquet" };
+    await held.node.runParquetShardTask(next);
+    go.resolve();
+    assert.match(await first, /node execution released: a later job came/);
+    assert.deepEqual([...held.bucket.objects.keys()].filter((key) => key.startsWith("out/")), ["out/next.parquet"]);
+    assert.equal(await held.node.abortAttempt({ jobId: "next", executionAttempt: 1 }), undefined);
+  });
+
+  it("is not destroyed for an aborted attempt while a later job has it", async () => {
+    const held = await nodeOverTable();
+    let destroyed = false;
+    void held.io.destroyed.promise.then(() => (destroyed = true));
+    await held.node.abortAttempt({ ...attempt, error: "superseded" });
+    const go = deferred();
+    during(held.io, "onRead", () => go.promise);
+    const next = held.node.runParquetShardTask({ ...shard(held), jobId: "next", objectKey: "out/next.parquet" });
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assert.equal(destroyed, false);
+    go.resolve();
+    await next;
+    assert.ok(held.bucket.objects.has("out/next.parquet"));
+  });
+});
+
 describe("a node whose storage is purged", () => {
   it("is released: the task that held it stops, and the claim that waited for it is let in", async () => {
     const held = await nodeOverTable();
@@ -316,8 +352,8 @@ describe("a node whose storage is purged", () => {
     });
     const first = held.node.runParquetShardTask(shard(held)).then(() => "ran", String);
     await reading.promise;
-    // Another job's task waits for the node.
-    const next = held.node.runParquetShardTask({ ...shard(held), jobId: "next", objectKey: "out/next.parquet" });
+    // The attempt's next task waits for the node.
+    const next = held.node.runParquetShardTask({ ...shard(held), objectKey: "out/next.parquet" });
     // Its first read waits until the purge's own writes have landed.
     const armed: boolean[] = [];
     during(held.io, "onRead", async () => {
@@ -331,5 +367,13 @@ describe("a node whose storage is purged", () => {
     assert.equal(waited, "ran");
     assert.deepEqual(armed, [true], "the task let in runs under its own lease alarm");
     assert.deepEqual([...held.bucket.objects.keys()].filter((key) => key.startsWith("out/")), ["out/next.parquet"]);
+  });
+});
+
+describe("an aborted node", () => {
+  it("answers the abort, and is then destroyed with the calls still open on it", async () => {
+    const held = await nodeOverTable();
+    assert.equal(await held.node.abortAttempt({ ...attempt, error: "superseded" }), undefined);
+    assert.equal(await held.io.destroyed.promise, "attempt 1 of job was aborted");
   });
 });

@@ -6,17 +6,17 @@ WCOL runs a SQL query over Parquet in R2 as a graph of tasks spread over Durable
 
 | Piece | Where | Does |
 |---|---|---|
-| Front Worker | `cloudflare/src/worker.ts` | Serves the console, checks the API token, and routes `/jobs` to the job's coordinator |
-| Coordinator | `WcolCoordinator` DO, one per job, coordinator Wasm | Reads the source footers, plans the job, runs the graph, finalizes the result and publishes it |
-| Nodes | `WcolNode` DOs, node Wasm | Run scan and reducer tasks. Each object is named by job, attempt and slot (`graph:{job}:a{attempt}:s{slot}`), so every attempt gets fresh objects |
-| Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill, for large group state |
+| Front Worker | `cloudflare/src/worker.ts` | Serves the console, checks the API token, and routes `/jobs` to the shared coordinator, or to a job's own (`job-objects.ts`) |
+| Coordinator | `WcolCoordinator` DO, one job at a time, coordinator Wasm | Reads the source footers, plans the job, runs the graph, finalizes the result and publishes it |
+| Nodes | `WcolNode` DOs, node Wasm | Run scan and reducer tasks. Each job attempt has objects of its own, named `graph:{job}:a{attempt}:s{slot}` |
+| Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill. The coordinator uses them whenever the plan has hash reducers, unless the request says otherwise |
 | R2 | one bucket, bound as `OUTPUT` | Source Parquet, spill runs, async results, Parquet output and manifests |
 
 The node Wasm has no planner, so it stays small. The coordinator Wasm runs every kind of task too: a job of one scan runs there, and the browser downloads no other module. Its planner is compiled for size, as it runs once a query, and in both modules so is the parser of regular expressions, as a scan runs it once. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,960,000 bytes or 750,000 gzipped, or exports a planner symbol.
 
 ## A query, end to end
 
-1. `POST /jobs` reaches the coordinator for that job. A client `idempotencyKey` names the job, so a retried request reaches the same coordinator.
+1. `POST /jobs` reaches the shared coordinator, which takes one job at a time. While it has one, it answers that another is to run apart, notes that job's id, and the front Worker sends it to a coordinator of its own. The shared coordinator alone decides, so a job never runs in both. A client `idempotencyKey` names the job, so a retried request finds the same one. A job on the shared objects has `shared_` before its id, and the id alone names every object of a job (`job-id.ts`).
 2. The coordinator Wasm validates the body and lists its sources. The host reads each source's Parquet footer from R2 and pins its etag. A source that changes during the job fails it.
 3. `wcol-plan` parses the SQL and builds a logical plan, then a physical plan: which columns each scan reads, which row groups each statistics check can skip, the requests that fetch them, and the shape that runs after the scans. Every task carries a compiled task program.
 4. The plan is a footer answer, or scans and one of six shapes (`Shape`) after them. The graph is built by matching on it:
@@ -47,7 +47,11 @@ Every failure has a class, set where it starts and carried beside its message: R
 
 ## Idle cost
 
-Nothing runs between jobs. The coordinator clears its alarm when a job ends, nodes clear theirs once their work is done, and all of them hibernate. A hibernated Durable Object becomes active again in under 200 ms, so WCOL does not keep objects warm. Containers are destroyed as soon as their output has been read.
+Nothing runs between jobs. The coordinator clears its alarm when a job ends, nodes clear theirs once their work is done, and all of them hibernate. A hibernated Durable Object becomes active again in under 200 ms, so WCOL does not keep objects warm: it gives the next job the same ones, and leaves hibernation to Cloudflare.
+
+A container of the shared objects is kept for the next job (`node/kept-container.ts`). Once its output has been read, its process replaces itself (`POST /restart`), so no memory, spill or late request of one reducer reaches the next. An alarm stops it after `WCOL_CONTAINER_IDLE_SECONDS`. What the object must know of its container is in its storage, so it may hibernate meanwhile. The container of a job with its own objects is destroyed with its reducer.
+
+Nodes and container objects are named `shared:{deploy}:a{attempt}:s{slot}` for jobs on the shared objects. Each serves one job at a time, so a later job that comes to one ends what is left there of the one before. A node whose attempt was aborted is destroyed, unless a later job has come to it by then.
 
 ## Code layout
 

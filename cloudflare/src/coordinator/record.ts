@@ -334,7 +334,22 @@ function aroundCause(step: NextStep): readonly [before: string, after: string] {
 }
 
 export const jobKey = (jobId: string) => `graph-job:${jobId}`;
+/** Names the job this coordinator last took on: it runs one at a time. */
+export const LAST_JOB_KEY = "graph-job-last";
+/** Marks a job the shared coordinator sent to objects of its own, where a repeat of it finds it. */
+export const apartKey = (jobId: string) => `graph-job-apart:${jobId}`;
 export const idempotencyKey = (key: string) => `graph-job-idempotency:${key}`;
+/** What an idempotency key holds: the job it started, and the request that started it. */
+export type IdempotencyRow = { jobId: string; fingerprint: string };
+
+/** Storage boundary: a key's row, or undefined where the key is free. */
+export function readIdempotencyRow(value: unknown): IdempotencyRow | undefined {
+  if (value == null) return undefined;
+  const { jobId, fingerprint } = value as Partial<IdempotencyRow>;
+  if (typeof jobId !== "string" || typeof fingerprint !== "string") throw new WcolError("bug", "idempotency row is invalid");
+  return { jobId, fingerprint };
+}
+
 /** Content-addressed by the graph's digest: a second submission never overwrites the first's graph. */
 export const graphObjectKey = (jobId: string, digest: string) => `_jobs/${jobId}/graph-${digest}.bin`;
 export const descriptorKey = (jobId: string, digest: string) => `_jobs/${jobId}/descriptor-${digest}.json`;

@@ -7,6 +7,7 @@ import { WcolCoordinator } from "../cloudflare/src/coordinator/coordinator.ts";
 import { jobLimits, parseJobRequest } from "../cloudflare/src/coordinator/job-request.ts";
 import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
 import { jobKey, type GraphJobRecord } from "../cloudflare/src/coordinator/record.ts";
+import { RUN_APART } from "../cloudflare/src/job-objects.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { submitGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { createCoordinatorWasm, installCoordinatorWasm, objectWasm } from "../cloudflare/src/wasm.ts";
@@ -99,9 +100,7 @@ function memoryContext(wasm = objectWasm(createCoordinatorWasm), afterTransactio
     },
     async deleteAlarm() {},
     waitUntil() {},
-    async list() {
-      return new Map(rows);
-    },
+    admitting: new Set(),
     work: new Map(),
     live: new Map(),
     storing: new Map(),
@@ -153,9 +152,6 @@ function coordinator(
     ...store,
     async transaction<T>(run: (txn: typeof store) => Promise<T>) {
       return run(store);
-    },
-    async list() {
-      return new Map(rows);
     },
     async getAlarm() {
       return null;
@@ -383,6 +379,16 @@ describe("job submission", () => {
     const text = await response.text();
     assert.equal(response.status, 409, text);
     assert.deepEqual(JSON.parse(text), { error: "idempotency key was used with a different request", errorClass: "bad_input" });
+  });
+
+  it("sends a job that comes while another is admitted to run apart, and its repeats, and takes the next", async () => {
+    const jobs = coordinator({});
+    const status = async (jobId: string) => (await jobs.fetch(countJob(jobId))).status;
+    const [first, second] = await Promise.all([status("first"), status("second")]);
+    assert.deepEqual([first, second], [200, RUN_APART]);
+    // It may have run apart by now: here it would run twice.
+    assert.equal(await status("second"), RUN_APART);
+    assert.equal(await status("third"), 200);
   });
 
   it("answers a job it does not hold with 404", async () => {

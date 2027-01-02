@@ -351,3 +351,15 @@ fn port_states_round_trip_through_the_atomic() {
         assert_eq!(stat.get(), state);
     }
 }
+
+#[test]
+fn a_port_the_replaced_process_still_holds_is_waited_for() {
+    let held = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = held.local_addr().expect("its address").to_string();
+    let before = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        drop(held);
+    });
+    bind(&address).expect("the port, once it is let go");
+    before.join().expect("the holder ends");
+}

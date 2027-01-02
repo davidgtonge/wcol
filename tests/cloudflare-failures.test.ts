@@ -42,7 +42,7 @@ describe("a permanent failure on a node", { skip: !wasmBuilt && "build the Wasm 
   /** `sql`'s Parquet export of a fixture, once it has settled. */
   const exported = async (jobId: string, fixture: string, sql: string): Promise<JobRecord> => {
     const output = { format: "parquet", bucket: "output", prefix: `${jobId}/` };
-    const body = { jobId, sources: { t: { key: `${base}/${fixture}` } }, sql, output, hashReducers: 2, minBytesPerNode: 1 };
+    const body = { jobId, sources: { t: { key: `${base}/${fixture}` } }, sql, output, hashReducers: 2, reducers: "node", minBytesPerNode: 1 };
     const posted = await mf.dispatchFetch("http://wcol.test/jobs", { method: "POST", body: JSON.stringify(body) });
     assert.equal(posted.status, 202, await posted.clone().text());
     const job = async (id: string) => (await (await mf.dispatchFetch(`http://wcol.test/jobs/${id}`)).json()) as JobRecord;

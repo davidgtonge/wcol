@@ -8,6 +8,7 @@ import type { StageTimeline } from "../../../src/runtime/coordinator/stage-timel
 import type { WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 import type { GraphJobEnv } from "./env.ts";
 import type { LiveGraph, TaskFacts } from "./live.ts";
+import type { JobRequest } from "./job-request.ts";
 import type { JobSettings } from "./settings.ts";
 
 /** Durable Object values stay small. Payloads move on the WCS stream, not in storage. */
@@ -71,11 +72,12 @@ export type GraphJobContext = {
   getAlarm(): Promise<number | null>;
   deleteAlarm(): Promise<void>;
   waitUntil(promise: Promise<unknown>): void;
-  list(prefix: string): Promise<Map<string, unknown>>;
   /** Scan work queues for this job's attempts (in memory on the coordinator). */
   work: WorkQueues;
-  /** Each job's latest attempt, for the console's live view (in memory on the coordinator). */
+  /** The last job's latest attempt, for the console's live view (in memory on the coordinator). */
   live: Map<string, LiveAttempt>;
+  /** The requests being admitted, each of which may become this coordinator's job (in memory on the coordinator). */
+  admitting: Set<JobRequest>;
   /** JSON answers being stored after their request was answered, by key (in memory on the coordinator). */
   storing: Map<string, Promise<unknown>>;
   /** When each running attempt last heard from a task (in memory on the coordinator). */

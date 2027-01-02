@@ -67,7 +67,7 @@ const job = (jobId: string, sql: string, extra: Record<string, unknown> = {}) =>
 });
 
 /** A small `targetGroupBytes` asks for several join tasks, and reducers after them. */
-const SPREAD = { targetGroupBytes: 16_384 };
+const SPREAD = { targetGroupBytes: 16_384, reducers: "node" };
 
 const QUERIES: Record<string, string> = {
   inner: "SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer = c.id WHERE o.amount > 90",
@@ -193,10 +193,10 @@ describe("joins of two tables on the coordinator", () => {
     assert.equal((await jobs.status("join-retry")).executionAttempt, 2);
   });
 
-  it("sends a join's rows to container reducers", { timeout: 60_000, skip: !fs.existsSync(reducerBin) && "build wcol-reducer-server first" }, async (t) => {
+  it("sends a join's rows to container reducers, which a job has where it asks for none", { timeout: 60_000, skip: !fs.existsSync(reducerBin) && "build wcol-reducer-server first" }, async (t) => {
     const containers = nativeContainers(dir);
     t.after(() => containers.stop());
-    const answer = await inProcessCluster(bucketOf(), { containers }).submit(job("join-container", QUERIES.grouped!, { ...SPREAD, hashReducers: 2, reducers: "container" }));
+    const answer = await inProcessCluster(bucketOf(), { containers }).submit(job("join-container", QUERIES.grouped!, { ...SPREAD, hashReducers: 2, reducers: "auto" }));
     assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
     assert.deepEqual(sorted(answer.body.rows as unknown[][]), await duckRows(QUERIES.grouped!, inputs()));
   });

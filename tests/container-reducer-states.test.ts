@@ -18,10 +18,12 @@ type Run = { readonly calls: string[]; finish(): void };
  * A container reducer object over a scripted container and an alarm. `hold` may keep a request
  * of the reducer, or the container's destruction, waiting; `reached` settles when one waits.
  */
-function containerReducer() {
+function containerReducer(idleSeconds?: string) {
   const runs: Run[] = [];
   const io = {
     alarm: null as number | null,
+    /** Whether the reducer's process replaces itself when asked. */
+    restarts: true,
     hold: (_what: string): Promise<void> | undefined => undefined,
     onSetAlarm: async (): Promise<void> => undefined,
   };
@@ -32,10 +34,8 @@ function containerReducer() {
     start() {
       container.running = true;
       const calls: string[] = [];
-      const body = new ReadableStream<Uint8Array>({ start: (controller) => void (output = controller) });
-      const mine = output;
-      runs.push({ calls, finish: () => mine?.close() });
-      current = { calls, body };
+      runs.push({ calls, finish: () => output?.close() });
+      current = { calls, body: undefined, started: false };
     },
     async destroy() {
       await io.hold("destroy");
@@ -51,14 +51,27 @@ function containerReducer() {
         run.calls.push(`${init?.method ?? "GET"} ${path}`);
         await io.hold(path);
         if (!container.running) throw new Error("the container stopped");
+        if (path === "/restart") {
+          // The process that takes it is gone: the new one answers the next request.
+          if (io.restarts) run.started = false;
+          throw new Error("connection closed");
+        }
+        if (path === "/start") {
+          run.started = true;
+          run.body = new ReadableStream<Uint8Array>({ start: (controller) => void (output = controller) });
+        }
+        if (path === "/status" && !run.started) return new Response("idle");
         if (path === "/output") return new Response(run.body);
         if (init?.body instanceof ReadableStream) await new Response(init.body).arrayBuffer();
         return new Response(path === "/progress" ? "0" : "ok");
       },
     }),
   };
-  let current: { calls: string[]; body: ReadableStream<Uint8Array> } | undefined;
+  let current: { calls: string[]; body: ReadableStream<Uint8Array> | undefined; started: boolean } | undefined;
+  const rows = new Map<string, unknown>();
   const storage = {
+    get: async (key: string) => rows.get(key),
+    put: async (key: string, value: unknown) => void rows.set(key, value),
     async setAlarm(at: number) {
       await io.onSetAlarm();
       io.alarm = at;
@@ -68,12 +81,13 @@ function containerReducer() {
     },
   };
   const state = { container, storage, waitUntil: () => undefined };
-  const reducer = new WcolReducer(state as unknown as DurableObjectState, {} as never);
-  return { reducer, container, runs, io };
+  /** An instance of the object: another one finds its storage and its container. */
+  const instance = () => new WcolReducer(state as unknown as DurableObjectState, { WCOL_CONTAINER_IDLE_SECONDS: idleSeconds } as never);
+  return { reducer: instance(), instance, container, runs, io };
 }
 
-const prepare = (step: number | undefined) => ({
-  ...attempt,
+const prepare = (step: number | undefined, of = attempt) => ({
+  ...of,
   step,
   deployId: "",
   heartbeatMs: 60_000,
@@ -337,5 +351,96 @@ describe("a container reducer's deadline alarm", () => {
     container.running = true;
     await reducer.alarm();
     assert.equal(container.running, false);
+  });
+});
+
+/** Run `jobId`'s one reducer on `reducer` to its end, and let what follows it settle. */
+async function runJob(reducer: WcolReducer, run: () => Run | undefined, jobId: string, executionAttempt = 1): Promise<void> {
+  const { body } = await reducer.prepareTask(prepare(undefined, { jobId, executionAttempt }));
+  run()?.finish();
+  await new Response(body).arrayBuffer();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+}
+
+describe("a container of the shared objects", () => {
+  const latest = (runs: Run[]) => () => runs.at(-1);
+
+  it("is kept for the next job's reducer, in a process of its own, until it has been idle for its time", async () => {
+    const { reducer, container, runs, io } = containerReducer();
+    await runJob(reducer, latest(runs), "shared_a");
+    const idleFor = (io.alarm ?? 0) - Date.now();
+    assert.ok(container.running && idleFor > 299_000 && idleFor <= 300_000, `${idleFor} ms`);
+    await runJob(reducer, latest(runs), "shared_b");
+    assert.equal(runs.length, 1, "one container ran both");
+    const turns = runs[0]?.calls.filter((call) => /start/.test(call));
+    assert.deepEqual(turns, ["POST /start", "POST /restart", "POST /start", "POST /restart"]);
+    await reducer.alarm();
+    assert.equal(container.running, false);
+  });
+
+  it("is found by the next instance of its object, and stopped by its alarm", async () => {
+    const { reducer, instance, container, runs } = containerReducer();
+    await runJob(reducer, latest(runs), "shared_a");
+    await runJob(instance(), latest(runs), "shared_b");
+    assert.equal(runs.length, 1);
+    await instance().alarm();
+    assert.equal(container.running, false);
+  });
+
+  it("is not stopped by the alarm of its idle time once a reducer has it", async () => {
+    const { reducer, container, runs, io } = containerReducer();
+    await runJob(reducer, latest(runs), "shared_a");
+    const [reached, start] = [deferred(), deferred()];
+    io.hold = (what) => {
+      if (what !== "/status") return undefined;
+      reached.resolve();
+      return start.promise;
+    };
+    const preparing = reducer.prepareTask(prepare(undefined, { jobId: "shared_b", executionAttempt: 1 }));
+    await reached.promise;
+    await reducer.alarm();
+    start.resolve();
+    await preparing;
+    assert.deepEqual([container.running, runs.length], [true, 1]);
+  });
+
+  it("is stopped with its reducer where the deployment keeps none, for a job with objects of its own, and for a retry", async () => {
+    for (const [idle, jobId, executionAttempt] of [["0", "shared_a", 1], ["300", "own", 1], ["300", "shared_a", 2]] as const) {
+      const { reducer, container, runs, io } = containerReducer(idle);
+      await runJob(reducer, latest(runs), jobId, executionAttempt);
+      assert.deepEqual([container.running, io.alarm, asked(runs[0], "/restart")], [false, null, []], `${jobId}, attempt ${executionAttempt}`);
+    }
+  });
+
+  it("is stopped when its process does not replace itself, and the next job has a fresh one", { timeout: 20_000 }, async () => {
+    const { reducer, container, runs, io } = containerReducer();
+    io.restarts = false;
+    await runJob(reducer, latest(runs), "shared_a");
+    await runJob(reducer, latest(runs), "shared_b");
+    assert.equal(runs.length, 2);
+    for (let waited = 0; container.running && waited < 10_000; waited += 20) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(container.running, false);
+  });
+
+  it("is a later job's alone: calls of the one before fail, and its abort stops nothing", async () => {
+    const { reducer, container, runs } = containerReducer();
+    const [a, b] = [{ jobId: "shared_a", executionAttempt: 1 }, { jobId: "shared_b", executionAttempt: 1 }];
+    const { body } = await reducer.prepareTask(prepare(undefined, a));
+    const cut = new Response(body).arrayBuffer().then(() => "read", String);
+    await reducer.prepareTask(prepare(undefined, b));
+    await assert.rejects(reducer.acceptEdge({ ...edge(undefined, 0), ...a }), /has ended on this container reducer/);
+    assert.equal(await reducer.abortAttempt({ ...a, error: "late" }), undefined);
+    await reducer.acceptEdge({ ...edge(undefined, 0), ...b });
+    assert.deepEqual([container.running, runs.length], [true, 1]);
+    void cut;
+    await reducer.abortAttempt(b);
+  });
+
+  it("gives nothing to an attempt that was aborted before it came", async () => {
+    const { reducer, runs } = containerReducer();
+    await runJob(reducer, latest(runs), "shared_a");
+    const b = { jobId: "shared_b", executionAttempt: 1 };
+    await reducer.abortAttempt(b);
+    await assert.rejects(reducer.prepareTask(prepare(undefined, b)), /has ended on this container reducer/);
   });
 });

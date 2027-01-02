@@ -80,6 +80,9 @@ export type {
  */
 const NODE_CLAIM_WAIT_MS = 120 * 1000;
 
+/** How long an aborted node has for its answer and its error records before it is destroyed. */
+const ABORTED_NODE_MS = 2_000;
+
 /** Graph task execution on a node Durable Object. */
 export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNode {
   /** Who holds the node. Every change of it goes through `claim` and `releaseOwned`. */
@@ -90,15 +93,15 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
    */
   private residentKMeans: ResidentKMeansSession | null = null;
   /**
-   * The attempt this node was told to abort, whose late RPCs fail at once. One at most: the object
-   * is named by the attempt it serves (`graphSlotObjectName`).
+   * The attempt this node was last told to abort, whose late RPCs fail at once. One at most: the
+   * object serves one attempt at a time (`graphSlotObjectName`).
    */
   private aborted: JobAttempt | null = null;
   /**
-   * The first failure of this object's attempt, for the abort that follows it. It outlives the
-   * execution that failed: the abort arrives after that execution released the node.
+   * The first failure here of the last attempt to have one, for the abort that follows it. It
+   * outlives the execution that failed: the abort arrives after that execution released the node.
    */
-  private failure: ErrorReceipt | undefined;
+  private failure: { readonly of: JobAttempt; readonly receipt: ErrorReceipt } | undefined;
   private nextExecutionId = 1;
 
   private get execution(): NodeExecution | null {
@@ -152,6 +155,8 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
   private async claim(params: JobAttempt & { step?: number; deployId?: string }): Promise<HeldNode> {
     this.resetIfStale(params.deployId);
     this.refuseSuperseded(params);
+    // The shared objects serve one job at a time: what is left here is of one that has ended.
+    if (this.execution && this.execution.jobId !== params.jobId) this.endExecution(this.execution, "a later job came");
     await this.whenReady(() => this.execution === null || attemptSuperseded(this.aborted, this.execution, params), NODE_CLAIM_WAIT_MS);
     this.refuseSuperseded(params);
     if (this.residentKMeans && !residentOfAttempt(this.residentKMeans, params)) await this.dropResidentKMeans();
@@ -220,7 +225,10 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
 
   /** A task of `execution` failed: the cause, unless the attempt was already told to stop. */
   private noteFailure(execution: NodeExecution, error: unknown): void {
-    if (!attemptSuperseded(this.aborted, null, execution)) this.failure ??= errorReceipt(error);
+    if (attemptSuperseded(this.aborted, null, execution)) return;
+    if (this.failure && sameNodeAttempt(this.failure.of, execution)) return;
+    const { jobId, executionAttempt } = execution;
+    this.failure = { of: { jobId, executionAttempt }, receipt: errorReceipt(error) };
   }
 
   private owns(executionId: number): boolean {
@@ -264,6 +272,14 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
     released.wasm.reset();
     void this.rearm().catch(() => undefined);
     this.stateChanged();
+  }
+
+  /** End `execution`, which holds the node, and what waits on its session. */
+  private endExecution(execution: NodeExecution, reason: EndReason): void {
+    if (this.hold.kind !== "held") return;
+    const { jobId, executionAttempt } = execution;
+    abortAttemptOnNode(this.hold.ingress, { jobId, executionAttempt, error: `hash attempt ended: ${reason}` });
+    this.releaseOwned(execution.id, reason);
   }
 
   /** Cleanup runs only while this id still owns the node. A later session is left alone. */
@@ -481,6 +497,8 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
     sealInputsOnNode(this.requireActive(params).ingress, params);
   }
 
+  async reach(): Promise<void> {}
+
   async placement(): Promise<ReducerPlacementFacts> {
     return { colo: await coloOnce(), runtime: "node" };
   }
@@ -496,7 +514,19 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
       this.releaseOwned(hold.execution.id, "abortAttempt");
     } else await this.rearm().catch(() => undefined);
     if (this.residentKMeans && residentOfAttempt(this.residentKMeans, params)) await this.endResidentKMeans();
-    return this.failure;
+    this.destroySoon(`attempt ${params.executionAttempt} of ${params.jobId} was aborted`);
+    return this.failure && sameNodeAttempt(this.failure.of, params) ? this.failure.receipt : undefined;
+  }
+
+  /**
+   * End this instance and every call still open on it, unless a later job has come to it by then.
+   * An edge whose scan is gone can keep its accept open for minutes, and with it this object's
+   * memory.
+   */
+  private destroySoon(reason: string): void {
+    setTimeout(() => {
+      if (!this.execution && !this.residentKMeans) this.ctx.abort(reason);
+    }, ABORTED_NODE_MS);
   }
 
   /** What the alarm was due for has run out, unless it was renewed: the lease of a held node, or an idle one's session. */
@@ -505,13 +535,8 @@ export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNo
     const due = alarmDue(hold, this.residentKMeans);
     if (due === null || Date.now() < due) return this.rearm();
     if (hold.kind !== "held") return this.endResidentKMeans();
-    const { execution, ingress } = hold;
-    abortAttemptOnNode(ingress, {
-      jobId: execution.jobId,
-      executionAttempt: execution.executionAttempt,
-      error: "hash attempt lease expired",
-    });
-    this.releaseOwned(execution.id, "lease expired");
+    const { execution } = hold;
+    this.endExecution(execution, "lease expired");
     if (this.residentKMeans && residentOfAttempt(this.residentKMeans, execution)) await this.endResidentKMeans();
   }
 

@@ -66,7 +66,7 @@ const noContainers = (start = refuseToStart): ReturnType<typeof nativeContainers
     setInactivityTimeout: () => Promise.resolve(),
     getTcpPort: () => ({ fetch: () => Promise.reject(new Error("no container")) }),
   };
-  return { container: () => none, stop() {} };
+  return { container: () => none, started: () => 0, stop() {} };
 };
 
 /** The nodes of the first graph planned for `body`, as a deployment of settings `env` plans it. */

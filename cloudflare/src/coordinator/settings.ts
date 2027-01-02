@@ -1,12 +1,11 @@
 /**
- * The coordinator's numeric `WCOL_*` settings, read once as it builds a job's context, with
- * one rule: unset or blank takes the default, and anything else must be a whole number of at
- * least the setting's least value, or the request fails naming the variable. Pure: no I/O.
+ * The coordinator's numeric `WCOL_*` settings, read once as it builds a job's context, by the
+ * one rule of `wholeSetting`. Pure: no I/O.
  */
 import { DEFAULT_LIMITS } from "../../../src/runtime/coordinator/run-graph.ts";
 import type { GraphJobEnv } from "./env.ts";
 import { JSON_MAX_BYTES, STALL_MS } from "./record.ts";
-import { WcolError } from "../../../src/runtime/error-class.ts";
+import { wholeSetting } from "../setting.ts";
 
 export type JobSettings = {
   /** RPCs and streams an attempt opens at once (`WCOL_DISPATCH_CONCURRENCY`). */
@@ -30,22 +29,6 @@ type NumericSetting =
   | "WCOL_JOB_SYNC_MS"
   | "WCOL_STALL_MS"
   | "WCOL_JSON_MAX_BYTES";
-
-/** `env`'s setting `name`, by the rule above. */
-export function wholeSetting<Name extends string>(
-  env: { readonly [name in Name]?: string },
-  name: Name,
-  fallback: number,
-  least: number,
-): number {
-  const raw = env[name]?.trim();
-  if (!raw) return fallback;
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < least) {
-    throw new WcolError("bug", `${name} must be a whole number of at least ${least}, not ${JSON.stringify(env[name])}`);
-  }
-  return value;
-}
 
 export function jobSettings(env: Pick<GraphJobEnv, NumericSetting>): JobSettings {
   const read = (name: NumericSetting, fallback: number, least: number) => wholeSetting(env, name, fallback, least);

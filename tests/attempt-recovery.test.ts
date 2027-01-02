@@ -11,12 +11,12 @@ import {
   type OpenJob,
   type JobDescriptor,
   jobKey,
+  LAST_JOB_KEY,
   MAX_ATTEMPTS,
   outputsKey,
   RENEW_MS,
 } from "../cloudflare/src/coordinator/record.ts";
 import { noteBeat, startRenewal, type StallWatch, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
-import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
 import { writeAttemptTiming } from "../cloudflare/src/coordinator/attempt-timing.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
@@ -25,7 +25,7 @@ import { nodesReached, rememberSlots } from "../cloudflare/src/coordinator/slots
 import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { timedRecord } from "../scripts/harness.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
+import { attemptKey, COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
 import { createStageTimeline } from "../src/runtime/coordinator/stage-timeline.ts";
 import { sinkTaskIds } from "../src/runtime/coordinator/job-replay.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
@@ -68,7 +68,7 @@ describe("decideRetry", () => {
  * be made to fail, or to take the object with it (`gone`). `pending` holds what it was asked to keep running.
  */
 function coordinator(initial: OpenJob) {
-  const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)]]);
+  const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)], [LAST_JOB_KEY, initial.jobId]]);
   const objects = new Map<string, string | Uint8Array>();
   const pending: Promise<unknown>[] = [];
   const store = {
@@ -147,9 +147,6 @@ function coordinator(initial: OpenJob) {
     },
     waitUntil(promise: Promise<unknown>) {
       pending.push(promise);
-    },
-    async list(prefix: string) {
-      return new Map([...rows].filter(([key]) => key.startsWith(prefix)));
     },
     wasm: { reset() {} },
     liveness: new Map(),

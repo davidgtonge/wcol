@@ -1,6 +1,6 @@
 # Deploy to Cloudflare
 
-WCOL can run on your own Cloudflare account. A query then spreads over many small servers that Cloudflare starts on demand, and reads Parquet files from R2, Cloudflare's file storage. Nothing runs between queries.
+WCOL can run on your own Cloudflare account. A query then spreads over many small servers that Cloudflare starts on demand, and reads Parquet files from R2, Cloudflare's file storage. Between queries only containers wait, for [as long as you set](#settings).
 
 This is the newest part of WCOL, and still experimental. There is no hosted service to sign up for.
 
@@ -108,9 +108,9 @@ Next: [the Cloudflare API](job-api.md), and [writing Parquet](transform.md).
 
 | On your account | What it does |
 |---|---|
-| The Worker `wcol-coordinator` | Answers requests, plans each query and puts its answer together. It has one Durable Object for each job |
+| The Worker `wcol-coordinator` | Answers requests, plans each query and puts its answer together. One Durable Object does this for queries that come one after another |
 | The Worker `wcol-node` | Reads files and groups rows, in Durable Objects that each job starts |
-| The container app `wcol-reducer`, and its image | Groups rows for queries whose groups do not fit in Durable Objects |
+| The container app `wcol-reducer`, and its image | Groups rows for queries with more than a few groups |
 | `_jobs/` and `_models/` in your bucket | The records and results of jobs, and trained models |
 
 ## What it costs
@@ -120,9 +120,13 @@ WCOL is free, and Cloudflare bills you for what it uses. These are the kinds of 
 - [Workers](https://developers.cloudflare.com/workers/platform/pricing/): the monthly plan, requests and CPU time, and the logs and traces, which are on for every request.
 - [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/): requests, the time they run, and a little storage for each job.
 - [R2](https://developers.cloudflare.com/r2/pricing/): the files you keep, and each read and write. A query reads a file in many parts, and each part is a read.
-- [Containers](https://developers.cloudflare.com/containers/pricing/): memory, CPU and disk while a large query uses them.
+- [Containers](https://developers.cloudflare.com/containers/pricing/): memory, CPU and disk while a query uses them, and memory and disk while they wait for the next one.
 
-When no query runs, only storage and the plan cost anything. The records in `_jobs/` stay until you delete them. This rule deletes them after 30 days:
+<a id="after-a-query"></a>
+
+Queries that come one after another share one coordinator, the Durable Objects that read their files, and the containers that group their rows. If a query used containers, they wait 5 minutes for another one, which then does not wait for containers to start. Each query restarts the 5 minutes, and a waiting container costs its memory and disk. `WCOL_CONTAINER_IDLE_SECONDS` sets the time. A query that comes while another runs has Durable Objects and containers of its own, which stop with it. So has a query that is tried again.
+
+Once the containers have stopped and no query runs, only storage and the plan cost anything. The records in `_jobs/` stay until you delete them. This rule deletes them after 30 days:
 
 ```sh
 npx wrangler r2 bucket lifecycle add my-bucket old-jobs _jobs/ --expire-days 30
@@ -132,7 +136,7 @@ Parquet files that jobs have written are under `_jobs/` as well, so it deletes t
 
 ## Settings
 
-These are at the end of `cloudflare/wrangler.toml`. Deploy again after a change.
+These are at the end of `cloudflare/wrangler.toml`, unless the table says otherwise. Deploy again after a change.
 
 | Setting | Here | Meaning |
 |---|---|---|
@@ -141,6 +145,7 @@ These are at the end of `cloudflare/wrangler.toml`. Deploy again after a change.
 | `WCOL_MAX_NODES` | `32` | The most scans of one query |
 | `WCOL_MAX_REDUCERS` | `128` | The most reducers of one query, and so the most containers it can start |
 | `WCOL_MAX_CONTAINER_INSTANCE` | `standard-3` | The largest container a query may ask for |
+| `WCOL_CONTAINER_IDLE_SECONDS` | `300` | How long containers wait for another query after one has used them. `0` stops them with their query. It is in `wrangler.node.toml` |
 | `WCOL_JOB_SYNC_MS` | not set: `10000` | How long a request waits for its answer before it returns `202` |
 | `WCOL_JSON_MAX_BYTES` | not set: `1048576` | The largest JSON answer |
 | `WCOL_FAULT_INJECTION` | not set | Leave it unset. Set to `1` on a test deployment, it lets a request make one of its own tasks fail once (`failFirstAttemptTaskId`), to test retries |

@@ -141,6 +141,8 @@ export type ReducerPlacementFacts =
 
 /** What the object of a task that takes edges answers, a node (`node.ts`) or a container (`reducer-container.ts`). */
 export type ReducerNode = {
+  /** Answers once the object runs, whatever it does: asked before a call that cannot be sent again. */
+  reach(): Promise<void>;
   prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle>;
   acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }>;
   completeScan(params: CompleteScanParams): Promise<void>;
@@ -173,6 +175,8 @@ export type GraphTaskEnv = R2Env & {
   WCOL_RESIDENT_MEMORY_BYTES?: string;
   /** Set per deploy on both workers (scripts/deploy-worker.ts). */
   WCOL_DEPLOY_ID?: string;
+  /** How long an idle reducer container of the shared objects is kept (`kept-container.ts`). Default 300; 0: not at all. */
+  WCOL_CONTAINER_IDLE_SECONDS?: string;
   /** Optional first-create placement for graph slot objects (Wrangler var). */
   WCOL_DO_LOCATION_HINT?: string;
 };

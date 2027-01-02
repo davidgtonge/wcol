@@ -2,6 +2,7 @@
  * A task's heartbeat to its job's coordinator (`WcolCoordinator.heartbeat`), which feeds the
  * attempt's stall watchdog (`coordinator/renewal.ts`). Liveness only: a beat carries no result.
  */
+import { coordinatorName } from "../job-id.ts";
 import type { GraphTaskEnv } from "./types.ts";
 
 type CoordinatorHeartbeat = { heartbeat(params: { jobId: string; attempt: number }): Promise<void> };
@@ -19,7 +20,7 @@ export function coordinatorHeartbeat(
   const { jobId, executionAttempt } = attempt;
   return throttled(everyMs, async () => {
     const coordinators = env.WCOL_COORDINATOR;
-    const coordinator = coordinators.get(coordinators.idFromName(jobId)) as unknown as CoordinatorHeartbeat;
+    const coordinator = coordinators.get(coordinators.idFromName(coordinatorName(jobId))) as unknown as CoordinatorHeartbeat;
     await coordinator.heartbeat({ jobId, attempt: executionAttempt });
   });
 }

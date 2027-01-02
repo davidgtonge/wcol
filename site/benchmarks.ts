@@ -3,7 +3,7 @@
 import { type Axis, finishedPanel, heatPanel, heatScale, legend, linePanel, lookOf, type Measure, ratioChart, type Row, rowsPanel, type Scale, secondsText, startupPanel } from "./charts.ts";
 import { contents, type Entry } from "./contents.ts";
 import { GITHUB, MAIN, snippet } from "./pages.ts";
-import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, type InLittleMemory, listed, type LowMemory, meanRatio, memoryName, middleStartup, NAME, type Published, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
+import { type AgainstAthena, type Answer, athenaTotal, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, type InLittleMemory, listed, type LowMemory, meanRatio, memoryName, middleStartup, NAME, type Published, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
 
 /** The runner and its method are on a branch of their own, in draft pull request #75. */
 const METHOD = `${GITHUB}/blob/ff5251f5/docs/matrix.md`;
@@ -56,7 +56,7 @@ const configurations = (cells: readonly Cell[]) =>
     .map((threads) => `${threadsName(threads)} with ${listed(distinct(cells.filter((cell) => cell.threads === threads).map((cell) => cell.memoryMib)).map(memoryName))}`)
     .join("; ");
 
-export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid, published: readonly Published[], lowMemory: readonly LowMemory[], inLittleMemory: readonly InLittleMemory[]): string {
+export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid, published: readonly Published[], lowMemory: readonly LowMemory[], inLittleMemory: readonly InLittleMemory[], athena: AgainstAthena): string {
   const meanText = (rows: readonly BenchRow[]) => `${meanRatio(rows).toFixed(2)}×`;
   const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/${run}">${text}</a>`;
   const commitLink = (commit: string) => `<a href="${GITHUB}/commit/${commit}">${commit}</a>`;
@@ -261,6 +261,10 @@ export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm:
 
   const tightest = lowMemory.at(-1)!;
 
+  const athenaFaster = athena.rows.filter((row) => row.athenaRepeat < row.repeat);
+  const furthestBehind = athenaFaster.reduce((worst, row) => (row.repeat / row.athenaRepeat > worst.repeat / worst.athenaRepeat ? row : worst));
+  const athenaTimes = (tries: string, wcolSeconds: number, athenaSeconds: number) => [tries, `${wcolSeconds.toFixed(0)} s`, `${athenaSeconds.toFixed(0)} s`, (wcolSeconds / athenaSeconds).toFixed(2)];
+
   const sections: readonly Section[] = [
     {
       id: "clickbench",
@@ -302,6 +306,36 @@ ${timings}
 </details>`,
         },
       ],
+    },
+    {
+      id: "athena",
+      title: "Against Athena, on Cloudflare",
+      body: `<p>On Cloudflare, WCOL runs without a server of your own, as Amazon Athena does on AWS. Over ClickBench's 43 queries, one at a time, it took less time than Athena did in ClickBench's published results.</p>
+${table(
+  ["All 43 queries", "WCOL on Cloudflare", "Athena", "WCOL / Athena"],
+  [
+    athenaTimes("First try", athenaTotal(athena, "first"), athenaTotal(athena, "athenaFirst")),
+    athenaTimes("Repeated: the faster of two more tries", athenaTotal(athena, "repeat"), athenaTotal(athena, "athenaRepeat")),
+  ],
+)}
+<p>Repeated, WCOL was faster on ${athena.rows.length - athenaFaster.length} of the 43. Athena was faster on ${listed(athenaFaster.map(({ query }) => query))}. WCOL is furthest behind on ${furthestBehind.query}, at ${furthestBehind.repeat.toFixed(1)}&nbsp;s against ${furthestBehind.athenaRepeat.toFixed(1)}&nbsp;s.</p>
+<p>What to know about the comparison:</p>
+<ul>
+<li>Both read the same single Parquet file of 14.8 GB, WCOL from R2 and Athena from S3. All times are what the client saw.</li>
+<li>We ran WCOL on ${dayText(athena.date)}. Athena's times are ClickBench's, of ${dayText(athena.athenaDate)}. We did not run Athena ourselves.</li>
+<li>ClickBench also has Athena reading the same data cut into 100 files. That took 92 s for the first tries, a little less than WCOL with the one file, and 83 s repeated.</li>
+<li>WCOL's queries followed one another, so most found containers already running. They wait 5 minutes for the next query, and waiting costs money. A query after a longer pause has to start them again.</li>
+<li>We have not compared many queries at once, or what each costs.</li>
+</ul>
+<p>WCOL's answers matched DuckDB's on 42 queries. Q17 has many right answers, so it was only timed.</p>
+<details>
+<summary>All timings, in seconds</summary>
+${table(
+  ["Query", "WCOL, first", "Athena, first", "WCOL, repeated", "Athena, repeated"],
+  athena.rows.map((row) => [row.query, ...[row.first, row.athenaFirst, row.repeat, row.athenaRepeat].map((time) => time.toFixed(2))]),
+)}
+</details>
+<p>The numbers are in <a href="${MAIN}/docs/results/${athena.file}">one CSV file</a>. <a href="${MAIN}/docs/benchmarks.md#against-athena">How we ran it</a>.</p>`,
     },
     {
       id: "one-machine",

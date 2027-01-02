@@ -48,6 +48,7 @@ const grouped = (jobId: string) => ({
   maxNodes: 2,
   minBytesPerNode: 1,
   hashReducers: 2,
+  reducers: "node",
 });
 
 const expected = Array.from({ length: 50 }, (_, k) => [k, 400]);

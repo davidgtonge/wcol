@@ -1,4 +1,5 @@
 /** Run one node program on the stream-pool engine, and stream its bytes back over RPC. */
+import { coordinatorName } from "../job-id.ts";
 import { errorReceipt, WcolError } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
@@ -50,7 +51,7 @@ export function sourceBucket(env: R2Env, name: string): R2OutputBucket {
 /** Ask the job's coordinator for a scan's next unit of work. */
 export function nextUnitFromCoordinator(env: GraphTaskEnv, jobId: string, attempt: number, taskId: number): Promise<number | null> {
   const coordinators = env.WCOL_COORDINATOR;
-  const coordinator = coordinators.get(coordinators.idFromName(jobId)) as unknown as {
+  const coordinator = coordinators.get(coordinators.idFromName(coordinatorName(jobId))) as unknown as {
     nextUnit(params: { jobId: string; attempt: number; taskId: number }): Promise<number | null>;
   };
   return coordinator.nextUnit({ jobId, attempt, taskId });

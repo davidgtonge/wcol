@@ -1,13 +1,26 @@
 /**
  * Job ids name R2 prefixes (`_jobs/<id>/`) and Durable Objects, so they stay plain. The
- * Worker issues three shapes, all within `JOB_ID`: the client's own id, a random UUID, and
- * `k-<hex>` from an idempotency key.
+ * Worker issues three shapes: the client's own id, a random UUID, and `k-<hex>` from an
+ * idempotency key. A job that runs on the shared objects has `shared_` before it, so that the id
+ * alone names the objects of a job.
  */
 import { hex, sha256 } from "./digest.ts";
 
-export const JOB_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SHARED = "shared_";
 
-/** A client `idempotencyKey` names the job, so a repeat reaches the same coordinator. */
+export const JOB_ID = /^(?:shared_)?[A-Za-z0-9_-]{1,64}$/;
+/** An id a client may give its job. */
+export const CLIENT_JOB_ID = /^(?!shared_)[A-Za-z0-9_-]{1,64}$/;
+
+/** The id that job `id` of a client has on the shared objects. */
+export const sharedJobId = (id: string): string => `${SHARED}${id}`;
+
+export const isSharedJob = (jobId: string): boolean => jobId.startsWith(SHARED);
+
+/** The coordinator object that runs and records `jobId`. No job id has a `:`. */
+export const coordinatorName = (jobId: string): string => (isSharedJob(jobId) ? "shared:coordinator" : jobId);
+
+/** A client `idempotencyKey` names the job, so a repeat finds the same job. */
 export async function jobIdFor(idempotencyKey: string | undefined): Promise<string> {
   if (!idempotencyKey) return crypto.randomUUID();
   const digest = await sha256(new TextEncoder().encode(idempotencyKey));

@@ -193,6 +193,36 @@ export function readPublished(file: string): Published[] {
 /** WCOL over ClickBench's 43 queries, with each query's whole process held to a limit. */
 export type LowMemory = { readonly limitMb: number; readonly seconds: number; readonly slowest: number; readonly writtenGb: number };
 
+/** WCOL on Cloudflare against ClickBench's published result of Amazon Athena, both reading the same file. */
+export type AgainstAthena = {
+  readonly file: string;
+  readonly date: string;
+  readonly athenaDate: string;
+  readonly rows: readonly AthenaRow[];
+};
+
+/** Seconds: a query's first try, and the faster of its second and third. */
+export type AthenaRow = { readonly query: string; readonly first: number; readonly repeat: number; readonly athenaFirst: number; readonly athenaRepeat: number };
+
+type AthenaColumn = "date" | "query" | "wcol_first_s" | "wcol_second_s" | "wcol_third_s" | "athena_date" | "athena_first_s" | "athena_second_s" | "athena_third_s";
+
+/** The home and Benchmarks pages say that WCOL's totals are the lower ones, so no other results are read. */
+export function readAgainstAthena(file: string): AgainstAthena {
+  const all = parseCsv<AthenaColumn>(fs.readFileSync(file, "utf8"));
+  const rows = all.map((row) => ({
+    query: row.query,
+    first: Number(row.wcol_first_s),
+    repeat: Math.min(Number(row.wcol_second_s), Number(row.wcol_third_s)),
+    athenaFirst: Number(row.athena_first_s),
+    athenaRepeat: Math.min(Number(row.athena_second_s), Number(row.athena_third_s)),
+  }));
+  const against = { file: path.basename(file), date: all[0]!.date, athenaDate: all[0]!.athena_date, rows };
+  if (rows.length !== 43 || athenaTotal(against, "first") >= athenaTotal(against, "athenaFirst") || athenaTotal(against, "repeat") >= athenaTotal(against, "athenaRepeat")) throw new Error(`WCOL is not faster than Athena over all 43 queries in ${file}: change the text on it`);
+  return against;
+}
+
+export const athenaTotal = ({ rows }: AgainstAthena, time: Exclude<keyof AthenaRow, "query">): number => sum(rows.map((row) => row[time]));
+
 const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
 
 /** The first pass at each limit, the least memory last. */

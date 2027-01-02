@@ -34,7 +34,7 @@ Each request to `/jobs` starts a job. A small job answers at once, as here. A lo
 | `sources` | Each table's name, and the files it is made of |
 | `sql` | The query. [Queries](queries.md) shows what it may hold |
 | `output` | `{ "format": "json" }`, or [a Parquet output](transform.md) |
-| `jobId` | Your own name for the job: up to 64 letters, digits, `_` and `-`. Without it, WCOL makes one up |
+| `jobId` | Your own name for the job: up to 64 letters, digits, `_` and `-`, and not `shared_` first. Without it, WCOL makes one up |
 | `idempotencyKey` | Any text that is yours alone, so that [a repeated request](#send-a-request-again) does not start a second job |
 
 There are a few [settings](#tuning) too. Most jobs do not need them.
@@ -121,7 +121,7 @@ A job that fails, or is run again, can leave files that no snapshot lists, in th
 
 ## Follow a job
 
-A job for JSON has 10 seconds to answer in the same request. After that, and always for Parquet, the request returns `202` with the job's id, and the job goes on. `GET /jobs/{jobId}` says how it is doing:
+A job for JSON has 10 seconds to answer in the same request. After that, and always for Parquet, the request returns `202` with the job's id, and the job goes on. `GET /jobs/{jobId}` says how it is doing, by the id in the answer or by your own:
 
 ```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
@@ -133,8 +133,10 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 ```
 
 ```json
-{"jobId":"regions","kind":"parquet","state":"accepted"}
+{"jobId":"shared_regions","kind":"parquet","state":"accepted"}
 ```
+
+An id that starts with `shared_` is of a job that runs on [the objects that jobs share](deploy.md#after-a-query). A job that comes while another runs there has objects of its own, and its id stays as you gave it.
 
 ```sh
 until curl -s "$WCOL_URL/jobs/regions" -H "Authorization: Bearer $WCOL_API_TOKEN" |
@@ -144,7 +146,7 @@ do sleep 1; done
 
 ```json
 {
-  "jobId": "regions",
+  "jobId": "shared_regions",
   "state": "completed",
   "error": null
 }
@@ -223,7 +225,7 @@ curl -s "$WCOL_URL/admin/shutdown" -H "x-wcol-shutdown: $WCOL_SHUTDOWN_SECRET" \
 ```
 
 ```json
-{"jobIds":["regions"],"errors":0}
+{"jobIds":["shared_regions","regions"],"errors":0}
 ```
 
 Name the jobs. Without `jobIds`, this stops every job that has files in the bucket. Files that a job has written stay there.
@@ -294,7 +296,7 @@ WCOL decides all of this by itself. These fields of the request overrule it:
 | `maxNodes` | The most scans at once (32) |
 | `minBytesPerNode` | The least that a scan should read. A small file then stays on few scans (64 KiB) |
 | `hashReducers` | How many reducers, in place of WCOL's estimate. A query with `COUNT(DISTINCT)` of several columns has this many for each, at most `WCOL_MAX_REDUCERS` in all |
-| `reducers` | Where reducers run: `"auto"`, `"node"` for Durable Objects or `"container"`. With `"auto"`, WCOL starts 64 to 128 containers if it expects more groups than Durable Objects can hold |
+| `reducers` | Where reducers run: `"auto"`, `"node"` for Durable Objects or `"container"`. With `"auto"`, a query with few groups merges them on a Durable Object, and any other starts 64 to 128 containers, which then [wait for the next query](deploy.md). On your own machine, where there are no containers, it uses Durable Objects |
 | `reducerInstance` | The size of those containers: `lite`, `basic` (the default), or `standard-1` to `standard-4` |
 | `targetGroupBytes` | How large a reducer's table of groups may grow before it writes some of them to R2 |
 | `groupSpill` | `false` refuses a query that groups on reducers, which write groups to R2 when their memory is full |
@@ -332,7 +334,7 @@ END
 ```
 
 ```json
-{"jobId":"screens","kind":"model","state":"accepted"}
+{"jobId":"shared_screens","kind":"model","state":"accepted"}
 ```
 
 The job writes the model to `_models/screens/model.json` in the bucket. The options are `num_clusters` (32 unless set), `max_iterations` (100), `seed` (42) and `tolerance` (0.0001). Only Cloudflare trains models.

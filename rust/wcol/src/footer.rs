@@ -47,8 +47,10 @@ pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
         })?;
         return Ok(TableFile::Vortex(Arc::new(vortex)));
     }
-    #[cfg(not(any(feature = "csv", feature = "vortex")))]
-    let _ = path;
+    #[cfg(not(feature = "vortex"))]
+    if is_vortex(path) {
+        return Err(vortex_not_built());
+    }
     Ok(TableFile::Parquet(footer(file)?))
 }
 
@@ -62,7 +64,6 @@ pub(crate) fn is_csv(path: &Path) -> bool {
 }
 
 /// Whether `path` names a Vortex file.
-#[cfg(feature = "vortex")]
 pub(crate) fn is_vortex(path: &Path) -> bool {
     path.to_string_lossy()
         .to_ascii_lowercase()
@@ -106,6 +107,12 @@ pub(crate) fn footer_counts(file: &File) -> WcolResult<FooterCounts> {
 /// long the footer before it is.
 pub(crate) fn footer_range(trailer: &[u8; 8], size: u64) -> WcolResult<Range<u64>> {
     metadata_range(size, trailer).map_err(|_| not_parquet())
+}
+
+#[cfg(not(feature = "vortex"))]
+pub(crate) fn vortex_not_built() -> WcolError {
+    let why = "a Vortex file, which this build does not read: its feature `vortex` is off";
+    WcolError::new(ErrorClass::Refused, why)
 }
 
 pub(crate) fn not_parquet() -> WcolError {

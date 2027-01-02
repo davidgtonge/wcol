@@ -8,7 +8,7 @@
 //!
 //! Reading a footer allocates (names, and a few words per column chunk); nothing after it does.
 
-mod schema;
+pub(crate) mod schema;
 
 use std::cell::{Cell, OnceCell};
 use std::num::NonZeroU64;

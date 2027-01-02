@@ -2,8 +2,10 @@
 
 use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 
+use super::codec::{push_list, push_str};
 use super::cursor::Cursor;
 use super::error::{unknown, Malformed, ProgramKind, WireError};
+use super::tagged;
 
 /// The first byte of every task program.
 pub const PROGRAM_TAG: u8 = 0xFF;
@@ -22,22 +24,21 @@ pub const OP_SCAN: u8 = 19;
 /// through a scan's output stage out.
 pub const OP_JOIN: u8 = 21;
 
-/// The units of a time, each at its tag.
-const UNITS: [TimeUnit; 4] = [
-    TimeUnit::Millis,
-    TimeUnit::Micros,
-    TimeUnit::Nanos,
-    TimeUnit::Seconds,
-];
+tagged!(push_unit, read_unit: TimeUnit, "time unit" {
+    0 => TimeUnit::Millis,
+    1 => TimeUnit::Micros,
+    2 => TimeUnit::Nanos,
+    3 => TimeUnit::Seconds,
+});
+
+fn encode_time(out: &mut Vec<u8>, tag: u8, unit: TimeUnit, utc: bool) {
+    out.push(tag);
+    push_unit(out, unit);
+    out.push(u8::from(utc));
+}
 
 /// A column's logical type: a tag, then what its kind needs.
 pub fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
-    let unit = |unit| match unit {
-        TimeUnit::Millis => 0u8,
-        TimeUnit::Micros => 1,
-        TimeUnit::Nanos => 2,
-        TimeUnit::Seconds => 3,
-    };
     match logical {
         Logical::None => out.push(0),
         Logical::String => out.push(1),
@@ -51,10 +52,8 @@ pub fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
         Logical::Date => out.push(9),
         Logical::Integer { bits, signed } => out.extend_from_slice(&[10, bits, u8::from(signed)]),
         Logical::Decimal { precision, scale } => out.extend_from_slice(&[11, precision, scale]),
-        Logical::Time { unit: u, utc } => out.extend_from_slice(&[12, unit(u), u8::from(utc)]),
-        Logical::Timestamp { unit: u, utc } => {
-            out.extend_from_slice(&[13, unit(u), u8::from(utc)]);
-        }
+        Logical::Time { unit, utc } => encode_time(out, 12, unit, utc),
+        Logical::Timestamp { unit, utc } => encode_time(out, 13, unit, utc),
         Logical::Other(member) => {
             out.push(14);
             out.extend_from_slice(&member.to_le_bytes());
@@ -65,7 +64,6 @@ pub fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
 /// A logical type as [`encode_logical`] writes it.
 pub fn decode_logical(cur: &mut Cursor<'_>) -> Result<Logical, Malformed> {
     let flag = |cur: &mut Cursor<'_>| cur.flag("logical type's flag");
-    let unit = |cur: &mut Cursor<'_>| cur.tag(&UNITS, "time unit");
     Ok(match cur.u8()? {
         0 => Logical::None,
         1 => Logical::String,
@@ -86,11 +84,11 @@ pub fn decode_logical(cur: &mut Cursor<'_>) -> Result<Logical, Malformed> {
             scale: cur.u8()?,
         },
         12 => Logical::Time {
-            unit: unit(cur)?,
+            unit: read_unit(cur)?,
             utc: flag(cur)?,
         },
         13 => Logical::Timestamp {
-            unit: unit(cur)?,
+            unit: read_unit(cur)?,
             utc: flag(cur)?,
         },
         14 => Logical::Other(cur.u16()? as i16),
@@ -99,18 +97,15 @@ pub fn decode_logical(cur: &mut Cursor<'_>) -> Result<Logical, Malformed> {
 }
 
 pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
-    out.extend_from_slice(&(catalog.len() as u32).to_le_bytes());
-    for column in catalog {
+    push_list(out, catalog, |column, out| {
         out.extend_from_slice(&column.physical.code().to_le_bytes());
         out.extend_from_slice(&column.type_length.to_le_bytes());
         out.push(column.max_def);
         out.push(column.max_rep);
         out.push(u8::from(column.null_free));
         encode_logical(out, column.logical);
-        let name = column.name.as_bytes();
-        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        out.extend_from_slice(name);
-    }
+        push_str(out, &column.name);
+    });
 }
 
 pub fn decode_catalog(cur: &mut Cursor<'_>) -> Result<Vec<CatalogColumn>, Malformed> {

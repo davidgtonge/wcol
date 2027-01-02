@@ -1,24 +1,43 @@
 use super::*;
 
-fn of(names: &[&str], version: Option<u64>) -> Result<Vec<u64>, Error> {
-    commits(names.iter().copied(), version)
+fn read(names: &[String], version: Option<u64>) -> Result<Log, Error> {
+    log(names.iter().map(String::as_str), version)
 }
 
 fn named(versions: impl IntoIterator<Item = u64>) -> Vec<String> {
     versions.into_iter().map(commit_name).collect()
 }
 
-fn read(names: &[String], version: Option<u64>) -> Result<Vec<u64>, Error> {
-    commits(names.iter().map(String::as_str), version)
+/// `names` and those of commits of `versions`.
+fn with(names: &[&str], versions: impl IntoIterator<Item = u64>) -> Vec<String> {
+    let names = names.iter().map(|&name| name.to_owned());
+    names.chain(named(versions)).collect()
+}
+
+/// What is read where no checkpoint is.
+fn commits(commits: Range<u64>) -> Result<Log, Error> {
+    Ok(Log {
+        checkpoint: None,
+        commits,
+    })
+}
+
+/// What is read from the checkpoint of `version`, of so many `parts`.
+fn from(version: u64, parts: Option<u64>, commits: Range<u64>) -> Result<Log, Error> {
+    Ok(Log {
+        checkpoint: Some(Checkpoint { version, parts }),
+        commits,
+    })
 }
 
 #[test]
 fn a_version_is_every_commit_up_to_it_whatever_order_they_are_listed_in() {
     let names = named([2, 0, 11, 1, 3, 4, 5, 6, 7, 8, 9, 10, 2]);
-    assert_eq!(read(&names, None), Ok((0..=11).collect()));
-    assert_eq!(read(&names, Some(11)), Ok((0..=11).collect()));
-    assert_eq!(read(&names, Some(2)), Ok(vec![0, 1, 2]));
-    assert_eq!(read(&names, Some(0)), Ok(vec![0]));
+    assert_eq!(read(&names, None), commits(0..12));
+    assert_eq!(read(&names, None).unwrap().version(), 11);
+    assert_eq!(read(&names, Some(11)), commits(0..12));
+    assert_eq!(read(&names, Some(2)), commits(0..3));
+    assert_eq!(read(&names, Some(0)), commits(0..1));
     let none = Error::NoVersion {
         asked: 12,
         newest: 11,
@@ -28,8 +47,7 @@ fn a_version_is_every_commit_up_to_it_whatever_order_they_are_listed_in() {
 
 #[test]
 fn what_is_no_commit_makes_no_version() {
-    let first = commit_name(0);
-    assert_eq!(first, "00000000000000000000.json");
+    assert_eq!(commit_name(0), "00000000000000000000.json");
     let others = [
         "_last_checkpoint",
         "_staged_commits",
@@ -38,14 +56,16 @@ fn what_is_no_commit_makes_no_version() {
         "0000000000000000001.json",
         "+0000000000000000001.json",
         "00000000000000000000.00000000000000000004.compacted.json",
+        ".00000000000000000001.checkpoint.parquet.crc",
         "99999999999999999999.json",
+        "18446744073709551615.json",
         "",
         "é000000000000000000.json",
     ];
-    let names = [&[&first[..]], &others[..]].concat();
-    assert_eq!(of(&names, None), Ok(vec![0]));
-    assert!(matches!(of(&others, None), Err(Error::Malformed(_))));
-    assert!(matches!(of(&[], None), Err(Error::Malformed(_))));
+    assert_eq!(read(&with(&others, [0]), None), commits(0..1));
+    for none in [&with(&others, [])[..], &[]] {
+        assert!(matches!(read(none, None), Err(Error::Malformed(_))));
+    }
 }
 
 #[test]
@@ -60,42 +80,102 @@ fn a_gap_is_an_error_and_is_never_read_over() {
     lacks(&[3], Some(0), 0);
     lacks(&[u64::MAX / 2], None, 0);
     // One after the version asked for is not its own.
-    assert_eq!(read(&named([0, 1, 3]), Some(1)), Ok(vec![0, 1]));
+    assert_eq!(read(&named([0, 1, 3]), Some(1)), commits(0..2));
+}
+
+const WHOLE: &str = "00000000000000000010.checkpoint.parquet";
+const PARTS: [&str; 2] = [
+    "00000000000000000010.checkpoint.0000000001.0000000002.parquet",
+    "00000000000000000010.checkpoint.0000000002.0000000002.parquet",
+];
+
+#[test]
+fn a_version_is_read_from_the_newest_checkpoint_and_the_commits_since() {
+    for (files, parts) in [(&[WHOLE][..], None), (&PARTS, Some(2))] {
+        let saved = |commits| from(10, parts, commits);
+        assert_eq!(saved(11..11).unwrap().checkpoint.unwrap().names(), files);
+        for first in [0, 7, 10, 11] {
+            assert_eq!(read(&with(files, first..13), None), saved(11..13));
+            assert_eq!(read(&with(files, first..13), Some(11)), saved(11..12));
+            assert_eq!(read(&with(files, first..13), Some(10)), saved(11..11));
+        }
+        // The newest version may be a checkpoint's alone.
+        let alone = read(&with(files, 0..8), None);
+        assert_eq!(alone, saved(11..11));
+        assert_eq!(alone.unwrap().version(), 10);
+        // Of a version before it, it says nothing.
+        assert_eq!(read(&with(files, 0..13), Some(9)), commits(0..10));
+        let before = read(&with(files, 10..13), Some(9));
+        assert_eq!(before, Err(malformed("its log lacks commit 0")));
+        // A gap since is no less of one.
+        let gap = read(&with(files, [0, 11, 13]), None);
+        assert_eq!(gap, Err(malformed("its log lacks commit 12")));
+    }
+    let older = "00000000000000000004.checkpoint.parquet";
+    assert_eq!(
+        read(&with(&[older, WHOLE], 5..12), None),
+        from(10, None, 11..12)
+    );
+    assert_eq!(
+        read(&with(&[older, WHOLE], 5..12), Some(8)),
+        from(4, None, 5..9)
+    );
 }
 
 #[test]
-fn a_version_that_needs_a_checkpoint_is_refused_and_one_that_does_not_is_read() {
-    let with = |commits: std::ops::RangeInclusive<u64>, checkpoint: &str| {
-        let mut names = named(commits);
-        names.push(checkpoint.to_string());
-        names
-    };
-    for checkpoint in [
-        "00000000000000000010.checkpoint.parquet",
-        "00000000000000000010.checkpoint.0000000001.0000000002.parquet",
-        "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json",
+fn a_checkpoint_without_a_part_is_passed_over_for_what_is_whole() {
+    let other = "00000000000000000010.checkpoint.0000000002.0000000003.parquet";
+    for parts in [
+        &PARTS[..1],
+        &PARTS[1..],
+        &[PARTS[0], other],
+        &[PARTS[1], PARTS[1]],
     ] {
-        let refused = |names: &[String], version| match read(names, version) {
-            Err(Error::Unsupported(why)) => {
-                assert!(why.contains("the checkpoint of version 10"), "{why}");
+        assert_eq!(read(&with(parts, 0..12), None), commits(0..12));
+        let older = [parts, &["00000000000000000004.checkpoint.parquet"]].concat();
+        assert_eq!(read(&with(&older, 5..12), None), from(4, None, 5..12));
+        // Nor is the version before it taken for the newest.
+        for left in [10..12, 0..8] {
+            match read(&with(parts, left), None) {
+                Err(Error::Malformed(why)) => {
+                    assert!(
+                        why.contains("parts of the checkpoint of version 10"),
+                        "{why}"
+                    );
+                }
+                read => panic!("{parts:?}: {read:?}"),
             }
-            read => panic!("{checkpoint}: {read:?}"),
-        };
-        refused(&with(10..=12, checkpoint), None);
-        // The newest version may be a checkpoint's alone.
-        refused(&with(0..=8, checkpoint), None);
-        let whole = with(0..=12, checkpoint);
-        assert_eq!(read(&whole, None), Ok((0..=12).collect()));
-        // Of a version before it, it says nothing.
-        let before = read(&with(10..=12, checkpoint), Some(9));
-        assert_eq!(before, Err(malformed("its log lacks commit 0")));
+        }
+    }
+}
+
+#[test]
+fn a_version_that_needs_a_checkpoint_of_another_kind_is_refused() {
+    for other in [
+        "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.json",
+        "00000000000000000010.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.parquet",
+        // No part of two, and so of a kind not known.
+        "00000000000000000010.checkpoint.0000000003.0000000002.parquet",
+        "00000000000000000010.checkpoint.0000000000.0000000000.parquet",
+    ] {
+        for left in [10..13, 0..8] {
+            match read(&with(&[other], left), None) {
+                Err(Error::Unsupported(why)) => {
+                    assert!(why.contains("the checkpoint of version 10"), "{why}");
+                }
+                read => panic!("{other}: {read:?}"),
+            }
+        }
+        assert_eq!(read(&with(&[other], 0..13), None), commits(0..13));
+        let older = [other, "00000000000000000004.checkpoint.parquet"];
+        assert_eq!(read(&with(&older, 5..13), None), from(4, None, 5..13));
     }
 }
 
 #[test]
 fn a_log_of_very_many_commits_is_listed() {
     let names = named((0..200_000).rev());
-    assert_eq!(read(&names, None).map(|read| read.len()), Ok(200_000));
+    assert_eq!(read(&names, None), commits(0..200_000));
 }
 
 fn action(text: &str) -> Result<(Action, Json), Error> {
@@ -159,6 +239,6 @@ fn an_error_says_which_line_of_which_commit() {
     let error = lines(&commits).nth(1).unwrap().of(malformed("wrong"));
     assert_eq!(
         error.to_string(),
-        "malformed Delta table: commit 7, line 2: wrong"
+        "malformed Delta table: the actions of version 7, line 2: wrong"
     );
 }

@@ -7,9 +7,10 @@ use wcol_parquet::Budgets;
 use wcol_vortex::{Chunk, Column, Dictionary, Footer, PType, Span, Type};
 
 use super::vec_bytes;
-use crate::program::codec::{push_u32, push_var};
+use crate::program::codec::{push_option, push_str, push_var, push_var_list};
 use crate::program::cursor::Cursor;
-use crate::program::error::Malformed;
+use crate::program::error::{unknown, Malformed};
+use crate::program::tagged;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VortexInput {
@@ -73,32 +74,19 @@ pub fn is_text(ty: Type) -> bool {
     matches!(ty, Type::Utf8 | Type::Binary)
 }
 
-const PTYPES: [PType; 11] = [
-    PType::U8,
-    PType::U16,
-    PType::U32,
-    PType::U64,
-    PType::I8,
-    PType::I16,
-    PType::I32,
-    PType::I64,
-    PType::F16,
-    PType::F32,
-    PType::F64,
-];
-
-fn push_ptype(out: &mut Vec<u8>, ptype: PType) {
-    out.push(ptype as u8);
-}
-
-fn read_ptype(cur: &mut Cursor<'_>) -> Result<PType, Malformed> {
-    cur.tag(&PTYPES, "Vortex number type")
-}
-
-fn push_text(out: &mut Vec<u8>, text: &str) {
-    push_u32(out, text.len() as u32);
-    out.extend_from_slice(text.as_bytes());
-}
+tagged!(push_ptype, read_ptype: PType, "Vortex number type" {
+    0 => PType::U8,
+    1 => PType::U16,
+    2 => PType::U32,
+    3 => PType::U64,
+    4 => PType::I8,
+    5 => PType::I16,
+    6 => PType::I32,
+    7 => PType::I64,
+    8 => PType::F16,
+    9 => PType::F32,
+    10 => PType::F64,
+});
 
 fn push_span(out: &mut Vec<u8>, span: Span) {
     push_var(out, span.offset);
@@ -114,7 +102,7 @@ fn read_span(cur: &mut Cursor<'_>) -> Result<Span, Malformed> {
 
 fn push_column(out: &mut Vec<u8>, column: &Column) {
     push_var(out, u64::from(column.id));
-    push_text(out, &column.name);
+    push_str(out, &column.name);
     match column.ty {
         Type::Bool => out.push(0),
         Type::Utf8 => out.push(1),
@@ -125,19 +113,18 @@ fn push_column(out: &mut Vec<u8>, column: &Column) {
         }
     }
     out.push(u8::from(column.nullable));
-    push_var(out, column.chunks.len() as u64);
-    for chunk in &column.chunks {
+    push_var_list(out, &column.chunks, |chunk, out| {
         push_var(out, chunk.rows);
         push_span(out, chunk.segment);
-        // One more than its place, and 0 for none.
-        push_var(out, chunk.dictionary.map_or(0, |of| u64::from(of) + 1));
-    }
-    push_var(out, column.dictionaries.len() as u64);
-    for dictionary in &column.dictionaries {
+        push_option(out, chunk.dictionary, |out, of| {
+            push_var(out, u64::from(of))
+        });
+    });
+    push_var_list(out, &column.dictionaries, |dictionary, out| {
         push_span(out, dictionary.segment);
         push_var(out, dictionary.len);
         push_ptype(out, dictionary.codes);
-    }
+    });
 }
 
 fn read_column(cur: &mut Cursor<'_>) -> Result<Column, Malformed> {
@@ -149,14 +136,15 @@ fn read_column(cur: &mut Cursor<'_>) -> Result<Column, Malformed> {
             1 => Type::Utf8,
             2 => Type::Binary,
             3 => Type::Number(read_ptype(cur)?),
-            tag => return crate::program::error::unknown("Vortex column type", tag),
+            tag => return unknown("Vortex column type", tag),
         },
         nullable: cur.flag("whether a Vortex column has NULLs")?,
         chunks: cur.var_list(|cur| {
             Ok(Chunk {
                 rows: cur.var()?,
                 segment: read_span(cur)?,
-                dictionary: cur.var_u32()?.checked_sub(1),
+                dictionary: cur
+                    .option("whether a Vortex chunk has a dictionary", Cursor::var_u32)?,
             })
         })?,
         dictionaries: cur.var_list(|cur| {
@@ -189,19 +177,14 @@ impl VortexInput {
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
         push_var(out, u64::from(self.source));
         push_var(out, self.file.rows);
-        push_var(out, self.file.columns.len() as u64);
-        for column in &self.file.columns {
-            push_column(out, column);
-        }
-        push_var(out, self.file.arrays.len() as u64);
-        for id in &self.file.arrays {
-            push_text(out, id);
-        }
-        push_var(out, self.splits.len() as u64);
-        for split in &self.splits {
+        push_var_list(out, &self.file.columns, |column, out| {
+            push_column(out, column)
+        });
+        push_var_list(out, &self.file.arrays, |id, out| push_str(out, id));
+        push_var_list(out, &self.splits, |split, out| {
             push_var(out, split.start);
             push_var(out, split.end);
-        }
+        });
         push_var(out, self.memory_bytes);
     }
 
@@ -249,9 +232,9 @@ mod tests {
                 codes: PType::U16,
             }],
         };
-        let numbers = PTYPES.map(Type::Number);
+        let numbers = (0..11).map(|tag| read_ptype(&mut Cursor::new(&[tag])).unwrap());
         let types = [Type::Bool, Type::Utf8, Type::Binary];
-        let columns = types.into_iter().chain(numbers).zip(0..);
+        let columns = types.into_iter().chain(numbers.map(Type::Number)).zip(0..);
         let input = VortexInput {
             source: 3,
             file: Arc::new(Footer {
@@ -280,5 +263,39 @@ mod tests {
         assert_eq!(batch_rows(105, 32_768), 2048);
         assert_eq!(batch_rows(10_000, 32_768), 1024);
         assert_eq!(batch_rows(1, 100), 100);
+    }
+
+    /// A segment's dictionary is in no footer: its size is that of its rows, or of its type.
+    #[test]
+    fn numbers_have_room_for_a_dictionary() {
+        let column = |ty, rows| Column {
+            id: 0,
+            name: "c".to_owned(),
+            ty,
+            nullable: false,
+            chunks: vec![Chunk {
+                rows,
+                segment: Span { offset: 0, len: 1 },
+                dictionary: None,
+            }],
+            dictionaries: Vec::new(),
+        };
+        let room = |columns| {
+            values_room(&Footer {
+                rows: 1 << 17,
+                columns,
+                arrays: Vec::new(),
+            })
+        };
+        let long = column(Type::Number(PType::I64), 1 << 17);
+        let short = column(Type::Number(PType::U16), 1 << 17);
+        let text = column(Type::Utf8, 1 << 17);
+        assert_eq!(room(vec![long.clone()]), (1 << 17) * VALUE_BYTES);
+        assert_eq!(room(vec![short]), (1 << 16) * VALUE_BYTES);
+        assert_eq!(
+            room(vec![text.clone(), long]),
+            room(vec![text]) + (1 << 17) * VALUE_BYTES
+        );
+        assert_eq!(room(vec![column(Type::Bool, 9)]), 0);
     }
 }

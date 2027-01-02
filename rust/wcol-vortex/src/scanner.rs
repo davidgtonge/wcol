@@ -574,7 +574,7 @@ impl Footer {
 
 fn short_of(needed: usize, has: usize, (bytes, name, segment): (usize, &str, usize)) -> WcolError {
     let why = format!(
-        "Vortex: the scan needs {needed} bytes and has {has}. Column {name} takes {bytes}, and its \
+        "Vortex: reading the file needs {needed} bytes, and the scan has {has} for it. Column {name} takes {bytes}, and its \
          largest segment, which is held whole, is {segment} of them"
     );
     WcolError::new(ErrorClass::Refused, why)

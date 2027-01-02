@@ -182,6 +182,13 @@ jobs:
         run: |
           (cd rust && cargo build --release --locked -p wcol --bin wcol -p wcol-remote --example serve_files)
           scripts/remote-answers.sh rust/target/release/wcol rust/target/release/examples/serve_files
+      # So that it grows only on purpose: the limit is about 3% over what it is (docs/ci.md).
+      - name: The command's size
+        if: ${{ !cancelled() && matrix.arch == 'x86-64' }}
+        run: |
+          bytes=$(stat -c %s rust/target/release/wcol)
+          echo "wcol is $bytes bytes, of 8900000 at most"
+          [ "$bytes" -le 8900000 ]
 
   # Nothing may be killed or answer wrong in a container that Linux holds to little memory: 20
   # million rows, which spill, and an export. Nothing here may read the container's counters as it

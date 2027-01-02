@@ -154,7 +154,7 @@ def long(rng):
             "day": pa.array([15_000 + i // 10_000 for i in range(rows)], pa.uint16()),
             "code": pa.array(spread(some(lambda: rng.randrange(40))), pa.int16()),
             "amount": pa.array(spread(some(lambda: rng.randrange(-(2**40), 2**40))), pa.int64()),
-            "price": pa.array(spread(some(lambda: rng.randrange(1000) / 4)), pa.float64()),
+            "price": pa.array(spread(some(rng.random)), pa.float64()),
             "paid": pa.array(spread(some(lambda: rng.random() < 0.5)), pa.bool_()),
             "word": pa.array(spread(lambda: rng.choice(words)), pa.string()),
             "page": pa.array(spread(some(lambda: f"https://example.com/{rng.randrange(10**6)}")), pa.string()),

@@ -10,6 +10,7 @@ use crate::plan::refusal::bad_input;
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::error::WcolResult;
+use wcol_exec::program::codec::push_bytes;
 use wcol_exec::program::result_columns::{encode_result_columns, ResultColumn};
 use wcol_parquet::Plan;
 
@@ -19,15 +20,8 @@ fn encode_graph_with_columns(
     columns: &[ResultColumn],
 ) -> WcolResult<Vec<u8>> {
     let mut out = encode_execution_plan_wire(exec)?;
-    let columns = encode_result_columns(columns);
-    out.extend_from_slice(&(columns.len() as u32).to_le_bytes());
-    out.extend_from_slice(&columns);
+    push_bytes(&mut out, &encode_result_columns(columns));
     Ok(out)
-}
-
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(bytes);
 }
 
 fn push_group_bytes(out: &mut Vec<u8>, groups: GroupBytes) {

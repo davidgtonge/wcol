@@ -20,8 +20,8 @@ use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::scan::program::csv;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
-    chunk_columns, groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable,
-    SCAN_BYTES_LIMIT,
+    chunk_columns, groups_footer, largest, size_scan, Dictionaries, Reads, ScannerSettings,
+    Unscannable, SCAN_BYTES_LIMIT,
 };
 #[cfg(feature = "vortex")]
 use wcol_exec::tasks::scan::program::vortex;
@@ -257,24 +257,10 @@ fn fit_scan(
     floor: impl Fn(usize) -> WcolResult<Option<usize>>,
 ) -> WcolResult<usize> {
     const MIB: usize = 1 << 20;
-    let fits = |mib: usize| -> WcolResult<bool> {
-        Ok(floor(mib * MIB)?.is_none_or(|floor| floor <= memory))
-    };
-    let most = SCAN_BYTES_LIMIT / MIB;
-    if fits(most)? {
-        return Ok(SCAN_BYTES_LIMIT);
-    }
-    // `fits(low)` (a limit of nothing scans nothing) and not `fits(high)`.
-    let (mut low, mut high) = (0, most);
-    while high - low > 1 {
-        let mid = low + (high - low) / 2;
-        if fits(mid)? {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    Ok(match low {
+    let fitting = largest(SCAN_BYTES_LIMIT / MIB, |mib| {
+        floor(mib * MIB).map(|floor| floor.is_none_or(|floor| floor <= memory))
+    })?;
+    Ok(match fitting {
         0 => SCAN_BYTES_LIMIT,
         mib => mib * MIB,
     })

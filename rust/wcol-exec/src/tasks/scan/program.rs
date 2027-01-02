@@ -13,8 +13,6 @@ pub mod told;
 pub mod vortex;
 mod wire;
 
-#[cfg(any(feature = "csv", feature = "native"))]
-use wire::push_var_ids;
 #[cfg(any(feature = "csv", feature = "native", feature = "vortex"))]
 use wire::read_source;
 pub(crate) use wire::{decode_output, encode_output};

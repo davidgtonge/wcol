@@ -19,9 +19,9 @@ use wcol_remote::s3::{Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
-#[cfg(feature = "vortex")]
-use crate::footer::is_vortex;
-use crate::footer::{footer_range, is_csv, not_parquet};
+#[cfg(not(feature = "vortex"))]
+use crate::footer::vortex_not_built;
+use crate::footer::{footer_range, is_csv, is_vortex, not_parquet};
 use crate::open_file::{elsewhere, Elsewhere, OpenFile, Place, RemoteVersion, ToOpen};
 use crate::query::{Table, Tables, REMOTE_READS};
 use wcol_host::run_native::RangeRead;
@@ -167,6 +167,10 @@ fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
         return refused(
             "a CSV file is read only from this machine, not from S3 or a URL: copy it here first",
         );
+    }
+    #[cfg(not(feature = "vortex"))]
+    if is_vortex(Path::new(path)) {
+        return Err(vortex_not_built());
     }
     #[cfg(feature = "vortex")]
     if is_vortex(Path::new(path)) {

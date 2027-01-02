@@ -66,6 +66,7 @@ pub use footer_plan::{
     plan_footer, Leaf, Plan,
 };
 pub use fusion::{plan_fusion, ColumnRole, Fusion, FusionPlan, Listed};
+pub use page::{NestedColumn, NestedError, NestedFile, Slot, Value};
 pub use scanner::Scanner;
 pub use schedule::Op;
 #[cfg(feature = "test-support")]

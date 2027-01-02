@@ -3,7 +3,7 @@
 
 use wcol_parquet::Budgets;
 
-use crate::program::codec::push_var;
+use crate::program::codec::{push_var, push_var_ids, push_var_list};
 use crate::program::cursor::Cursor;
 use crate::program::error::Malformed;
 
@@ -41,15 +41,14 @@ impl HeldInput {
 
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
         push_var(out, u64::from(self.source));
-        super::push_var_ids(out, &self.columns);
+        push_var_ids(out, &self.columns);
         push_var(out, u64::from(self.text_bytes));
         push_var(out, u64::from(self.copied));
-        push_var(out, self.parts.len() as u64);
-        for part in &self.parts {
+        push_var_list(out, &self.parts, |part, out| {
             for field in [part.chunk, part.start, part.rows] {
                 push_var(out, u64::from(field));
             }
-        }
+        });
     }
 
     pub(super) fn decode(cur: &mut Cursor<'_>) -> Result<Self, Malformed> {

@@ -14,15 +14,17 @@ use super::{
 };
 use crate::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, decode_window, encode_agg,
-    encode_literal_list, encode_predicate, encode_sort_key, encode_window, push_u32, push_u64,
-    push_var, push_var_signed,
+    encode_literal_list, encode_predicate, encode_sort_key, encode_window, push_bytes, push_list,
+    push_option, push_u32, push_u32_list, push_u64, push_var, push_var_ids, push_var_list,
+    push_var_signed,
 };
 use crate::program::compute::{decode_computed, encode_computed};
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
 use crate::program::native::NativeHost;
 use crate::program::stream_program::{decode_catalog, encode_catalog, plan_header, OP_SCAN};
-use crate::program::types::{ClaimUnit, SortKey};
+use crate::program::tagged;
+use crate::program::types::ClaimUnit;
 use crate::tasks::finalise::coordinator::{
     push_export_columns, push_export_format, read_export_columns, read_export_format,
 };
@@ -36,20 +38,13 @@ const SCAN_WIRE_VERSION: u8 = 22;
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = Vec::new();
     encode_source(&program.source, &mut body);
-    push_u32(&mut body, program.computed.len() as u32);
-    for computed in &program.computed {
-        encode_computed(computed, &mut body);
-    }
-    push_u32(&mut body, program.filter.len() as u32);
-    for predicate in &program.filter {
-        encode_predicate(predicate, &mut body);
-    }
+    push_list(&mut body, &program.computed, encode_computed);
+    push_list(&mut body, &program.filter, encode_predicate);
     encode_output(&program.output, &mut body);
     let mut out = plan_header(OP_SCAN, SCAN_WIRE_VERSION);
     out.extend_from_slice(&program.batch_rows.to_le_bytes());
     encode_catalog(&mut out, &program.catalog);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
+    push_bytes(&mut out, &body);
     out
 }
 
@@ -80,11 +75,10 @@ fn read_program(cur: &mut Cursor<'_>) -> Result<ScanProgram, Malformed> {
 }
 
 fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
-    push_var(out, source.claim_units.len() as u64);
-    for unit in &source.claim_units {
+    push_var_list(out, &source.claim_units, |unit, out| {
         push_var(out, u64::from(unit.id));
         push_var_ids(out, &unit.members);
-    }
+    });
     match &source.input {
         ScanInput::Parquet(parquet) => {
             out.push(0);
@@ -132,51 +126,45 @@ pub(super) fn read_source(cur: &mut Cursor<'_>) -> Result<u16, Malformed> {
     u16::try_from(cur.var()?).map_err(|_| Malformed::Invalid("a source past 16 bits"))
 }
 
+tagged!(push_page_ranges, read_page_ranges: PageRanges, "belief in page ranges" {
+    0 => PageRanges::Believed,
+    1 => PageRanges::Ignored,
+});
+tagged!(push_route, read_route: Route, "route of a combine" {
+    0 => Route::Key,
+    1 => Route::Group,
+});
+
 fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) {
     encode_scanner_settings(scan, out);
-    push_var(out, groups.len() as u64);
-    for group in groups {
+    push_var_list(out, groups, |group, out| {
         push_var(out, u64::from(group.source));
         push_var(out, u64::from(group.row_group));
         push_var(out, group.rows);
-        push_var(out, group.chunks.len() as u64);
-        for chunk in &group.chunks {
+        push_var_list(out, &group.chunks, |chunk, out| {
             push_var(out, u64::from(chunk.column));
             push_var(out, chunk.offset);
             push_var_signed(out, i64::from(chunk.codec));
             push_var(out, u64::from(chunk.length));
             push_var(out, chunk.uncompressed.map_or(0, NonZeroU64::get));
-            push_option(out, chunk.encodings);
-            push_option(out, chunk.dictionary_bytes);
-            out.push(match chunk.page_ranges {
-                PageRanges::Believed => 0,
-                PageRanges::Ignored => 1,
+            push_option(out, chunk.encodings, push_var);
+            push_option(out, chunk.dictionary_bytes, push_var);
+            push_page_ranges(out, chunk.page_ranges);
+            push_option(out, chunk.int_range, |out, (min, max)| {
+                push_var_signed(out, min);
+                push_var_signed(out, max);
             });
-            match chunk.int_range {
-                None => out.push(0),
-                Some((min, max)) => {
-                    out.push(1);
-                    push_var_signed(out, min);
-                    push_var_signed(out, max);
-                }
-            }
-        }
-        push_var(out, group.deleted.len() as u64);
+        });
         let mut next = 0;
-        for &row in group.deleted.iter() {
+        push_var_list(out, &group.deleted, |&row, out| {
             push_var(out, u64::from(row - next));
             next = row + 1;
-        }
-        push_var(out, group.constants.len() as u64);
-        for (column, value) in group.constants.iter() {
+        });
+        push_var_list(out, &group.constants, |(column, value), out| {
             push_var(out, u64::from(*column));
-            out.push(u8::from(value.is_some()));
-            if let Some(value) = value {
-                push_u32(out, value.len() as u32);
-                out.extend_from_slice(value);
-            }
-        }
-    }
+            push_option(out, value.as_deref(), push_bytes);
+        });
+    });
 }
 
 fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
@@ -196,10 +184,7 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
                     uncompressed: NonZeroU64::new(cur.var()?),
                     encodings: cur.option("option's flag", Cursor::var)?,
                     dictionary_bytes: cur.option("option's flag", Cursor::var)?,
-                    page_ranges: cur.tag(
-                        &[PageRanges::Believed, PageRanges::Ignored],
-                        "belief in page ranges",
-                    )?,
+                    page_ranges: read_page_ranges(cur)?,
                     int_range: cur.option("integer range's flag", |cur| {
                         Ok((cur.var_signed()?, cur.var_signed()?))
                     })?,
@@ -228,15 +213,9 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
 
 fn encode_combine(combine: &Combine, out: &mut Vec<u8>) {
     push_u32_list(out, &combine.group_by);
-    push_u32(out, combine.aggregates.len() as u32);
-    for agg in &combine.aggregates {
-        encode_agg(agg, out);
-    }
+    push_list(out, &combine.aggregates, encode_agg);
     push_u32(out, combine.partitions);
-    out.push(match combine.route {
-        Route::Key => 0,
-        Route::Group => 1,
-    });
+    push_route(out, combine.route);
     push_u64(out, combine.table_bytes);
     push_u64(out, combine.smallest.unwrap_or(0));
 }
@@ -248,7 +227,7 @@ fn decode_combine(cur: &mut Cursor<'_>) -> Result<Combine, Malformed> {
     if partitions == 0 {
         return Err(Malformed::Invalid("a combine into no partitions"));
     }
-    let route = cur.tag(&[Route::Key, Route::Group], "route of a combine")?;
+    let route = read_route(cur)?;
     Ok(Combine {
         group_by,
         aggregates,
@@ -267,10 +246,7 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
         }
         ScanOutput::Combine(combines) => {
             out.push(2);
-            push_u32(out, combines.len() as u32);
-            for combine in combines {
-                encode_combine(combine, out);
-            }
+            push_list(out, combines, encode_combine);
         }
         ScanOutput::Rows(rows) => {
             out.push(1);
@@ -280,7 +256,7 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                 Keep::Top(top) => {
                     out.push(1);
                     push_u64(out, top.n);
-                    push_sort_keys(out, &top.keys);
+                    push_list(out, &top.keys, encode_sort_key);
                 }
                 Keep::Any(n) => {
                     out.push(2);
@@ -301,11 +277,8 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                 RowSend::Coordinator => out.push(0),
                 RowSend::Ranges { keys, splits } => {
                     out.push(1);
-                    push_sort_keys(out, keys);
-                    push_u32(out, splits.len() as u32);
-                    for split in splits {
-                        encode_literal_list(split, out);
-                    }
+                    push_list(out, keys, encode_sort_key);
+                    push_list(out, splits, |split, out| encode_literal_list(split, out));
                 }
                 RowSend::Parquet {
                     format,
@@ -401,35 +374,4 @@ pub(crate) fn decode_output(cur: &mut Cursor<'_>) -> Result<ScanOutput, Malforme
         }
         tag => return unknown("scan output", tag),
     })
-}
-
-fn push_u32_list(out: &mut Vec<u8>, values: &[u32]) {
-    push_u32(out, values.len() as u32);
-    for value in values {
-        push_u32(out, *value);
-    }
-}
-
-fn push_sort_keys(out: &mut Vec<u8>, keys: &[SortKey]) {
-    push_u32(out, keys.len() as u32);
-    for key in keys {
-        encode_sort_key(key, out);
-    }
-}
-
-pub(super) fn push_var_ids(out: &mut Vec<u8>, ids: &[u32]) {
-    push_var(out, ids.len() as u64);
-    for id in ids {
-        push_var(out, u64::from(*id));
-    }
-}
-
-fn push_option(out: &mut Vec<u8>, value: Option<u64>) {
-    match value {
-        None => out.push(0),
-        Some(value) => {
-            out.push(1);
-            push_var(out, value);
-        }
-    }
 }

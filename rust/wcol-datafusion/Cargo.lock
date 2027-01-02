@@ -2717,6 +2717,7 @@ dependencies = [
  "miniz_oxide",
  "wcol-data",
  "wcol-predicate",
+ "wcol-snappy",
  "xxhash-rust",
  "zstd-sys",
 ]
@@ -2742,6 +2743,10 @@ dependencies = [
  "rustc-hash",
  "wcol-data",
 ]
+
+[[package]]
+name = "wcol-snappy"
+version = "0.1.0"
 
 [[package]]
 name = "web-time"

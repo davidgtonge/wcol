@@ -656,3 +656,65 @@ fn a_join_reads_only_the_keys_its_small_side_sent_where_it_drops_the_others() {
         );
     }
 }
+
+/// What a LIMIT keeps of a join's groups, which a step may find by their ids before any name beside
+/// those is read: of ids with one row each and, which no footer says, of some with two, alike or not;
+/// of groups that tie, past an OFFSET, and where the order puts NULLs first.
+#[test]
+fn a_limit_keeps_the_same_groups_whether_or_not_ids_repeat() {
+    const IDS: i64 = 210_000;
+    const SOLD: i64 = 60_000;
+    type Group = (i64, String, i64, Option<i64>);
+    let small = |repeated: i64| {
+        let ids = (0..IDS).map(|id| (Some(id), id % 10));
+        let again = (0..repeated).map(|id| (Some(id), id % 10 + id % 2 * 10));
+        // So that there are more integers between the ends than rows.
+        ids.chain(again).chain([(Some(2 * IDS), 1), (None, 1)])
+    };
+    let big = || (0..BIG_ROWS).map(|row| ((row % 50 != 7).then_some(row * 7_919 % SOLD), row % 4));
+    let mut sold = BTreeMap::<i64, (i64, Option<i64>)>::new();
+    for (id, value) in big().filter_map(|(id, value)| Some((id?, value))) {
+        let (sum, most) = sold.entry(id).or_default();
+        *sum += value;
+        *most = (*most).max((value > 2).then_some(value));
+    }
+    for repeated in [0, 1, 40] {
+        let rows = (big().collect(), small(repeated).collect());
+        let (_paths, tables) = files(&format!("top-{repeated}"), &rows);
+        let mut groups: Vec<Group> = (rows.1.iter())
+            .filter_map(|&(id, value)| {
+                let (sum, most) = *sold.get(&id?)?;
+                Some((id?, value.to_string(), sum, most))
+            })
+            .collect();
+        groups.sort();
+        // Two rows of an id that are alike are of one group, which has its orders twice.
+        groups.dedup_by(|(id, name, sum, _), group| {
+            let is_same = (*id, &*name) == (group.0, &group.1);
+            group.2 += if is_same { *sum } else { 0 };
+            is_same
+        });
+        let mut check = |order: &str, [limit, offset]: [usize; 2], rank: fn(&_) -> [i64; 2]| {
+            groups.sort();
+            groups.sort_by_key(rank);
+            let sql = format!(
+                "SELECT small.k, small.n, SUM(big.v) AS s, \
+                 MAX(CASE WHEN big.v > 2 THEN big.v END) AS m \
+                 FROM small JOIN big ON small.k = big.k GROUP BY small.k, small.n \
+                 ORDER BY {order} LIMIT {limit} OFFSET {offset}"
+            );
+            let kept = serde_json::json!(groups[offset..offset + limit]);
+            for memory in [1 << 30, 64 << 20] {
+                let found = answer(&tables, &sql, memory);
+                assert_eq!(found, kept, "{repeated}, {sql}, {memory}");
+            }
+        };
+        check("s DESC", [20, 3], |(_, _, sum, _): &Group| [-sum, 0]);
+        check("s + 1, small.k DESC", [5, 1_000], |(id, _, sum, _)| {
+            [*sum, -id]
+        });
+        check("m DESC NULLS FIRST, 1", [9, 0], |(.., most)| {
+            [-most.unwrap_or(9), 0]
+        });
+    }
+}

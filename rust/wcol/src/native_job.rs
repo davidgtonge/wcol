@@ -21,8 +21,8 @@ use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{
-    has_extras, plan_next, plan_next_within, Extras, Gave, JobPlan, JsonGraph, Made, ParquetGraph,
-    PlanRequest, Savings, Stage,
+    fewer_extras, plan_next, plan_next_within, Extras, Gave, JobPlan, JsonGraph, Made,
+    ParquetGraph, PlanRequest, Savings, Stage,
 };
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
 
@@ -382,7 +382,7 @@ pub(crate) struct Steps {
 ///
 /// The steps that only spare time take memory, and may compute of rows that the query's joins drop,
 /// where a text may be no number: a job of which a step fails for either with them, or whose last
-/// graph has no room for its floors, runs again from its start without.
+/// graph has no room for its floors, runs again from its start with fewer ([`fewer_extras`]).
 pub(crate) fn run_steps(
     request: &PlanRequest,
     job: &JobPlan,
@@ -390,29 +390,37 @@ pub(crate) fn run_steps(
     check: impl Fn(&JobPlan, u64) -> Option<Checked>,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Steps> {
-    let mut run = |job, extras| {
+    let mut run = |job: &JobPlan, extras| {
         let plan =
             |steps: &[Gave<'_>], most_tasks| plan(request, steps, Savings { most_tasks, extras });
         run_each(job, plan, &check, &mut run_graph)
     };
-    let ran = run(job, Extras::Planned);
-    let failed = match &ran {
-        Ok(steps) => !steps.runs,
-        Err(why) => matches!(why.class(), ErrorClass::Refused | ErrorClass::BadInput),
-    };
-    if !failed || !has_extras(request)? {
-        return ran;
+    let mut extras = Extras::Planned;
+    let mut ran = run(job, extras);
+    loop {
+        let failed = match &ran {
+            Ok(steps) => !steps.runs,
+            Err(why) => matches!(why.class(), ErrorClass::Refused | ErrorClass::BadInput),
+        };
+        let fewer = match failed {
+            true => fewer_extras(request, extras)?,
+            false => None,
+        };
+        let Some(fewer) = fewer else {
+            return ran;
+        };
+        drop(ran);
+        extras = fewer;
+        let savings = Savings {
+            extras,
+            ..Savings::default()
+        };
+        let job = plan(request, &[], savings)?;
+        ran = run(&job, extras).map(|mut steps| {
+            steps.last.get_or_insert(job);
+            steps
+        });
     }
-    drop(ran);
-    let extras = Extras::LeftOut;
-    let savings = Savings {
-        extras,
-        ..Savings::default()
-    };
-    let job = plan(request, &[], savings)?;
-    let mut steps = run(&job, extras)?;
-    steps.last.get_or_insert(job);
-    Ok(steps)
 }
 
 /// What a step gave, which the plans after it read.
@@ -611,7 +619,7 @@ pub fn task_kind(program: &TaskProgram) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::fs::File;
     use std::path::Path;
     use std::sync::Arc;
@@ -893,6 +901,58 @@ mod tests {
         let plan = |most| plan_next_within(&request, &steps, savings(most));
         let fitted = fewer(&tested, &steps, plan, full).unwrap();
         assert!(fitted.smaller.is_none() && fitted.runs);
+    }
+
+    /// A job whose steps fail is left as many of them as it had without the one that finds the groups
+    /// that its LIMIT keeps, so that one that runs without that step runs with it too, and then with
+    /// none, once. One with no such step has nothing between its steps and none.
+    #[test]
+    fn a_refused_job_leaves_out_the_groups_of_its_limit_first() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let hits = File::open(root.join("data/hits_subset_500k.parquet")).unwrap();
+        let tables = [NativeTable::one("hits"), NativeTable::one("sold")];
+        let hints = PlannerHints {
+            graph_rows: Some(LOCAL_GRAPH_ROWS),
+            ..PlannerHints::native(Some(1 << 30))
+        };
+        let left_out = |order: &str| {
+            let sql = format!(
+                "SELECT hits.WatchID, hits.URL, SUM(sold.Age) AS s FROM hits JOIN sold \
+                 ON hits.WatchID = sold.OS GROUP BY hits.WatchID, hits.URL ORDER BY {order}"
+            );
+            let request = PlanRequest {
+                max_nodes: 4,
+                batch_rows: 1024,
+                job: json_job(&tables, &sql, 10, hints),
+                files: [&hits, &hits]
+                    .map(|file| TableFile::Parquet(footer(file).unwrap()))
+                    .into(),
+                statistics: Vec::new(),
+                iceberg: Vec::new(),
+                append: None,
+                min_bytes_per_node: None,
+                hash_reducers: None,
+            };
+            let job = plan(&request).unwrap();
+            let asked = RefCell::new(Vec::new());
+            let plan = |request: &_, steps: &[Gave<'_>], savings: Savings| {
+                asked.borrow_mut().push(savings.extras);
+                plan_next_within(request, steps, savings)
+            };
+            let no_room = |_: &_, _| {
+                Some(Checked {
+                    tasks: 1,
+                    floors: 1,
+                    memory: 0,
+                    runs: false,
+                })
+            };
+            let refused = |_: &_, _: &mut _| Err(WcolError::new(ErrorClass::Refused, "no room"));
+            run_steps(&request, &job, plan, no_room, refused).unwrap();
+            asked.into_inner()
+        };
+        assert_eq!(left_out("s LIMIT 20"), [Extras::NoTop, Extras::LeftOut]);
+        assert_eq!(left_out("s, URL LIMIT 20"), [Extras::LeftOut]);
     }
 
     #[test]

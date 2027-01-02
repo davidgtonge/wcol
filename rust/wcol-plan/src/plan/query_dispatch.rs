@@ -27,8 +27,8 @@ use crate::plan::result::{
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, check_names, name_unnested, parse_of, plan_lowered, set_clock,
-    unnest, Column, Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem,
-    Sql, TableShape, Written,
+    unnest, Column, Dialect, ExtraSteps, Names, NumberKind, Numbers, OutputItem, PlanError, Query,
+    SelectItem, Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use std::borrow::Cow;
@@ -287,10 +287,10 @@ pub(crate) fn parse_sql<'s>(
     sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
-    graph_rows: Option<u64>,
+    extra_steps: Option<ExtraSteps>,
 ) -> WcolResult<Written<'s>> {
     unnest(
-        parse_arranged(sql, tables, names, graph_rows)?,
+        parse_arranged(sql, tables, names, extra_steps)?,
         tables,
         names,
     )
@@ -303,7 +303,7 @@ pub(crate) fn parse_arranged<'s>(
     sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
-    graph_rows: Option<u64>,
+    extra_steps: Option<ExtraSteps>,
 ) -> WcolResult<Written<'s>> {
     let mut written = parse_of(sql.text, sql.home, tables, names)?;
     check_names(sql.text)?;
@@ -317,7 +317,7 @@ pub(crate) fn parse_arranged<'s>(
         Dialect::Trino => from_trino(&mut written, sql.text, tables, names)
             .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
     }
-    arrange(&mut written, tables, names, graph_rows).map_err(sql_error)?;
+    arrange(&mut written, tables, names, extra_steps).map_err(sql_error)?;
     Ok(written)
 }
 

@@ -11,9 +11,13 @@ use super::inline::has_window;
 use super::keys_within::beside;
 use super::nest_join::{named, nests_reader, reads_only, tables, tables_of};
 use super::order_joins::{JoinGraph, Leaf};
+use super::top_first::{self, top_first};
 use super::unnest::{derived, keep_names};
 use super::walk::{children, visit_mut};
-use super::{AggFn, Expr, Ident, Join, JoinKind, Joined, Names, SelectItem, Source, Stem, Written};
+use super::{
+    AggFn, Expr, ExtraSteps, Ident, Join, JoinKind, Joined, Names, SelectItem, Source, Stem,
+    Written,
+};
 use wcol_predicate::CmpOp;
 
 /// The rows that a key has to have on average in its table for them to be grouped first. Rows of
@@ -57,11 +61,11 @@ fn named_by<'q, 'a>(query: &'q Written<'a>) -> impl Iterator<Item = &'q Expr<'a>
 /// that only its aggregates read grouped before it, by the one column that equates them with the
 /// others. `None` where there is no such column, or an aggregate that groups' own do not add up to;
 /// where a test drops rows of the others, which the groups would be made for too; or where that
-/// spares the join less than `graph_rows`, which the step that makes the groups is worth.
+/// spares the join less than the step that makes the groups is worth.
 pub(super) fn group_first<'a>(
     query: &Written<'a>,
     joins: JoinGraph<'a, '_>,
-    graph_rows: u64,
+    steps: ExtraSteps,
     names: &'a Names,
 ) -> Option<Written<'a>> {
     let Source::Join(join) = &query.from.source else {
@@ -89,13 +93,16 @@ pub(super) fn group_first<'a>(
     let from = link.leaves.into_iter().find(|&at| is_named[at])?;
     let (to, key, by) = link.from(from)?;
     let values = key_column(by, &leaves[to])?.1?;
-    let worth = graph_rows as f64;
+    let worth = steps.graph_rows as f64;
     // Fewer rows than that are looked up by the others' scans, which is no join to spare.
     let is_joined = pads || leaves[from].rows >= worth;
     if !is_joined || leaves[to].kept < worth || leaves[to].rows < ROWS_A_KEY * values {
         return None;
     }
 
+    let links: Vec<_> = across.iter().chain(&within).collect();
+    let find_top =
+        (steps.find_top).filter(|_| !pads && top_first::pays(query, &leaves, &is_named, &links));
     let (named, grouped): (Vec<_>, Vec<_>) =
         (leaves.into_iter().zip(&is_named)).partition(|(_, is_named)| **is_named);
     let of: Vec<_> = (grouped.iter())
@@ -161,7 +168,8 @@ pub(super) fn group_first<'a>(
         swapped: join.swapped,
         looked_up: false,
     }));
-    Some(joined)
+    let first = find_top.and_then(|_| top_first(&joined, key, names));
+    Some(first.unwrap_or(joined))
 }
 
 /// The `func` of all the rows of some groups, from `of_each`, that of each group's: `None` where
@@ -176,7 +184,7 @@ pub(super) fn added_up<'a>(func: AggFn, of_each: Expr<'a>) -> Option<Expr<'a>> {
 }
 
 /// Whether `expr` reads a column of `tables` other than for an aggregate.
-fn reads_beside_aggregates(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
+pub(super) fn reads_beside_aggregates(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
     match expr {
         Expr::Agg { .. } => false,
         Expr::Qualified { table, .. } => named(*table, tables),

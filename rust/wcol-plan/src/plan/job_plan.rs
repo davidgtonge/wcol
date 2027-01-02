@@ -50,7 +50,9 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::check_exported;
 use crate::plan::sources::{SourceTable, Sources};
-use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
+use crate::plan::sql_parser::{
+    inline, ExtraSteps, KMeansOptions, Names, OutputItem, Query, Reads, Sql,
+};
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::{result_types, ResultType};
 pub use crate::plan::subquery::Gave;
@@ -58,6 +60,7 @@ use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_exec::program::native::NativeHost;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
 use wcol_exec::tasks::reduce::program::SpillTarget;
@@ -179,15 +182,33 @@ pub struct Savings {
     pub extras: Extras,
 }
 
-/// The steps that only make a job faster ([`has_extras`]): those that find the sets its joins
-/// imply, read the tables its scans look up, and group rows before a join. Which of them run is
-/// known only by planning with them, so each of a job's graphs is planned with the same.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The steps that only make a job faster ([`fewer_extras`]): those that find the sets its joins
+/// imply, read the tables its scans look up, group rows before a join, and find the groups that a
+/// LIMIT keeps. Which of them run is known only by planning with them, so each of a job's graphs is
+/// planned with the same. In order, from the most of them to none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Extras {
     /// Those that repay their graphs.
     #[default]
     Planned,
+    /// Those, but for one that finds the groups that a LIMIT keeps.
+    NoTop,
     LeftOut,
+}
+
+impl Extras {
+    /// The steps that a job of `hints` may have.
+    fn of(self, hints: &PlannerHints) -> Option<ExtraSteps> {
+        let find_top = match self {
+            Self::Planned => NativeHost::HERE,
+            Self::NoTop => None,
+            Self::LeftOut => return None,
+        };
+        (hints.graph_rows).map(|graph_rows| ExtraSteps {
+            graph_rows,
+            find_top,
+        })
+    }
 }
 
 /// [`plan_next`], with `savings`.
@@ -199,18 +220,27 @@ pub fn plan_next_within(
     json_at_root(plan_graph(host, steps, savings)?, host.job.hints.host)
 }
 
-/// Whether the job `host` asks for has steps that it can be planned without.
+/// The next of the [`Extras`] after `extras` with which the job `host` asks for has fewer steps:
+/// `None` where it has none to leave out.
 #[cfg(feature = "native")]
-pub fn has_extras(host: &PlanRequest) -> WcolResult<bool> {
+pub fn fewer_extras(host: &PlanRequest, extras: Extras) -> WcolResult<Option<Extras>> {
     let job = &host.job;
     let (JobRequest::Json { sql, .. } | JobRequest::Parquet { sql: Some(sql), .. }) = &job.request
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let sources = job_tables(host)?;
-    let (shapes, names) = (sources.shapes(), [Names::default(), Names::default()]);
-    let arranged = |names, graph_rows| parse_arranged(job.written(sql), &shapes, names, graph_rows);
-    Ok(arranged(&names[0], job.hints.graph_rows)? != arranged(&names[1], None)?)
+    let (shapes, names) = (sources.shapes(), [(); 3].map(|()| Names::default()));
+    let arranged = |names, extras: Extras| {
+        parse_arranged(job.written(sql), &shapes, names, extras.of(&job.hints))
+    };
+    let now = arranged(&names[0], extras)?;
+    for (names, fewer) in names[1..].iter().zip([Extras::NoTop, Extras::LeftOut]) {
+        if fewer > extras && arranged(names, fewer)? != now {
+            return Ok(Some(fewer));
+        }
+    }
+    Ok(None)
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
@@ -273,7 +303,7 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     let batch_rows = host.batch_rows;
     // What a join implies changes no column.
     let config = PhysicalPlannerConfig {
-        graph_rows: None,
+        extra_steps: None,
         ..job_config(host)?
     };
     let mut sources = job_tables(host)?;
@@ -303,9 +333,7 @@ fn plan_graph(host: &PlanRequest, steps: &[Gave<'_>], savings: Savings) -> WcolR
     if let Some(tasks) = savings.most_tasks {
         config.at_most(tasks);
     }
-    if savings.extras == Extras::LeftOut {
-        config.graph_rows = None;
-    }
+    config.extra_steps = savings.extras.of(&job.hints);
     match &job.request {
         #[cfg(not(feature = "kmeans"))]
         JobRequest::CreateModel { .. } => Err(refused(
@@ -478,7 +506,7 @@ fn next_graph<'s>(
     late: Option<Sink>,
 ) -> WcolResult<Next<'s>> {
     let names = Names::default();
-    let written = parse_sql(sql, &sources.shapes(), &names, config.graph_rows)?;
+    let written = parse_sql(sql, &sources.shapes(), &names, config.extra_steps)?;
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),
@@ -734,7 +762,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }
-    config.graph_rows = hints.graph_rows;
+    config.extra_steps = Extras::Planned.of(hints);
     if let Some(rows) = hints.fingerprint_rows {
         config.fingerprint_rows = rows;
     }

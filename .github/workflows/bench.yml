@@ -50,3 +50,44 @@ jobs:
           sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" > /dev/null 2>&1 || sudo apt-get install -y -q linux-tools-azure > /dev/null 2>&1 || true
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
           bash scripts/lab/trace.sh "$RUNNER_TEMP/sf${{ inputs.scale }}" "$RUNNER_TEMP/wcol-new"
+  # The answers of queries whose groups may be found first, against DuckDB 2.0.1's; and the instructions
+  # of TPC-H and ClickBench as the speed gate counts them.
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Data
+        run: |
+          lscpu | grep 'Model name'; cd "$RUNNER_TEMP"; mkdir -p sf t
+          curl -fsSL --retry 5 -o duckdb.tar.gz "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz"
+          echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  duckdb.tar.gz" | sha256sum -c
+          tar xzf duckdb.tar.gz; ./duckdb --version
+          (cd sf && ../duckdb ../gen.db < "$GITHUB_WORKSPACE/rust/wcol-datafusion/bench/tpch.sql" > /dev/null); rm -f gen.db; cp sf/tpch_queries.sql queries.sql
+          ./duckdb < "$GITHUB_WORKSPACE/scripts/lab/gen.sql" > /dev/null; ls -la sf t
+          sudo apt-get update -q > /dev/null && sudo apt-get install -y -q valgrind > /dev/null
+      - name: Build
+        run: |
+          build() {
+            (cd "$1/rust" && export CARGO_TARGET_DIR="$RUNNER_TEMP/target-$2" && cargo build --locked --release -p wcol --features native --bin wcol 2>&1 | tail -1 && cp "$CARGO_TARGET_DIR/release/wcol" "$RUNNER_TEMP/wcol-$2" \
+              && CARGO_PROFILE_RELEASE_STRIP=false cargo build --locked --release -p wcol --features native,alloc-track-native --bin native_bench 2>&1 | tail -1 && cp "$CARGO_TARGET_DIR/release/native_bench" "$RUNNER_TEMP/bench-$2")
+            rm -rf "$RUNNER_TEMP/target-$2"
+          }
+          git worktree add -q "$RUNNER_TEMP/src-base" "${{ inputs.base }}"
+          git apply -R scripts/lab/trace.patch; git status --short
+          build "$RUNNER_TEMP/src-base" base; build "$GITHUB_WORKSPACE" new; sha256sum "$RUNNER_TEMP"/wcol-* "$RUNNER_TEMP"/bench-*
+          if cmp -s "$RUNNER_TEMP/wcol-base" "$RUNNER_TEMP/wcol-new"; then echo "both builds are one program"; exit 1; fi
+      - name: Answers
+        run: |
+          cd "$RUNNER_TEMP"; rnd() { echo "::group::$*"; env DUCK=./duckdb W=2 "${@:4}" python3 "$GITHUB_WORKSPACE/scripts/lab/rnd10.py" "$1" "$2" ./wcol-base ./wcol-new | tee "answers-$3.txt"; echo "::endgroup::"; tail -1 "answers-$3.txt"; }
+          rnd 101 500 found FOCUS=1; rnd 102 700 found-small FOCUS=1 SMALL=1; rnd 103 300 any; rnd 104 300 any-small SMALL=1
+      - name: Instructions
+        if: always()
+        run: |
+          node scripts/lab/catalog.ts > "$RUNNER_TEMP/clickbench.jsonl"; wc -l "$RUNNER_TEMP/clickbench.jsonl"
+          python3 scripts/lab/counts.py "$RUNNER_TEMP" "$RUNNER_TEMP/clickbench.jsonl"

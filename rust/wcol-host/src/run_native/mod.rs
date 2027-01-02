@@ -253,7 +253,8 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
         let (ports, edges) = (&wiring.tasks, wiring.wires.len());
         reserve_to_run(tasks, ports, edges, executor.into(), budget)
     };
-    // A graph with no room for the keys runs without them.
+    // A graph with no room for the keys runs without them: their bits, a 32nd of the budget at
+    // most, are allocated before they are reserved, and then given back.
     let waiting = graph.sent_keys.as_ref().and_then(|keys| {
         let (tasks, told) = keys.told(tasks)?;
         Some((reserve(&tasks).ok()?, Waits::of(keys), told))

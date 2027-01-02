@@ -51,6 +51,7 @@ mod split;
 mod tested;
 #[cfg(test)]
 mod tests;
+mod top_first;
 #[cfg(feature = "trino")]
 mod trino;
 mod union;
@@ -85,6 +86,7 @@ pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
 pub use values::written;
 use wcol_data::catalog::PhysicalType;
+use wcol_exec::program::native::NativeHost;
 
 /// The most values a set is listed as, for an IN to test.
 pub const MAX_LISTED: u64 = 65_536;
@@ -148,18 +150,28 @@ pub enum KeyKind {
     Other,
 }
 
+/// Which steps that only make a job faster it may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtraSteps {
+    /// What one more graph is worth, in rows sent to a join
+    /// ([`PlannerHints::graph_rows`](crate::plan::job::PlannerHints)).
+    pub graph_rows: u64,
+    /// Whether the groups that a LIMIT keeps may be found before what names them is read.
+    pub find_top: Option<NativeHost>,
+}
+
 /// `query`, as parsed, of `tables`: each column named with its table ([`qualify`]) and its JOINs
 /// in the order they run ([`order_joins`]), and tested for the sets they imply where that repays
-/// the graphs it takes, each worth `graph_rows` rows ([`implied`]). The names it makes up are kept
+/// the graphs it takes, of which it may have the `extra_steps`. The names it makes up are kept
 /// in `names`.
 pub fn arrange<'a>(
     query: &mut Written<'a>,
     tables: &[TableShape<'_>],
     names: &'a Names,
-    graph_rows: Option<u64>,
+    extra_steps: Option<ExtraSteps>,
 ) -> Result<(), PlanError> {
     qualify::qualify(query, tables, names)?;
-    order_joins::order_joins(query, tables, names, graph_rows);
+    order_joins::order_joins(query, tables, names, extra_steps);
     Ok(())
 }
 

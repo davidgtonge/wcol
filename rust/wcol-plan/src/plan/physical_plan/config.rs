@@ -3,6 +3,7 @@
 use super::*;
 use crate::plan::range_sort;
 use crate::plan::refusal::bad_input;
+use crate::plan::sql_parser::ExtraSteps;
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::reduce::program::SpillTarget;
@@ -46,9 +47,8 @@ pub struct PhysicalPlannerConfig {
     /// bounds, for a text key to be grouped by its fingerprint
     /// ([`crate::plan::fingerprint_keys`]).
     pub fingerprint_rows: u64,
-    /// What one more graph is worth, in rows sent to a join
-    /// ([`PlannerHints::graph_rows`](crate::plan::job::PlannerHints)).
-    pub graph_rows: Option<u64>,
+    /// The steps that only make a job faster, where the host has said what they are worth.
+    pub extra_steps: Option<ExtraSteps>,
 }
 
 /// The memory a host runs a graph within.
@@ -205,7 +205,7 @@ impl Default for PhysicalPlannerConfig {
             hash_aggregate: HashAggregateConfig::default(),
             max_range_workers: range_sort::MOST,
             fingerprint_rows: FINGERPRINT_ROWS,
-            graph_rows: None,
+            extra_steps: None,
         }
     }
 }

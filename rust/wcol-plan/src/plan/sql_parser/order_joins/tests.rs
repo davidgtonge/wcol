@@ -1,10 +1,15 @@
 use super::super::{arrange, parse_query, KeyKind, Names, TableShape};
 use super::*;
 use wcol_data::catalog::PhysicalType;
+use wcol_exec::program::native::NativeHost;
+
+/// Where `ct` is among the columns of `customer`.
+const CUSTOMER_NAME: usize = 2;
 
 /// TPC-H's shapes, the rows of scale 1, each key's values those of the table it numbers, and a key
-/// drawn at random in `lineitem`, `orders` and `part`, and `ls` again as an INT32. Where keys are `repeated`, each has one value
-/// fewer than the table it numbers has rows, so that no join looks those up.
+/// drawn at random in `lineitem`, `orders` and `part`, `ls` again as an INT32, and a customer's
+/// name. Where keys are `repeated`, each has one value fewer than the table it numbers has rows, so
+/// that no join looks those up.
 fn tables(repeated: bool) -> Vec<TableShape<'static>> {
     let spread = |values: u64| match values {
         6_000_000 if repeated => 1_499_999,
@@ -18,10 +23,14 @@ fn tables(repeated: bool) -> Vec<TableShape<'static>> {
             columns: columns.iter().map(|(name, _)| *name).collect(),
             #[cfg(feature = "trino")]
             alike: Vec::new(),
-            key: Box::new(|_| Some(KeyKind::Integer)),
+            key: Box::new(move |at| match at {
+                CUSTOMER_NAME if name == "customer" => Some(KeyKind::Text),
+                _ => Some(KeyKind::Integer),
+            }),
             stored: (columns.iter())
                 .map(|(name, _)| match *name {
                     "li" => PhysicalType::Int32,
+                    "ct" => PhysicalType::ByteArray,
                     _ => PhysicalType::Int64,
                 })
                 .collect(),
@@ -51,7 +60,11 @@ fn tables(repeated: bool) -> Vec<TableShape<'static>> {
                 ("ow", 1 << 62),
             ],
         ),
-        table("customer", 150_000, &[("ck", 150_000), ("cn", 25)]),
+        table(
+            "customer",
+            150_000,
+            &[("ck", 150_000), ("cn", 25), ("ct", 150_000)],
+        ),
         table("supplier", 10_000, &[("sk", 10_000), ("sn", 25)]),
         table(
             "part",
@@ -67,7 +80,7 @@ pub(in super::super) fn arranged<'a>(sql: &'a str, names: &'a Names) -> Written<
     arranged_with(sql, names, Some(100_000))
 }
 
-/// [`arranged`] for a host to which one more graph is worth `graph_rows`.
+/// [`arranged`] for a native host to which one more graph is worth `graph_rows`.
 pub(in super::super) fn arranged_with<'a>(
     sql: &'a str,
     names: &'a Names,
@@ -92,7 +105,11 @@ fn arranged_of<'a>(
     graph_rows: Option<u64>,
 ) -> Written<'a> {
     let mut query = parse_query(sql).unwrap();
-    arrange(&mut query, tables, names, graph_rows).expect(sql);
+    let extra_steps = graph_rows.map(|graph_rows| ExtraSteps {
+        graph_rows,
+        find_top: NativeHost::HERE,
+    });
+    arrange(&mut query, tables, names, extra_steps).expect(sql);
     query
 }
 
@@ -355,7 +372,7 @@ fn what_an_or_asks_of_each_table_leaves_the_estimate() {
         let scope = Scope {
             names: &names,
             known,
-            graph_rows: None,
+            extra_steps: None,
         };
         order(&mut parse_query(&sql).unwrap(), &scope)
     };

@@ -219,7 +219,8 @@ fn disjunction(
 }
 
 /// An OR of equalities and IN lists on one column, as one IN list of their values, which one
-/// kernel runs: `x = 1 OR x IN (2, 3)` is `x IN (1, 2, 3)`, NULL where they all are.
+/// kernel runs: `x = 1 OR x IN (2, 3)` is `x IN (1, 2, 3)`, NULL where they all are. An IN of an
+/// empty set ([`no_row`]) adds none to the list.
 fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
     let mut list: Option<(u32, Vec<Literal>)> = None;
     for branch in branches {
@@ -234,6 +235,9 @@ fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
                 values,
                 negated: false,
             }] if !matches!(values[..], [Literal::Ints(_)]) => (*column, values.as_slice()),
+            [Predicate::IsNull { column, .. }, _] if *branch == no_row(*column) => {
+                (*column, &[][..])
+            }
             _ => return None,
         };
         let (listed, all) = list.get_or_insert_with(|| (column, Vec::new()));
@@ -242,7 +246,7 @@ fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
         }
         all.extend_from_slice(values);
     }
-    let (column, values) = list?;
+    let (column, values) = list.filter(|(_, values)| !values.is_empty())?;
     Some(Predicate::In {
         column,
         values,

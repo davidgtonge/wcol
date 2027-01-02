@@ -71,6 +71,32 @@ fn a_subquery_answer_holds_sql_null_rules() {
     assert_eq!(filter(&listed(true), one_null()), none);
     let one = plan("SELECT COUNT(*) FROM hits WHERE Income IN (1)").unwrap();
     assert_eq!(filter(&listed(false), one_null()), one.filter);
+    // An IN of no value adds none to another list of its column, and is no list by itself.
+    let either = |other| filter(&format!("{} OR {other}", listed(false)), vec![]);
+    assert_eq!(either("Income IN (1)"), one.filter);
+    assert_eq!(
+        either("Income = NULL"),
+        vec![Predicate::Or(vec![none.clone(); 2])]
+    );
+    let other = plan("SELECT COUNT(*) FROM hits WHERE CounterID = 1").unwrap();
+    assert_eq!(
+        either("CounterID = 1"),
+        vec![Predicate::Or(vec![none.clone(), other.filter.clone()])]
+    );
+    // Of the two tests that make one, either beside another test keeps rows.
+    let null =
+        "SELECT COUNT(*) FROM hits WHERE (Income IS NULL AND CounterID = 1) OR Income IN (1)";
+    let of_null = [
+        Predicate::IsNull {
+            column: 1,
+            negated: false,
+        },
+        other.filter[0].clone(),
+    ];
+    assert_eq!(
+        plan(null).unwrap().filter,
+        vec![Predicate::Or(vec![of_null.into(), one.filter])]
+    );
     let compared = "SELECT COUNT(*) FROM hits WHERE (SELECT MAX(Income) FROM hits) < Income";
     assert_eq!(filter(compared, vec![Value::Null(CastKind::Int64)]), none);
     assert!(matches!(

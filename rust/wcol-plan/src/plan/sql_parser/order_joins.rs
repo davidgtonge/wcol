@@ -18,7 +18,8 @@ use super::lower::same_name;
 use super::nest_join::{names_tables, reads_only, tables, tables_of};
 use super::walk::{children, exprs_mut, ons_mut, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, MadeRows, Names, SetOpKind, Source, TableShape, Written,
+    Cte, Expr, ExtraSteps, Ident, Join, JoinKind, Joined, MadeRows, Names, SetOpKind, Source,
+    TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -42,8 +43,21 @@ struct Known<'s> {
 struct Scope<'a, 's> {
     names: &'a Names,
     known: Vec<Known<'s>>,
-    /// What one more graph is worth, in rows sent to a join.
-    graph_rows: Option<u64>,
+    extra_steps: Option<ExtraSteps>,
+}
+
+impl<'a: 's, 's> Scope<'a, 's> {
+    /// The joins of each of `with` ordered, for those after it and their reader to know of its rows.
+    fn order_with(&mut self, with: &mut [Cte<'a>]) {
+        for cte in with {
+            let rows = order(&mut cte.query, self);
+            self.known.push(Known {
+                name: cte.name,
+                rows,
+                shape: None,
+            });
+        }
+    }
 }
 
 /// `query`, a job's, of `tables`, its INNER JOINs of three or more tables in the order their
@@ -52,7 +66,7 @@ pub(super) fn order_joins<'a>(
     query: &mut Written<'a>,
     tables: &[TableShape<'_>],
     names: &'a Names,
-    graph_rows: Option<u64>,
+    extra_steps: Option<ExtraSteps>,
 ) {
     let known = (tables.iter())
         .map(|table| Known {
@@ -64,7 +78,7 @@ pub(super) fn order_joins<'a>(
     let scope = Scope {
         names,
         known,
-        graph_rows,
+        extra_steps,
     };
     order(query, &scope);
 }
@@ -72,31 +86,26 @@ pub(super) fn order_joins<'a>(
 /// [`order_joins`] of `query`: the rows it is estimated to have.
 fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
     let mut scope = scope.clone();
-    let makes_steps = scope.graph_rows.is_some();
-    if let Some(once) = makes_steps
+    let graph_rows = scope.extra_steps.map(|steps| steps.graph_rows);
+    if let Some(once) = (graph_rows.is_some())
         .then(|| groups_once(query, scope.names))
         .flatten()
     {
         *query = once;
     }
-    for cte in &mut query.from.with {
-        let rows = order(&mut cte.query, &scope);
-        scope.known.push(Known {
-            name: cte.name,
-            rows,
-            shape: None,
-        });
-    }
+    scope.order_with(&mut query.from.with);
     order_nested(query, &scope);
     let is_joined = matches!(query.from.source, Source::Join(_));
     if is_joined {
         let ons = ons_mut(&mut query.from.source);
         ons.into_iter().chain(&mut query.where_).for_each(factor);
     }
-    if let Some((graph_rows, inner)) = scope.graph_rows.zip(as_inner(query)) {
+    if let Some((steps, inner)) = scope.extra_steps.zip(as_inner(query)) {
         let joins = JoinGraph::of(&inner, &scope);
-        if let Some(grouped) = group_first(query, joins, graph_rows, scope.names) {
+        if let Some(grouped) = group_first(query, joins, steps, scope.names) {
+            let ordered = query.from.with.len();
             *query = grouped;
+            scope.order_with(&mut query.from.with[ordered..]);
         }
     }
     // Before an OR is asked of each table, as what it then asks keeps no fewer rows than it does.
@@ -107,12 +116,12 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
         (ons.into_iter().chain(&mut query.where_)).for_each(|on| ask_each_table(on, &joined));
     }
     let joined = leaves(&query.from.source);
-    if let Some(graph_rows) = scope.graph_rows {
+    if let Some(graph_rows) = graph_rows {
         narrow_nested(query, &scope, graph_rows);
     }
     let mut joins = (joined > 1).then(|| JoinGraph::of(query, &scope));
     let (mut sets, mut reorders) = (Vec::new(), joined > 2);
-    if let (Some(graph_rows), Some(joins)) = (scope.graph_rows, &mut joins) {
+    if let (Some(graph_rows), Some(joins)) = (graph_rows, &mut joins) {
         let by = match names_tables(query) {
             true => joins.look_up(graph_rows),
             false => vec![None; joins.leaves.len()],

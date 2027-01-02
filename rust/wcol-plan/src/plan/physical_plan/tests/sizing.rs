@@ -287,10 +287,14 @@ fn an_object_whose_constant_fails_a_filter_is_not_read() {
             ..ParquetObject::of_chunks("object", vec![absent, chunk(1, 0, 50, 10)])
         }
     };
+    let named = |(at, object): (u32, ParquetObject)| ParquetObject {
+        object_id: at.to_string(),
+        ..object
+    };
     let read = |physical, objects: [ParquetObject; 3], test: Predicate| -> Vec<usize> {
         let metadata = ParquetMetadataCatalog {
             row_id: None,
-            objects: objects.into(),
+            objects: (0..).zip(objects).map(named).collect(),
             leaves: vec![LeafStats::of(physical), LeafStats::of(PhysicalType::Int64)],
         };
         let plan = WcolLogicalPlan {

@@ -413,24 +413,27 @@ fn a_scan_makes_the_rows_of_columns_its_files_lack() {
     let parquet = RowGroups {
         groups: vec![group(0, told), group(1, [(0, value(&id))].into())],
         scan: ScannerSettings {
+            page_bytes: 1 << 10,
+            dictionary_bytes: 1 << 10,
+            string_bytes: 1 << 10,
             window: 2,
             reads: 2,
             read_bytes: 1 << 10,
             ..ScannerSettings::default()
         },
     };
-    let program = ScanProgram {
-        batch_rows: 512,
-        catalog: catalog(),
-        source: ScanSource {
-            input: ScanInput::Parquet(parquet.clone()),
-            claim_units: Vec::new(),
-        },
-        computed: Vec::new(),
-        filter: Vec::new(),
-        output: ScanOutput::Combine(Vec::new()),
-    };
     let open = |parquet: &RowGroups| {
+        let program = ScanProgram {
+            batch_rows: 512,
+            catalog: catalog(),
+            source: ScanSource {
+                input: ScanInput::Parquet(parquet.clone()),
+                claim_units: Vec::new(),
+            },
+            computed: Vec::new(),
+            filter: Vec::new(),
+            output: ScanOutput::Combine(Vec::new()),
+        };
         ParquetScan::open(&program, parquet, Dictionaries::Lent, Fusion::default())
     };
     let mut scan = open(&parquet).unwrap();

@@ -26,6 +26,7 @@ export async function reads(signal: AbortSignal): Promise<number> {
 
   let total = Number(sum);
   for await (const batch of query({ hits: 'a.parquet' }, 'SELECT 1').columns()) total += added(batch);
+  for await (const piece of query(tables, 'SELECT 1').arrow()) total += piece.byteLength;
   return total;
 }
 

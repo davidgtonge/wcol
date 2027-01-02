@@ -5,10 +5,11 @@ import { PLATFORMS, packageOf } from './platforms.js';
 /**
  * One of the three arguments a batch has for each column (`column` of
  * `rust/wcol-nodejs/src/values.rs`): its NULLs, its values, and where each value of a text ends.
+ * Of an answer as Arrow, the one that a batch has: the next bytes of the stream.
  * @typedef {ArrayBuffer | string | undefined} Part
  *
  * What a query says of its answer (`rust/wcol-nodejs/src/run.rs`): its columns as JSON, once and
- * before any batch, and each batch's count of rows with its columns' parts.
+ * before any batch, unless it is Arrow, and each batch's count of rows with its parts.
  * @typedef {['columns', described: string] | ['batch', rows: number, ...parts: Part[]]} Answered
  *
  * Each call of the function a query is started with: the last says that it ended, or why not.

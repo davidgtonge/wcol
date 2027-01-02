@@ -46,6 +46,7 @@
   "devDependencies": {
     "@duckdb/node-api": "^2.0.0-r.1",
     "@types/node": "^26.6.12",
+    "apache-arrow": "18.1.0",
     "esbuild": "^0.28.2",
     "marked": "^18.4.5",
     "miniflare": "^5.20261217.1",

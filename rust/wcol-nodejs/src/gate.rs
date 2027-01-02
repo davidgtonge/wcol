@@ -3,8 +3,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use wcol_data::stop::Until;
-
 /// Batches a query makes before its reader has taken any: one to read and one on its way.
 const AHEAD: usize = 2;
 
@@ -27,9 +25,9 @@ impl Gate {
         }
     }
 
-    /// What the run is wanted until.
-    pub fn until(&self) -> Until {
-        Until::from(Arc::clone(&self.stopped))
+    /// Set once nobody reads on: what the run is wanted until.
+    pub fn stopped(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stopped)
     }
 
     pub fn grant(&self) {

@@ -30,7 +30,7 @@ wcol-coordinator-wasm wcol-exec, wcol-plan
 wcol-reducer-server   wcol-host, wcol-exec, wcol-data, wcol-http
 wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-request, wcol-http
 wcol-arrow            wcol, wcol-data
-wcol-nodejs           wcol, wcol-host, wcol-plan, wcol-exec, wcol-data
+wcol-nodejs           wcol, wcol-arrow, wcol-host, wcol-plan, wcol-exec, wcol-data
 wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
 wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 ```

@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use protocol::{
     failure_code, route, status_line, take_port, PortState, Refused, Report, Route, StartError,
@@ -71,6 +71,9 @@ const CONNECTIONS: Connections = Connections {
     reply: None,
     left: u64::MAX,
 };
+
+/// Less than the object waits for a replaced process (`RESTART_TIMEOUT_MS` in `kept-container.ts`).
+const BIND_WAIT: Duration = Duration::from_secs(1);
 
 /// The reducer's task, alone in the process: the index the executor knows it by.
 const TASK: usize = 0;
@@ -170,10 +173,23 @@ impl State {
 fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let state = Arc::new(State::new());
-    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).expect("bind reducer port");
+    let listener = bind(&format!("0.0.0.0:{port}")).expect("bind reducer port");
     wcol_http::serve(&listener, CONNECTIONS, move |request| {
         handle(&state, request)
     });
+}
+
+/// Listen on `address`, which the process this one replaced (`restart`) may hold a moment longer.
+fn bind(address: &str) -> io::Result<TcpListener> {
+    let deadline = Instant::now() + BIND_WAIT;
+    loop {
+        match TcpListener::bind(address) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            bound => return bound,
+        }
+    }
 }
 
 fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {

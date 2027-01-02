@@ -10,30 +10,46 @@ use wcol_exec::program::result_columns::Print;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::Literal;
 
-/// A literal, kept exact: an integer above 2^53 must not round through `f64`.
+/// A literal, kept exact: an integer above 2^53 must not round through `f64`. Integers a query
+/// adds, subtracts or multiplies are their result's literal ([`folded`]), so a scan skips row
+/// groups by it as by one written out.
 pub(in crate::plan::sql_parser) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
         Expr::Int(value) => Some(Literal::Int(*value)),
         Expr::Ints(bits) => Some(Literal::Ints(bits.clone())),
         Expr::Number(number) => number.double().map(Literal::float),
         Expr::Str(value) => Some(Literal::Text(value.to_string())),
-        Expr::Binary {
-            op: op @ (BinOp::Sub | BinOp::Neg),
-            left,
-            right,
-        } => match (left.as_ref(), right.as_ref()) {
-            (Expr::Int(0), Expr::Int(value)) => value.checked_neg().map(Literal::Int),
+        Expr::Binary { op, left, right } => match (op, left.as_ref(), right.as_ref()) {
+            (BinOp::Sub | BinOp::Neg, Expr::Int(0), Expr::Int(value)) => {
+                value.checked_neg().map(Literal::Int)
+            }
             // A subquery's DECIMAL negated is a DECIMAL's arithmetic.
-            (Expr::Int(0), Expr::Number(number)) if !matches!(number, Number::Scaled { .. }) => {
+            (BinOp::Sub | BinOp::Neg, Expr::Int(0), Expr::Number(number))
+                if !matches!(number, Number::Scaled { .. }) =>
+            {
                 // Only a DOUBLE's zero has a sign.
                 let negated = *op == BinOp::Neg && number.is_double();
                 let zero = if negated { -0.0 } else { 0.0 };
                 number.double().map(|value| Literal::float(zero - value))
             }
-            _ => None,
+            _ => folded(expr, left, right).map(Literal::Int),
         },
         _ => None,
     }
+}
+
+/// The integer `expr`, arithmetic of `left` and `right`, is, where DuckDB types it as it would
+/// that literal: INTEGER where both sides are and the result fits one, BIGINT where a side and the
+/// result are past it. Any other is computed, where an overflow fails as DuckDB's does.
+fn folded(expr: &Expr<'_>, left: &Expr<'_>, right: &Expr<'_>) -> Option<i64> {
+    let (Literal::Int(left), Literal::Int(right)) =
+        (expr_to_literal(left)?, expr_to_literal(right)?)
+    else {
+        return None;
+    };
+    let value = exact_number(expr)?.at(0).value()?;
+    let integer = |value| i32::try_from(value).is_ok();
+    (integer(value) == (integer(left) && integer(right))).then_some(value)
 }
 
 /// A literal as the scan compares it with a column.

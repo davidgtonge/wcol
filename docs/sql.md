@@ -146,7 +146,7 @@ Runs:
 - `REGEXP_EXTRACT(x, pattern, group, options)` is what a group of the first match holds, by its number, or the whole match without one. It is `''` where nothing matches. A list of names for the groups is not supported.
 - `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
 - `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` and `DATE_SUB` ([Column types](#column-types)).
-- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`. `LIKE`'s pattern may be of each row's own, a column or an expression: `Title LIKE '%' || SearchPhrase || '%'`.
+- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`. `LIKE`'s pattern may be of each row's own, a column or an expression: `Title LIKE '%' || SearchPhrase || '%'`. An `IN` list may hold expressions, each compared as `=` compares it. Integer constants added, subtracted or multiplied, as in `year IN (1999, 1999+1)`, are their result, so row groups are skipped by them as by the value written out.
 
 Refused:
 

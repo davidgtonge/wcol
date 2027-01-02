@@ -1322,7 +1322,7 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
 
 #[test]
 fn unrecognised_predicates_are_rejected_not_dropped() {
-    let sql = "SELECT COUNT(*) FROM hits WHERE CounterID IN (1, Income)";
+    let sql = "SELECT COUNT(*) FROM hits WHERE CounterID IN (1, URL)";
     assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
 }
 
@@ -1754,4 +1754,44 @@ fn the_largest_having_plans_on_half_the_wasm_stack() {
     let small = std::thread::Builder::new().stack_size(512 << 10);
     let planned = small.spawn(move || plan(&sql).map(|_| ()));
     assert_eq!(planned.unwrap().join().unwrap(), Ok(()));
+}
+
+/// Integer constants added, subtracted or multiplied are the literal DuckDB folds them to, so a
+/// scan compares with it as with one written out, and skips row groups by it.
+#[test]
+fn integer_constant_arithmetic_plans_as_its_literal() {
+    let counted = |condition: &str| plan(&format!("SELECT COUNT(*) FROM hits WHERE {condition}"));
+    for (written, folded) in [
+        (
+            "Income IN (1999, 1999+1, 1999+2)",
+            "Income IN (1999, 2000, 2001)",
+        ),
+        ("Income NOT IN (2*3-1, -(1+1))", "Income NOT IN (5, -2)"),
+        ("Income = 2001+1", "Income = 2002"),
+        ("2001+1 > Income", "Income < 2002"),
+        ("Income BETWEEN 9 AND 9+3", "Income BETWEEN 9 AND 12"),
+        ("Income = 3000000000+1", "Income = 3000000001"),
+    ] {
+        assert_eq!(counted(written), counted(folded), "{written}");
+        assert!(counted(written).unwrap().computed.is_empty(), "{written}");
+    }
+    // A value that is no constant is compared as `=` and `<>` compare it.
+    for (listed, compared) in [
+        (
+            "Income IN (1, CounterID, 2)",
+            "Income IN (1, 2) OR Income = CounterID",
+        ),
+        (
+            "Income NOT IN (1, CounterID+1)",
+            "Income NOT IN (1) AND Income <> CounterID+1",
+        ),
+    ] {
+        assert_eq!(counted(listed), counted(compared), "{listed}");
+    }
+    // Where DuckDB has another type than the literal of the value would have, or none for
+    // overflow, the arithmetic stays, for the scan to compute in 64 bits or fail.
+    for stays in ["2147483647+1", "3000000000-2999999999"] {
+        let plan = counted(&format!("Income = {stays}")).unwrap();
+        assert!(!plan.computed.is_empty(), "{stays}");
+    }
 }

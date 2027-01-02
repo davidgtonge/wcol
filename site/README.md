@@ -10,6 +10,14 @@ The walkthroughs, under How it works, are in `walkthroughs/`, a file for each pa
 
 Every page is light or dark, as the system is set or as the visitor picks with the toggle (`theme.js`). `src/browser/theme.css` names each colour once, for both; the other styles use its names.
 
+A shared link shows `preview.png`, 1200 by 627 pixels, which is `preview.html` as Chrome draws it. Its numbers are of the scaling grid, and `tests/site.test.ts` checks them. After a change, draw it again, on a Mac for its fonts:
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --allow-file-access-from-files --hide-scrollbars --force-device-scale-factor=1 --window-size=1200,627 --screenshot="$PWD/site/preview.png" "file://$PWD/site/preview.html"
+```
+
+LinkedIn keeps what it first saw of a link for about a week. Its [Post Inspector](https://www.linkedin.com/post-inspector/) makes it look again.
+
 ## Build
 
 ```bash

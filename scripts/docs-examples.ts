@@ -90,6 +90,16 @@ export async function openHost(): Promise<Host> {
   await (await workers.getR2Bucket("OUTPUT")).put("hits.parquet", fs.readFileSync(path.join(DATA, SAMPLE)));
   const env = { ...process.env, ...secrets, WCOL_URL: url.origin, PATH: `${path.dirname(COMMAND)}:${process.env.PATH}` };
   const query = (sql: string) => outputOf(COMMAND, [SAMPLE, sql], stored, env);
+  /** Until the job that `answer` says was accepted has ended: the next example's would run apart beside it, with another id. */
+  const ended = async (answer: string): Promise<void> => {
+    const [, jobId] = /"jobId":"(\w+)".*"state":"accepted"/.exec(answer) ?? [];
+    const open = async () => {
+      const response = await fetch(`${url.origin}/jobs/${jobId}`, { headers: { authorization: `Bearer ${secrets.WCOL_API_TOKEN}` } });
+      const { state } = (await response.json()) as { state?: string };
+      return state === "accepted" || state === "running";
+    };
+    while (jobId && (await open())) await new Promise((resolve) => setTimeout(resolve, 50));
+  };
   return {
     query,
     run: async (language, code, format) => {
@@ -101,6 +111,7 @@ export async function openHost(): Promise<Host> {
         language === "js"
           ? await outputOf("node", ["--input-type=module", "-e", code], stored, env)
           : await outputOf("bash", ["-o", "pipefail", "-c", code.replaceAll("--remote", `--persist-to ${stored}`)], stored, env);
+      await ended(text);
       return block(text, format);
     },
     close: async () => {

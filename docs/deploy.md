@@ -108,7 +108,7 @@ Next: [the Cloudflare API](job-api.md), and [writing Parquet](transform.md).
 
 | On your account | What it does |
 |---|---|
-| The Worker `wcol-coordinator` | Answers requests, plans each query and puts its answer together. It has one Durable Object for each job |
+| The Worker `wcol-coordinator` | Answers requests, plans each query and puts its answer together. One Durable Object does this for queries that come one after another |
 | The Worker `wcol-node` | Reads files and groups rows, in Durable Objects that each job starts |
 | The container app `wcol-reducer`, and its image | Groups rows for queries whose groups do not fit in Durable Objects |
 | `_jobs/` and `_models/` in your bucket | The records and results of jobs, and trained models |
@@ -124,7 +124,7 @@ WCOL is free, and Cloudflare bills you for what it uses. These are the kinds of 
 
 <a id="after-a-query"></a>
 
-Queries that come one after another share one set of Durable Objects. Cloudflare hibernates those when they are idle, and wakes them for the next query. If a query used containers, they wait 5 minutes for another one, which then does not wait for containers to start. Each query restarts the 5 minutes, and a waiting container costs its memory and disk. `WCOL_CONTAINER_IDLE_SECONDS` sets the time. A query that comes while another runs has Durable Objects and containers of its own, which stop with it. So has a query that is tried again.
+Queries that come one after another share one coordinator, and the containers that group their rows. If a query used containers, they wait 5 minutes for another one, which then does not wait for containers to start. Each query restarts the 5 minutes, and a waiting container costs its memory and disk. `WCOL_CONTAINER_IDLE_SECONDS` sets the time. A query that comes while another runs has Durable Objects and containers of its own, which stop with it. So has a query that is tried again.
 
 Once the containers have stopped and no query runs, only storage and the plan cost anything. The records in `_jobs/` stay until you delete them. This rule deletes them after 30 days:
 

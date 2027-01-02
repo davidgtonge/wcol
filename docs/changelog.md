@@ -4,7 +4,7 @@ What each release changed for the people who use it. [The releases](https://gith
 
 ## Not released yet
 
-- **Cloudflare: a query that follows another does not wait for containers to start.** Queries one after another use the same Durable Objects, and containers wait 5 minutes for the next query before they stop. [`WCOL_CONTAINER_IDLE_SECONDS`](deploy.md#settings) sets the time, and waiting containers cost money: `0` stops them with their query, as before. A query that overlaps another has objects of its own. **The id in an answer may now start with `shared_`.** Your own id finds the job as well.
+- **Cloudflare: a query that follows another does not wait for containers to start.** Queries one after another use the same containers, which wait 5 minutes for the next query before they stop. [`WCOL_CONTAINER_IDLE_SECONDS`](deploy.md#settings) sets the time, and waiting containers cost money: `0` stops them with their query, as before. A query that overlaps another has objects of its own. **The id in an answer may now start with `shared_`.** Your own id finds the job as well.
 
 ## v0.3.0
 

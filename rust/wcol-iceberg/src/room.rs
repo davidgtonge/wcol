@@ -19,6 +19,11 @@ impl Room {
     /// Of a table of which nothing is read.
     pub const WHOLE: Self = Self(Self::MAX_BYTES);
 
+    /// What is left of it, in bytes.
+    pub fn left(self) -> u64 {
+        self.0
+    }
+
     /// What `bytes` more leave of it.
     pub fn less(self, bytes: u64) -> Result<Self, Error> {
         self.0.checked_sub(bytes).map(Self).ok_or_else(|| {

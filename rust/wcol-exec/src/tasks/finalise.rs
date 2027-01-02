@@ -20,11 +20,13 @@ pub(crate) use task::{FinaliseAction, FinaliseTask, Input, Rows};
 pub use values::ValuesError;
 
 use crate::program::codec::{
-    decode_bound, decode_schema_inputs, encode_bound, encode_schema_inputs, push_u32, push_u64,
+    decode_bound, decode_schema_inputs, encode_bound, encode_schema_inputs, push_bytes, push_list,
+    push_option, push_u32, push_u32_list, push_u64,
 };
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
+use crate::program::tagged;
 use crate::program::types::{
     check_values, AddMultiple, AggExpr, Apply, GroupValue, Operand, ValueOp,
 };
@@ -151,56 +153,28 @@ const KEY_PLUS: u8 = 1;
 const CONSTANT: u8 = 2;
 const APPLY: u8 = 3;
 
-/// An [`Apply`]'s operation's tag. A match, so an operation without a tag does not compile.
-fn op_tag(op: ValueOp) -> u8 {
-    match op {
-        ValueOp::Add => 0,
-        ValueOp::Sub => 1,
-        ValueOp::Mul => 2,
-        ValueOp::Div => 3,
-        ValueOp::Round => 4,
-        ValueOp::And => 5,
-        ValueOp::Or => 6,
-        ValueOp::Compare(CmpOp::Eq) => 7,
-        ValueOp::Compare(CmpOp::NotEq) => 8,
-        ValueOp::Compare(CmpOp::Lt) => 9,
-        ValueOp::Compare(CmpOp::LtEq) => 10,
-        ValueOp::Compare(CmpOp::Gt) => 11,
-        ValueOp::Compare(CmpOp::GtEq) => 12,
-        ValueOp::NullIf => 13,
-        ValueOp::Coalesce => 14,
-        ValueOp::RootDiv => 15,
-        ValueOp::AddWhole => 16,
-        ValueOp::AddDays => 17,
-    }
-}
+tagged!(push_op, read_op: ValueOp, "operation of a computed value" {
+    0 => ValueOp::Add,
+    1 => ValueOp::Sub,
+    2 => ValueOp::Mul,
+    3 => ValueOp::Div,
+    4 => ValueOp::Round,
+    5 => ValueOp::And,
+    6 => ValueOp::Or,
+    7 => ValueOp::Compare(CmpOp::Eq),
+    8 => ValueOp::Compare(CmpOp::NotEq),
+    9 => ValueOp::Compare(CmpOp::Lt),
+    10 => ValueOp::Compare(CmpOp::LtEq),
+    11 => ValueOp::Compare(CmpOp::Gt),
+    12 => ValueOp::Compare(CmpOp::GtEq),
+    13 => ValueOp::NullIf,
+    14 => ValueOp::Coalesce,
+    15 => ValueOp::RootDiv,
+    16 => ValueOp::AddWhole,
+    17 => ValueOp::AddDays,
+});
 
-/// The operation `tag` is [`op_tag`] of.
-fn tag_op(tag: u8) -> Option<ValueOp> {
-    Some(match tag {
-        0 => ValueOp::Add,
-        1 => ValueOp::Sub,
-        2 => ValueOp::Mul,
-        3 => ValueOp::Div,
-        4 => ValueOp::Round,
-        5 => ValueOp::And,
-        6 => ValueOp::Or,
-        7 => ValueOp::Compare(CmpOp::Eq),
-        8 => ValueOp::Compare(CmpOp::NotEq),
-        9 => ValueOp::Compare(CmpOp::Lt),
-        10 => ValueOp::Compare(CmpOp::LtEq),
-        11 => ValueOp::Compare(CmpOp::Gt),
-        12 => ValueOp::Compare(CmpOp::GtEq),
-        13 => ValueOp::NullIf,
-        14 => ValueOp::Coalesce,
-        15 => ValueOp::RootDiv,
-        16 => ValueOp::AddWhole,
-        17 => ValueOp::AddDays,
-        _ => return None,
-    })
-}
-
-fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
+fn encode_value(&value: &GroupValue, out: &mut Vec<u8>) {
     let (tag, a, b, c) = match value {
         GroupValue::AddMultiple(AddMultiple {
             base,
@@ -210,7 +184,8 @@ fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
         GroupValue::KeyPlus { key, delta } => (KEY_PLUS, key, 0, delta),
         GroupValue::Constant(value) => (CONSTANT, 0, 0, value),
         GroupValue::Apply(Apply { op, left, right }) => {
-            out.extend([APPLY, op_tag(op)]);
+            out.push(APPLY);
+            push_op(out, op);
             for operand in [left, right] {
                 let (kind, value) = match operand {
                     Operand::Key(at) => (0, u64::from(at)),
@@ -234,9 +209,7 @@ fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
 fn decode_value(cur: &mut Cursor<'_>) -> Result<GroupValue, Malformed> {
     let tag = cur.u8()?;
     if tag == APPLY {
-        let tag = cur.u8()?;
-        let what = "operation of a computed value";
-        let op = tag_op(tag).ok_or(Malformed::UnknownTag { what, tag })?;
+        let op = read_op(cur)?;
         let mut operand = || {
             let (kind, value) = (cur.u8()?, cur.u64()?);
             let past = Malformed::Invalid("a computed value's operand past 32 bits");
@@ -276,8 +249,7 @@ pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
     out.extend_from_slice(&program.producer_count.to_le_bytes());
     encode_input(&mut out, &program.input);
     let tail = encode_tail(&program.tail);
-    out.extend_from_slice(&(tail.len() as u32).to_le_bytes());
-    out.extend_from_slice(&tail);
+    push_bytes(&mut out, &tail);
     out
 }
 
@@ -343,10 +315,7 @@ fn encode_input(out: &mut Vec<u8>, input: &FinaliseInput) {
         }
         FinaliseInput::Rows(RowsInput::Sent { sums }) => {
             out.push(ROWS);
-            push_u32(out, sums.len() as u32);
-            for column in sums {
-                push_u32(out, *column);
-            }
+            push_u32_list(out, sums);
         }
         FinaliseInput::Rows(RowsInput::ReadBack {
             row_id,
@@ -355,29 +324,16 @@ fn encode_input(out: &mut Vec<u8>, input: &FinaliseInput) {
         }) => {
             out.push(READ_BACK);
             push_u32(out, *row_id);
-            push_u32(out, ids.len() as u32);
-            for id in ids {
-                push_u64(out, *id as u64);
-            }
-            push_u32(out, beside.len() as u32);
-            out.extend_from_slice(beside);
+            push_list(out, ids, |&id, out| push_u64(out, id as u64));
+            push_bytes(out, beside);
         }
     }
 }
 
 fn encode_groups(out: &mut Vec<u8>, groups: &Groups) {
     encode_schema_inputs(out, &groups.catalog, &groups.group_by, &groups.aggregates);
-    out.extend_from_slice(&(groups.computed.len() as u32).to_le_bytes());
-    for computed in &groups.computed {
-        encode_value(*computed, out);
-    }
-    match groups.keep {
-        Some(at) => {
-            out.push(1);
-            push_u32(out, at);
-        }
-        None => out.push(0),
-    }
+    push_list(out, &groups.computed, encode_value);
+    push_option(out, groups.keep, push_u32);
 }
 
 fn decode_groups(cur: &mut Cursor<'_>) -> Result<Groups, Malformed> {

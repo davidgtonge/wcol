@@ -11,10 +11,10 @@ pub mod scanner;
 pub mod told;
 mod wire;
 
+#[cfg(any(feature = "csv", feature = "native"))]
+use wire::read_source;
 pub(crate) use wire::{decode_output, encode_output};
 pub use wire::{decode_scan_program, encode_scan_program};
-#[cfg(any(feature = "csv", feature = "native"))]
-use wire::{push_var_ids, read_source};
 
 use std::mem::size_of_val;
 

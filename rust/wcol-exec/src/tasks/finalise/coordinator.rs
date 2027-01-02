@@ -2,7 +2,8 @@
 //! the planner chose, then its sink, and their wire format.
 
 use crate::program::codec::{
-    decode_sort_key, decode_window, encode_sort_key, encode_window, push_str, push_u32, push_u64,
+    decode_sort_key, decode_window, encode_sort_key, encode_window, push_list, push_option,
+    push_str, push_u32, push_u32_list, push_u64,
 };
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed};
@@ -84,21 +85,14 @@ pub(crate) fn read_export_format(cur: &mut Cursor<'_>) -> Result<ExportFormat, M
 }
 
 pub(crate) fn push_export_columns(out: &mut Vec<u8>, columns: &[ExportColumn]) {
-    push_u32(out, columns.len() as u32);
-    for column in columns {
+    push_list(out, columns, |column, out| {
         push_str(out, &column.name);
         out.push(u8::from(column.optional));
         out.extend_from_slice(&column.physical.code().to_le_bytes());
         out.extend_from_slice(&column.type_length.to_le_bytes());
         encode_logical(out, column.logical);
-        match column.field_id {
-            None => out.push(0),
-            Some(id) => {
-                out.push(1);
-                out.extend_from_slice(&id.to_le_bytes());
-            }
-        }
-    }
+        push_option(out, column.field_id, |out, id| push_u32(out, id as u32));
+    });
 }
 
 pub(crate) fn read_export_columns(cur: &mut Cursor<'_>) -> Result<Vec<ExportColumn>, Malformed> {
@@ -174,35 +168,20 @@ pub(crate) fn encode_tail(TailProgram { steps, sink }: &TailProgram) -> Vec<u8> 
         match step {
             CoordinatorStep::Project(columns) => {
                 out.push(1);
-                push_u32(&mut out, columns.len() as u32);
-                for column in columns {
-                    push_u32(&mut out, *column);
-                }
+                push_u32_list(&mut out, columns);
             }
             CoordinatorStep::Sort(keys) => {
                 out.push(2);
-                push_u32(&mut out, keys.len() as u32);
-                for key in keys {
-                    encode_sort_key(key, &mut out);
-                }
+                push_list(&mut out, keys, encode_sort_key);
             }
             CoordinatorStep::Window(windows) => {
                 out.push(8);
-                push_u32(&mut out, windows.len() as u32);
-                for window in windows {
-                    encode_window(window, &mut out);
-                }
+                push_list(&mut out, windows, encode_window);
             }
             CoordinatorStep::Limit { skip, fetch } => {
                 out.push(3);
                 push_u64(&mut out, *skip);
-                match fetch {
-                    Some(fetch) => {
-                        out.push(1);
-                        push_u64(&mut out, *fetch);
-                    }
-                    None => out.push(0),
-                }
+                push_option(&mut out, *fetch, push_u64);
             }
         }
     }

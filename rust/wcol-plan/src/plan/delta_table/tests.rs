@@ -145,7 +145,7 @@ fn a_log_is_read_then_its_deletion_vectors_then_the_table_is_whole() {
     assert_eq!(whole.files().collect::<Vec<_>>(), ["a", "b", "c"]);
     let six = vec![3, 4, 7, 11, 18, 29];
     assert_eq!(whole.deleted, [vec![], six.clone(), six]);
-    assert_eq!(whole.commit(), commits[1].path);
+    assert_eq!(whole.log_file(), commits[1].path);
     assert_eq!(whole.next_commit(), "_delta_log/00000000000000000002.json");
 
     let mut damaged = blob;
@@ -179,8 +179,8 @@ fn blob_of_log() -> Vec<u8> {
 #[test]
 fn what_is_not_read_is_refused_and_what_is_damaged_is_bad_input() {
     let class = |names: &[String], read: &[&[u8]]| read_table(names, read).unwrap_err().class();
-    let checkpoint = ["00000000000000000007.checkpoint.parquet".to_string()];
-    assert_eq!(class(&checkpoint, &[]), ErrorClass::Refused);
+    let of_v2 = "00000000000000000007.checkpoint.80a083e8-7026-4e79-81be-64bd76c43a11.parquet";
+    assert_eq!(class(&[of_v2.to_string()], &[]), ErrorClass::Refused);
     assert_eq!(class(&names(3)[1..], &[]), ErrorClass::BadInput);
     assert_eq!(class(&names(1), &[b"{"]), ErrorClass::BadInput);
 }
@@ -245,5 +245,61 @@ fn a_column_that_a_file_may_name_otherwise_is_refused() {
         let refused = read.unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused);
         assert!(refused.to_string().contains(why), "{refused}");
+    }
+}
+
+const WRITTEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/delta");
+
+/// Read the table that Spark wrote at `name`, as if its log had only the files that `keep` does.
+fn written(name: &str, keep: impl Fn(&str) -> bool) -> WcolResult<DeltaTable> {
+    let folder = std::path::Path::new(WRITTEN).join(name).join("delta");
+    let log = std::fs::read_dir(folder.join(LOG)).unwrap();
+    let names = log.map(|file| file.unwrap().file_name().into_string().unwrap());
+    let names: Vec<String> = names.filter(|name| keep(name)).collect();
+    let mut read: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let bytes: Vec<&[u8]> = read.iter().map(Vec::as_slice).collect();
+        match read_table(&names, &bytes)? {
+            DeltaRead::Whole(table) => return Ok(table),
+            DeltaRead::Next(files) => read.extend(files.iter().map(|file| {
+                let bytes = std::fs::read(folder.join(&file.path)).unwrap();
+                match file.range {
+                    Some((at, len)) => bytes[at as usize..][..len as usize].to_vec(),
+                    None => bytes,
+                }
+            })),
+        }
+    }
+}
+
+/// Some of these tables' data files have partitions and deleted rows, in files of their own.
+#[test]
+fn a_checkpoint_makes_the_table_that_the_commits_before_it_do() {
+    for (name, version, deleted) in [
+        ("basic-with-inserts-deletes-checkpoint", 10, 0),
+        ("dv-partitioned-with-checkpoint", 10, 2),
+        ("dv-with-columnmapping", 10, 2),
+        ("multi-part-checkpoint", 1, 0),
+        ("only-checkpoint-files", 2, 0),
+    ] {
+        let is_checkpoint = |name: &str| name.contains(".checkpoint.");
+        let commits = written(name, |file| !is_checkpoint(file)).unwrap();
+        assert_eq!(commits.log.checkpoint, None, "{name}");
+        let of_it = |file: &str| {
+            let of = file.get(..20).and_then(|of| of.parse::<u64>().ok());
+            of.is_some_and(|of| of <= version)
+        };
+        let cleaned = written(name, |file| is_checkpoint(file) || !of_it(file)).unwrap();
+        let both = written(name, |_| true).unwrap();
+        for saved in [cleaned, both] {
+            let from = saved.log.checkpoint.unwrap();
+            assert_eq!(from.version, version, "{name}");
+            assert_eq!(saved.table, commits.table, "{name}");
+            assert_eq!(saved.files, commits.files, "{name}");
+            assert_eq!(saved.deleted, commits.deleted, "{name}");
+            assert_eq!(saved.log.version(), commits.log.version(), "{name}");
+        }
+        let rows: usize = commits.deleted.iter().map(Vec::len).sum();
+        assert_eq!(rows, deleted, "{name}");
     }
 }

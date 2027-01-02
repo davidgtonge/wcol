@@ -14,7 +14,7 @@ use crate::{damaged, refused};
 /// four bytes, its buffer and its place there.
 const VIEW: usize = 16;
 const INLINED: usize = 12;
-/// FSST's code before a byte that no symbol stands for.
+/// FSST's code before a byte that no symbol stands for, and so the most symbols there are.
 const ESCAPE: u8 = 255;
 
 /// Decoded rows: row `r` is `bytes[offsets[r]..offsets[r + 1]]`.
@@ -345,7 +345,11 @@ fn fsst<'a>(
     let symbols = decoder.buffer(node, 0)?;
     let widths = decoder.buffer(node, 1)?;
     let codes = decoder.buffer(node, 2)?;
-    if symbols.len() != 8 * widths.len() || widths.iter().any(|&width| !(1..=8).contains(&width)) {
+    // The count first: the widths are looked through in each batch.
+    if widths.len() > usize::from(ESCAPE)
+        || symbols.len() != 8 * widths.len()
+        || widths.iter().any(|&width| !(1..=8).contains(&width))
+    {
         return Err(damaged("a symbol table of the wrong shape"));
     }
     let metadata = Message(node.metadata);

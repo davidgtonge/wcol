@@ -53,12 +53,9 @@ const cargo = [
   "--offline",
 ];
 cargo.push("--features", ["kmeans", ...(option ? [option] : [])].join(","));
-// Code that no loop over rows runs is made small rather than fast: the parser of regular
-// expressions, which a scan runs once as it opens, and the coordinator's planner. For the parser
-// that saves 16 KB gzipped of the node module, and costs a pattern some microseconds, or 0.7 ms
-// if it is as large as a scan takes. The rest, the search among it, stays at opt-level 3.
-const SMALL = ["regex-syntax", ...(which === "coordinator" ? ["wcol-plan"] : [])];
-for (const name of SMALL) cargo.push("--config", `profile.release.package.${name}.opt-level="z"`);
+// The coordinator's planner is made small rather than fast, as no loop over rows runs it.
+// `rust/Cargo.toml` has the same for every build's parser of regular expressions.
+if (which === "coordinator") cargo.push("--config", 'profile.release.package.wcol-plan.opt-level="z"');
 /**
  * libzstd without its second decoder, which saves 3.9 KB gzipped. It is only ever used for blocks
  * with over 16 MB of their frame before them, and Parquet's pages are far smaller. The first

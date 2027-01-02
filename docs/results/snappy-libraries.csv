@@ -1,0 +1,1025 @@
+date,run,cpu,cxx,cut,column,library,blocks,raw_bytes,block_bytes,decompress_gb_s,compress_gb_s
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_orderkey,wcol-snappy,5,4915240,956546,2.332,1.221
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_orderkey,snap,5,4915240,956919,2.021,1.378
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_orderkey,C++ snappy,5,4915240,956890,2.387,1.448
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_orderkey,minlz,5,4915240,,0.925,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_partkey,wcol-snappy,5,4915240,2887251,1.243,0.517
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_partkey,snap,5,4915240,2887827,1.346,0.557
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_partkey,C++ snappy,5,4915240,2884503,1.460,0.673
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_partkey,minlz,5,4915240,,0.423,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_suppkey,wcol-snappy,5,4915240,2276771,1.337,0.541
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_suppkey,snap,5,4915240,2277368,1.111,0.605
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_suppkey,C++ snappy,5,4915240,2294815,1.766,0.711
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_suppkey,minlz,5,4915240,,0.491,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_linenumber,wcol-snappy,98,2280494,1467641,1.056,0.308
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_linenumber,snap,98,2280494,1468361,0.883,0.304
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_linenumber,C++ snappy,98,2280494,1455211,1.392,0.380
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_linenumber,minlz,98,2280494,,0.307,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_quantity,wcol-snappy,86,4009406,4002321,33.843,17.909
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_quantity,snap,86,4009406,4002769,37.550,18.955
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_quantity,C++ snappy,86,4009406,4002783,31.117,14.935
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_quantity,minlz,86,4009406,,30.860,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_extendedprice,wcol-snappy,5,4915240,3172625,1.419,0.498
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_extendedprice,snap,5,4915240,3173136,1.389,0.556
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_extendedprice,C++ snappy,5,4915240,3170124,1.496,0.641
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_extendedprice,minlz,5,4915240,,0.461,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_discount,wcol-snappy,98,3033320,3031493,35.605,22.843
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_discount,snap,98,3033320,3031922,40.741,24.090
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_discount,C++ snappy,98,3033320,3031922,35.114,19.043
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_discount,minlz,98,3033320,,38.632,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_tax,wcol-snappy,98,3030903,3029467,36.442,22.937
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_tax,snap,98,3030903,3029880,41.355,24.095
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_tax,C++ snappy,98,3030903,3029880,36.065,18.867
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_tax,minlz,98,3030903,,39.737,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_returnflag,wcol-snappy,98,1524201,1408553,1.553,0.320
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_returnflag,snap,98,1524201,1408644,1.288,0.354
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_returnflag,C++ snappy,98,1524201,1406115,1.978,0.417
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_returnflag,minlz,98,1524201,,0.503,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_shipdate,wcol-snappy,42,4100930,4101292,40.704,21.231
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_shipdate,snap,42,4100930,4101293,41.323,22.008
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_shipdate,C++ snappy,42,4100930,4101293,39.496,17.977
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_shipdate,minlz,42,4100930,,40.952,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_commitdate,wcol-snappy,42,4096090,4096449,41.356,21.341
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_commitdate,snap,42,4096090,4096453,42.080,22.079
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_commitdate,C++ snappy,42,4096090,4096453,40.204,18.001
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_commitdate,minlz,42,4096090,,41.715,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_receiptdate,wcol-snappy,42,4102086,4102446,39.873,19.992
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_receiptdate,snap,42,4102086,4102447,40.676,21.045
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_receiptdate,C++ snappy,42,4102086,4102447,38.685,17.023
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_receiptdate,minlz,42,4102086,,40.394,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_shipmode,wcol-snappy,98,2278564,2278782,35.704,20.075
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_shipmode,snap,98,2278564,2278806,40.339,21.060
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_shipmode,C++ snappy,98,2278564,2278814,35.359,16.075
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_shipmode,minlz,98,2278564,,39.732,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_comment,wcol-snappy,2,7502335,3156827,1.530,0.474
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_comment,snap,2,7502335,3157770,1.345,0.482
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_comment,C++ snappy,2,7502335,3129038,1.972,0.607
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,l_comment,minlz,2,7502335,,0.398,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_orderkey,wcol-snappy,5,4915240,2449236,1.243,0.648
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_orderkey,snap,5,4915240,2449921,1.179,0.788
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_orderkey,C++ snappy,5,4915240,2449603,1.181,0.893
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_orderkey,minlz,5,4915240,,0.523,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_custkey,wcol-snappy,5,4915240,2827281,1.134,0.514
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_custkey,snap,5,4915240,2827868,1.302,0.555
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_custkey,C++ snappy,5,4915240,2822282,1.433,0.678
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_custkey,minlz,5,4915240,,0.414,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_totalprice,wcol-snappy,5,4915240,3440404,1.405,0.471
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_totalprice,snap,5,4915240,3440838,1.381,0.500
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_totalprice,C++ snappy,5,4915240,3437281,1.467,0.613
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_totalprice,minlz,5,4915240,,0.431,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_orderdate,wcol-snappy,26,2385949,2386164,41.229,21.149
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_orderdate,snap,26,2385949,2386171,41.766,22.154
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_orderdate,C++ snappy,26,2385949,2386171,39.916,17.714
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_orderdate,minlz,26,2385949,,41.553,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_comment,wcol-snappy,1,6460785,2436649,1.801,0.514
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_comment,snap,1,6460785,2437260,1.566,0.532
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_comment,C++ snappy,1,6460785,2415966,2.295,0.666
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,o_comment,minlz,1,6460785,,0.446,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_partkey,wcol-snappy,5,4915240,1077654,2.403,1.518
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_partkey,snap,5,4915240,1078588,2.404,1.762
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_partkey,C++ snappy,5,4915240,1078521,2.066,1.929
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_partkey,minlz,5,4915240,,1.173,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_suppkey,wcol-snappy,5,4915240,2460905,1.467,0.686
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_suppkey,snap,5,4915240,2461596,1.399,0.810
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_suppkey,C++ snappy,5,4915240,2461644,1.159,0.912
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_suppkey,minlz,5,4915240,,0.526,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_availqty,wcol-snappy,5,4915240,2276500,1.297,0.523
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_availqty,snap,5,4915240,2277089,1.123,0.583
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_availqty,C++ snappy,5,4915240,2294883,1.729,0.682
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_availqty,minlz,5,4915240,,0.483,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_supplycost,wcol-snappy,5,4915240,2756447,1.185,0.551
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_supplycost,snap,5,4915240,2757049,1.364,0.576
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_supplycost,C++ snappy,5,4915240,2751834,1.513,0.706
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_supplycost,minlz,5,4915240,,0.407,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_comment,wcol-snappy,1,15668358,5224697,2.042,0.578
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_comment,snap,1,15668358,5226236,1.780,0.611
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_comment,C++ snappy,1,15668358,5180400,2.593,0.752
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ps_comment,minlz,1,15668358,,0.496,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,URL,wcol-snappy,1,9895928,1866918,3.933,1.071
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,URL,snap,1,9895928,1866913,2.512,1.118
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,URL,C++ snappy,1,9895928,1858502,4.686,1.302
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,URL,minlz,1,9895928,,1.498,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,Title,wcol-snappy,1,28152293,5589989,3.509,1.006
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,Title,snap,1,28152293,5590314,2.510,1.005
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,Title,C++ snappy,1,28152293,5563543,4.283,1.225
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,Title,minlz,1,28152293,,1.194,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,Referer,wcol-snappy,1,10680846,2191610,3.830,1.044
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,Referer,snap,1,10680846,2192440,2.591,1.102
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,Referer,C++ snappy,1,10680846,2181114,4.498,1.277
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,Referer,minlz,1,10680846,,1.451,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,SearchPhrase,wcol-snappy,10,1790505,750281,1.634,0.441
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,SearchPhrase,snap,10,1790505,750503,1.174,0.447
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,SearchPhrase,C++ snappy,10,1790505,745098,2.045,0.540
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,SearchPhrase,minlz,10,1790505,,0.486,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,UserID,wcol-snappy,6,3945525,500255,5.714,2.406
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,UserID,snap,6,3945525,500290,3.620,2.611
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,UserID,C++ snappy,6,3945525,500345,4.968,3.034
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,UserID,minlz,6,3945525,,1.736,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ClientIP,wcol-snappy,6,1977290,323763,3.344,1.690
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ClientIP,snap,6,1977290,323768,2.438,1.904
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ClientIP,C++ snappy,6,1977290,323815,3.511,2.134
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,ClientIP,minlz,6,1977290,,1.250,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,WatchID,wcol-snappy,5,4000040,4000245,38.533,21.066
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,WatchID,snap,5,4000040,4000245,38.763,22.393
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,WatchID,C++ snappy,5,4000040,4000245,38.198,18.340
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,WatchID,minlz,5,4000040,,38.835,
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,EventTime,wcol-snappy,6,3982251,1605953,1.229,0.671
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,EventTime,snap,6,3982251,1606457,1.475,0.758
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,EventTime,C++ snappy,6,3982251,1605982,1.391,0.889
+2027-01-02,x86-64-v3,AMD Ryzen 5 3600,Clang 21,0,EventTime,minlz,6,3982251,,0.577,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_orderkey,wcol-snappy,5,4915240,956546,2.304,1.190
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_orderkey,snap,5,4915240,956919,2.040,1.340
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_orderkey,C++ snappy,5,4915240,956890,1.324,1.453
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_orderkey,minlz,5,4915240,,0.960,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_partkey,wcol-snappy,5,4915240,2887251,1.293,0.519
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_partkey,snap,5,4915240,2887827,1.362,0.560
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_partkey,C++ snappy,5,4915240,2884503,0.545,0.620
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_partkey,minlz,5,4915240,,0.449,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_suppkey,wcol-snappy,5,4915240,2276771,1.245,0.537
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_suppkey,snap,5,4915240,2277368,1.100,0.601
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_suppkey,C++ snappy,5,4915240,2294815,0.536,0.688
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_suppkey,minlz,5,4915240,,0.493,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_linenumber,wcol-snappy,98,2280494,1467641,1.069,0.308
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_linenumber,snap,98,2280494,1468361,0.887,0.304
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_linenumber,C++ snappy,98,2280494,1455211,0.465,0.334
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_linenumber,minlz,98,2280494,,0.314,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_quantity,wcol-snappy,86,4009406,4002321,33.254,17.905
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_quantity,snap,86,4009406,4002769,36.896,18.813
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_quantity,C++ snappy,86,4009406,4002783,26.661,14.645
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_quantity,minlz,86,4009406,,30.510,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_extendedprice,wcol-snappy,5,4915240,3172625,1.544,0.492
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_extendedprice,snap,5,4915240,3173136,1.458,0.558
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_extendedprice,C++ snappy,5,4915240,3170124,0.573,0.601
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_extendedprice,minlz,5,4915240,,0.465,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_discount,wcol-snappy,98,3033320,3031493,34.994,22.864
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_discount,snap,98,3033320,3031922,40.136,23.988
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_discount,C++ snappy,98,3033320,3031922,33.893,18.477
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_discount,minlz,98,3033320,,38.207,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_tax,wcol-snappy,98,3030903,3029467,35.903,23.213
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_tax,snap,98,3030903,3029880,40.727,24.356
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_tax,C++ snappy,98,3030903,3029880,35.153,18.656
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_tax,minlz,98,3030903,,39.250,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_returnflag,wcol-snappy,98,1524201,1408553,1.715,0.325
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_returnflag,snap,98,1524201,1408644,1.349,0.347
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_returnflag,C++ snappy,98,1524201,1406115,0.801,0.382
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_returnflag,minlz,98,1524201,,0.518,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_shipdate,wcol-snappy,42,4100930,4101292,41.861,21.190
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_shipdate,snap,42,4100930,4101293,42.340,21.789
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_shipdate,C++ snappy,42,4100930,4101293,40.282,17.343
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_shipdate,minlz,42,4100930,,42.505,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_commitdate,wcol-snappy,42,4096090,4096449,40.803,20.844
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_commitdate,snap,42,4096090,4096453,41.457,21.496
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_commitdate,C++ snappy,42,4096090,4096453,39.339,17.050
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_commitdate,minlz,42,4096090,,41.140,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_receiptdate,wcol-snappy,42,4102086,4102446,41.226,21.571
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_receiptdate,snap,42,4102086,4102447,41.576,22.303
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_receiptdate,C++ snappy,42,4102086,4102447,39.571,17.881
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_receiptdate,minlz,42,4102086,,41.512,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_shipmode,wcol-snappy,98,2278564,2278782,36.903,19.924
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_shipmode,snap,98,2278564,2278806,41.766,20.959
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_shipmode,C++ snappy,98,2278564,2278814,36.006,15.734
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_shipmode,minlz,98,2278564,,41.209,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_comment,wcol-snappy,2,7502335,3156827,1.543,0.467
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_comment,snap,2,7502335,3157770,1.394,0.478
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_comment,C++ snappy,2,7502335,3129038,0.704,0.540
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,l_comment,minlz,2,7502335,,0.410,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_orderkey,wcol-snappy,5,4915240,2449236,1.375,0.689
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_orderkey,snap,5,4915240,2449921,1.216,0.825
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_orderkey,C++ snappy,5,4915240,2449603,0.547,0.952
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_orderkey,minlz,5,4915240,,0.551,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_custkey,wcol-snappy,5,4915240,2827281,1.178,0.529
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_custkey,snap,5,4915240,2827868,1.361,0.566
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_custkey,C++ snappy,5,4915240,2822282,0.544,0.621
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_custkey,minlz,5,4915240,,0.426,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_totalprice,wcol-snappy,5,4915240,3440404,1.332,0.464
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_totalprice,snap,5,4915240,3440838,1.374,0.496
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_totalprice,C++ snappy,5,4915240,3437281,0.530,0.543
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_totalprice,minlz,5,4915240,,0.420,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_orderdate,wcol-snappy,26,2385949,2386164,41.122,21.114
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_orderdate,snap,26,2385949,2386171,41.657,21.916
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_orderdate,C++ snappy,26,2385949,2386171,39.452,17.095
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_orderdate,minlz,26,2385949,,41.530,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_comment,wcol-snappy,1,6460785,2436649,1.757,0.508
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_comment,snap,1,6460785,2437260,1.564,0.531
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_comment,C++ snappy,1,6460785,2415966,0.801,0.599
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,o_comment,minlz,1,6460785,,0.458,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_partkey,wcol-snappy,5,4915240,1077654,2.407,1.483
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_partkey,snap,5,4915240,1078588,2.414,1.747
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_partkey,C++ snappy,5,4915240,1078521,1.279,1.959
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_partkey,minlz,5,4915240,,1.191,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_suppkey,wcol-snappy,5,4915240,2460905,1.424,0.665
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_suppkey,snap,5,4915240,2461596,1.382,0.775
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_suppkey,C++ snappy,5,4915240,2461644,0.529,0.898
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_suppkey,minlz,5,4915240,,0.552,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_availqty,wcol-snappy,5,4915240,2276500,1.313,0.531
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_availqty,snap,5,4915240,2277089,1.126,0.592
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_availqty,C++ snappy,5,4915240,2294883,0.548,0.680
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_availqty,minlz,5,4915240,,0.491,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_supplycost,wcol-snappy,5,4915240,2756447,1.212,0.557
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_supplycost,snap,5,4915240,2757049,1.363,0.581
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_supplycost,C++ snappy,5,4915240,2751834,0.546,0.635
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_supplycost,minlz,5,4915240,,0.427,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_comment,wcol-snappy,1,15668358,5224697,1.991,0.615
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_comment,snap,1,15668358,5226236,1.793,0.644
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_comment,C++ snappy,1,15668358,5180400,0.913,0.723
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ps_comment,minlz,1,15668358,,0.507,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,URL,wcol-snappy,1,9895928,1866918,4.025,1.235
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,URL,snap,1,9895928,1866913,2.587,1.210
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,URL,C++ snappy,1,9895928,1858502,2.100,1.374
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,URL,minlz,1,9895928,,1.529,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,Title,wcol-snappy,1,28152293,5589989,3.519,0.992
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,Title,snap,1,28152293,5590314,2.517,0.990
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,Title,C++ snappy,1,28152293,5563543,1.652,1.145
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,Title,minlz,1,28152293,,1.176,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,Referer,wcol-snappy,1,10680846,2191610,3.865,1.032
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,Referer,snap,1,10680846,2192440,2.581,1.073
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,Referer,C++ snappy,1,10680846,2181114,1.994,1.193
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,Referer,minlz,1,10680846,,1.450,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,SearchPhrase,wcol-snappy,10,1790505,750281,1.618,0.448
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,SearchPhrase,snap,10,1790505,750503,1.172,0.450
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,SearchPhrase,C++ snappy,10,1790505,745098,0.744,0.495
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,SearchPhrase,minlz,10,1790505,,0.484,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,UserID,wcol-snappy,6,3945525,500255,5.732,2.375
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,UserID,snap,6,3945525,500290,3.602,2.648
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,UserID,C++ snappy,6,3945525,500345,3.110,3.041
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,UserID,minlz,6,3945525,,1.774,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ClientIP,wcol-snappy,6,1977290,323763,3.306,1.652
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ClientIP,snap,6,1977290,323768,2.414,1.882
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ClientIP,C++ snappy,6,1977290,323815,1.966,2.127
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,ClientIP,minlz,6,1977290,,1.239,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,WatchID,wcol-snappy,5,4000040,4000245,39.507,23.784
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,WatchID,snap,5,4000040,4000245,39.760,24.762
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,WatchID,C++ snappy,5,4000040,4000245,38.959,20.347
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,WatchID,minlz,5,4000040,,39.803,
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,EventTime,wcol-snappy,6,3982251,1605953,1.224,0.664
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,EventTime,snap,6,3982251,1606457,1.486,0.764
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,EventTime,C++ snappy,6,3982251,1605982,0.661,0.886
+2027-01-02,x86-64-v3 gcc,AMD Ryzen 5 3600,GCC 14.2,0,EventTime,minlz,6,3982251,,0.587,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_orderkey,wcol-snappy,5,4915240,956546,2.177,1.172
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_orderkey,snap,5,4915240,956919,2.067,1.353
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_orderkey,C++ snappy,5,4915240,956870,1.520,1.352
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_orderkey,minlz,5,4915240,,0.939,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_partkey,wcol-snappy,5,4915240,2887251,1.340,0.519
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_partkey,snap,5,4915240,2887827,1.375,0.565
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_partkey,C++ snappy,5,4915240,2884161,1.404,0.617
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_partkey,minlz,5,4915240,,0.450,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_suppkey,wcol-snappy,5,4915240,2276771,1.243,0.522
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_suppkey,snap,5,4915240,2277368,1.157,0.595
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_suppkey,C++ snappy,5,4915240,2263601,1.628,0.610
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_suppkey,minlz,5,4915240,,0.506,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_linenumber,wcol-snappy,98,2280494,1467641,0.992,0.303
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_linenumber,snap,98,2280494,1468361,0.907,0.308
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_linenumber,C++ snappy,98,2280494,1455867,1.306,0.351
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_linenumber,minlz,98,2280494,,0.304,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_quantity,wcol-snappy,86,4009406,4002321,33.830,18.193
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_quantity,snap,86,4009406,4002769,36.889,19.110
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_quantity,C++ snappy,86,4009406,4002684,31.891,15.141
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_quantity,minlz,86,4009406,,30.941,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_extendedprice,wcol-snappy,5,4915240,3172625,1.405,0.494
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_extendedprice,snap,5,4915240,3173136,1.375,0.563
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_extendedprice,C++ snappy,5,4915240,3169861,1.356,0.593
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_extendedprice,minlz,5,4915240,,0.456,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_discount,wcol-snappy,98,3033320,3031493,37.072,23.419
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_discount,snap,98,3033320,3031922,41.126,24.304
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_discount,C++ snappy,98,3033320,3031922,36.478,19.471
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_discount,minlz,98,3033320,,38.982,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_tax,wcol-snappy,98,3030903,3029467,37.192,23.339
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_tax,snap,98,3030903,3029880,41.518,24.258
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_tax,C++ snappy,98,3030903,3029880,37.058,19.324
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_tax,minlz,98,3030903,,39.823,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_returnflag,wcol-snappy,98,1524201,1408553,1.495,0.323
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_returnflag,snap,98,1524201,1408644,1.312,0.360
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_returnflag,C++ snappy,98,1524201,1406188,1.605,0.399
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_returnflag,minlz,98,1524201,,0.492,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_shipdate,wcol-snappy,42,4100930,4101292,40.498,20.605
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_shipdate,snap,42,4100930,4101293,41.003,21.307
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_shipdate,C++ snappy,42,4100930,4101291,39.484,17.405
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_shipdate,minlz,42,4100930,,41.048,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_commitdate,wcol-snappy,42,4096090,4096449,40.965,20.532
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_commitdate,snap,42,4096090,4096453,41.795,21.047
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_commitdate,C++ snappy,42,4096090,4096453,39.977,16.826
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_commitdate,minlz,42,4096090,,41.833,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_receiptdate,wcol-snappy,42,4102086,4102446,39.658,20.829
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_receiptdate,snap,42,4102086,4102447,40.235,21.655
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_receiptdate,C++ snappy,42,4102086,4102447,38.486,17.702
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_receiptdate,minlz,42,4102086,,40.121,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_shipmode,wcol-snappy,98,2278564,2278782,37.239,19.973
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_shipmode,snap,98,2278564,2278806,41.301,20.966
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_shipmode,C++ snappy,98,2278564,2278808,36.611,16.240
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_shipmode,minlz,98,2278564,,40.321,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_comment,wcol-snappy,2,7502335,3156827,1.469,0.469
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_comment,snap,2,7502335,3157770,1.408,0.481
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_comment,C++ snappy,2,7502335,3129301,1.919,0.542
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,l_comment,minlz,2,7502335,,0.413,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_orderkey,wcol-snappy,5,4915240,2449236,1.364,0.667
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_orderkey,snap,5,4915240,2449921,1.214,0.813
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_orderkey,C++ snappy,5,4915240,2449660,0.999,0.834
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_orderkey,minlz,5,4915240,,0.555,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_custkey,wcol-snappy,5,4915240,2827281,1.158,0.541
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_custkey,snap,5,4915240,2827868,1.322,0.578
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_custkey,C++ snappy,5,4915240,2821817,1.370,0.646
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_custkey,minlz,5,4915240,,0.428,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_totalprice,wcol-snappy,5,4915240,3440404,1.503,0.471
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_totalprice,snap,5,4915240,3440838,1.408,0.505
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_totalprice,C++ snappy,5,4915240,3437195,1.391,0.565
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_totalprice,minlz,5,4915240,,0.453,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_orderdate,wcol-snappy,26,2385949,2386164,41.515,21.170
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_orderdate,snap,26,2385949,2386171,42.017,22.194
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_orderdate,C++ snappy,26,2385949,2386171,40.142,17.656
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_orderdate,minlz,26,2385949,,41.775,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_comment,wcol-snappy,1,6460785,2436649,1.609,0.537
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_comment,snap,1,6460785,2437260,1.600,0.544
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_comment,C++ snappy,1,6460785,2416278,2.131,0.626
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,o_comment,minlz,1,6460785,,0.447,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_partkey,wcol-snappy,5,4915240,1077654,2.105,1.455
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_partkey,snap,5,4915240,1078588,2.420,1.702
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_partkey,C++ snappy,5,4915240,1078562,1.231,1.749
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_partkey,minlz,5,4915240,,1.186,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_suppkey,wcol-snappy,5,4915240,2460905,1.551,0.690
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_suppkey,snap,5,4915240,2461596,1.396,0.819
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_suppkey,C++ snappy,5,4915240,2462143,1.059,0.842
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_suppkey,minlz,5,4915240,,0.570,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_availqty,wcol-snappy,5,4915240,2276500,1.274,0.527
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_availqty,snap,5,4915240,2277089,1.157,0.596
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_availqty,C++ snappy,5,4915240,2263556,1.646,0.616
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_availqty,minlz,5,4915240,,0.515,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_supplycost,wcol-snappy,5,4915240,2756447,1.231,0.560
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_supplycost,snap,5,4915240,2757049,1.357,0.589
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_supplycost,C++ snappy,5,4915240,2751586,1.403,0.669
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_supplycost,minlz,5,4915240,,0.427,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_comment,wcol-snappy,1,15668358,5224697,1.843,0.590
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_comment,snap,1,15668358,5226236,1.812,0.633
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_comment,C++ snappy,1,15668358,5186378,2.437,0.724
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ps_comment,minlz,1,15668358,,0.488,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,URL,wcol-snappy,1,9895928,1866918,3.743,1.056
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,URL,snap,1,9895928,1866913,2.559,1.142
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,URL,C++ snappy,1,9895928,1858581,4.498,1.227
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,URL,minlz,1,9895928,,1.519,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,Title,wcol-snappy,1,28152293,5589989,3.097,0.983
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,Title,snap,1,28152293,5590314,2.515,1.066
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,Title,C++ snappy,1,28152293,5566816,3.770,1.149
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,Title,minlz,1,28152293,,1.181,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,Referer,wcol-snappy,1,10680846,2191610,3.663,1.042
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,Referer,snap,1,10680846,2192440,2.634,1.130
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,Referer,C++ snappy,1,10680846,2181173,4.340,1.229
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,Referer,minlz,1,10680846,,1.486,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,SearchPhrase,wcol-snappy,10,1790505,750281,1.543,0.458
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,SearchPhrase,snap,10,1790505,750503,1.200,0.470
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,SearchPhrase,C++ snappy,10,1790505,745666,1.420,0.527
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,SearchPhrase,minlz,10,1790505,,0.476,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,UserID,wcol-snappy,6,3945525,500255,5.421,2.438
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,UserID,snap,6,3945525,500290,3.615,2.977
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,UserID,C++ snappy,6,3945525,500282,2.360,3.071
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,UserID,minlz,6,3945525,,1.763,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ClientIP,wcol-snappy,6,1977290,323763,3.333,1.685
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ClientIP,snap,6,1977290,323768,2.469,2.009
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ClientIP,C++ snappy,6,1977290,323748,1.967,2.084
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,ClientIP,minlz,6,1977290,,1.279,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,WatchID,wcol-snappy,5,4000040,4000245,40.462,23.772
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,WatchID,snap,5,4000040,4000245,40.473,24.951
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,WatchID,C++ snappy,5,4000040,4000245,39.980,20.704
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,WatchID,minlz,5,4000040,,40.523,
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,EventTime,wcol-snappy,6,3982251,1605953,1.160,0.662
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,EventTime,snap,6,3982251,1606457,1.529,0.768
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,EventTime,C++ snappy,6,3982251,1605872,1.236,0.828
+2027-01-02,x86-64,AMD Ryzen 5 3600,Clang 21,0,EventTime,minlz,6,3982251,,0.567,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_orderkey,wcol-snappy,80,4915240,956761,2.309,1.190
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_orderkey,snap,80,4915240,957134,2.030,1.333
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_orderkey,C++ snappy,80,4915240,957105,2.362,1.415
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_orderkey,minlz,80,4915240,,0.953,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_partkey,wcol-snappy,80,4915240,2887466,1.264,0.520
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_partkey,snap,80,4915240,2888042,1.374,0.563
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_partkey,C++ snappy,80,4915240,2884718,1.500,0.678
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_partkey,minlz,80,4915240,,0.436,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_suppkey,wcol-snappy,80,4915240,2276986,1.294,0.536
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_suppkey,snap,80,4915240,2277583,1.089,0.599
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_suppkey,C++ snappy,80,4915240,2295030,1.725,0.706
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_suppkey,minlz,80,4915240,,0.484,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_linenumber,wcol-snappy,98,2280494,1467641,1.043,0.307
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_linenumber,snap,98,2280494,1468361,0.890,0.312
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_linenumber,C++ snappy,98,2280494,1455211,1.376,0.381
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_linenumber,minlz,98,2280494,,0.312,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_quantity,wcol-snappy,129,4009406,4002450,33.052,16.716
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_quantity,snap,129,4009406,4002898,36.557,17.735
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_quantity,C++ snappy,129,4009406,4002912,30.492,13.722
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_quantity,minlz,129,4009406,,30.658,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_extendedprice,wcol-snappy,80,4915240,3172840,1.473,0.491
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_extendedprice,snap,80,4915240,3173351,1.418,0.556
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_extendedprice,C++ snappy,80,4915240,3170339,1.522,0.620
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_extendedprice,minlz,80,4915240,,0.473,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_discount,wcol-snappy,98,3033320,3031493,35.465,22.722
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_discount,snap,98,3033320,3031922,40.422,24.147
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_discount,C++ snappy,98,3033320,3031922,35.045,19.182
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_discount,minlz,98,3033320,,38.811,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_tax,wcol-snappy,98,3030903,3029467,36.317,23.760
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_tax,snap,98,3030903,3029880,41.845,24.812
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_tax,C++ snappy,98,3030903,3029880,36.161,19.736
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_tax,minlz,98,3030903,,40.104,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_returnflag,wcol-snappy,98,1524201,1408553,1.575,0.307
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_returnflag,snap,98,1524201,1408644,1.298,0.342
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_returnflag,C++ snappy,98,1524201,1406115,2.005,0.397
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_returnflag,minlz,98,1524201,,0.510,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_shipdate,wcol-snappy,84,4100930,4101418,39.956,21.087
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_shipdate,snap,84,4100930,4101419,40.729,21.991
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_shipdate,C++ snappy,84,4100930,4101419,38.783,17.661
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_shipdate,minlz,84,4100930,,40.659,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_commitdate,wcol-snappy,84,4096090,4096575,40.345,21.784
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_commitdate,snap,84,4096090,4096579,40.791,22.591
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_commitdate,C++ snappy,84,4096090,4096579,39.318,17.979
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_commitdate,minlz,84,4096090,,40.849,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_receiptdate,wcol-snappy,84,4102086,4102572,41.144,22.318
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_receiptdate,snap,84,4102086,4102573,41.057,23.357
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_receiptdate,C++ snappy,84,4102086,4102573,39.424,18.800
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_receiptdate,minlz,84,4102086,,40.961,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_shipmode,wcol-snappy,98,2278564,2278782,38.157,20.190
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_shipmode,snap,98,2278564,2278806,43.093,21.206
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_shipmode,C++ snappy,98,2278564,2278814,37.726,16.413
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_shipmode,minlz,98,2278564,,42.610,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_comment,wcol-snappy,116,7502335,3157166,1.552,0.480
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_comment,snap,116,7502335,3158109,1.420,0.474
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_comment,C++ snappy,116,7502335,3129377,2.065,0.597
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,l_comment,minlz,116,7502335,,0.430,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_orderkey,wcol-snappy,80,4915240,2449451,1.373,0.668
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_orderkey,snap,80,4915240,2450136,1.207,0.807
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_orderkey,C++ snappy,80,4915240,2449818,1.190,0.913
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_orderkey,minlz,80,4915240,,0.569,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_custkey,wcol-snappy,80,4915240,2827496,1.184,0.531
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_custkey,snap,80,4915240,2828083,1.354,0.574
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_custkey,C++ snappy,80,4915240,2822497,1.495,0.682
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_custkey,minlz,80,4915240,,0.430,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_totalprice,wcol-snappy,80,4915240,3440619,1.378,0.472
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_totalprice,snap,80,4915240,3441053,1.393,0.500
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_totalprice,C++ snappy,80,4915240,3437496,1.452,0.602
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_totalprice,minlz,80,4915240,,0.422,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_orderdate,wcol-snappy,50,2385949,2386236,40.768,21.322
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_orderdate,snap,50,2385949,2386243,41.408,22.510
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_orderdate,C++ snappy,50,2385949,2386243,39.959,17.511
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_orderdate,minlz,50,2385949,,41.550,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_comment,wcol-snappy,99,6460785,2436942,1.698,0.528
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_comment,snap,99,6460785,2437553,1.591,0.542
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_comment,C++ snappy,99,6460785,2416259,2.267,0.658
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,o_comment,minlz,99,6460785,,0.457,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_partkey,wcol-snappy,80,4915240,1077869,2.366,1.449
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_partkey,snap,80,4915240,1078803,2.373,1.716
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_partkey,C++ snappy,80,4915240,1078736,2.049,1.897
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_partkey,minlz,80,4915240,,1.190,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_suppkey,wcol-snappy,80,4915240,2461120,1.458,0.703
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_suppkey,snap,80,4915240,2461811,1.389,0.832
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_suppkey,C++ snappy,80,4915240,2461859,1.150,0.932
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_suppkey,minlz,80,4915240,,0.548,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_availqty,wcol-snappy,80,4915240,2276715,1.351,0.550
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_availqty,snap,80,4915240,2277304,1.154,0.614
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_availqty,C++ snappy,80,4915240,2295098,1.731,0.723
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_availqty,minlz,80,4915240,,0.500,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_supplycost,wcol-snappy,80,4915240,2756662,1.307,0.534
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_supplycost,snap,80,4915240,2757264,1.415,0.564
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_supplycost,C++ snappy,80,4915240,2752049,1.596,0.689
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_supplycost,minlz,80,4915240,,0.442,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_comment,wcol-snappy,240,15668358,5225418,1.776,0.583
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_comment,snap,240,15668358,5226951,1.703,0.633
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_comment,C++ snappy,240,15668358,5181115,2.378,0.773
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ps_comment,minlz,240,15668358,,0.520,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,URL,wcol-snappy,151,9895928,1867367,3.973,1.051
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,URL,snap,151,9895928,1867362,2.538,1.085
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,URL,C++ snappy,151,9895928,1858951,4.682,1.254
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,URL,minlz,151,9895928,,1.522,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,Title,wcol-snappy,430,28152293,5591275,3.434,0.969
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,Title,snap,430,28152293,5591600,2.522,0.977
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,Title,C++ snappy,430,28152293,5564829,4.196,1.188
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,Title,minlz,430,28152293,,1.179,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,Referer,wcol-snappy,163,10680846,2192095,3.860,1.027
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,Referer,snap,163,10680846,2192925,2.631,1.059
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,Referer,C++ snappy,163,10680846,2181599,4.542,1.239
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,Referer,minlz,163,10680846,,1.473,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,SearchPhrase,wcol-snappy,32,1790505,750354,1.518,0.442
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,SearchPhrase,snap,32,1790505,750567,1.151,0.454
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,SearchPhrase,C++ snappy,32,1790505,745162,1.934,0.536
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,SearchPhrase,minlz,32,1790505,,0.504,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,UserID,wcol-snappy,66,3945525,500427,5.418,2.321
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,UserID,snap,66,3945525,500462,3.531,2.603
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,UserID,C++ snappy,66,3945525,500517,4.829,3.009
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,UserID,minlz,66,3945525,,1.633,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ClientIP,wcol-snappy,34,1977290,323847,3.323,1.677
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ClientIP,snap,34,1977290,323852,2.423,1.904
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ClientIP,C++ snappy,34,1977290,323899,3.530,2.100
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,ClientIP,minlz,34,1977290,,1.239,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,WatchID,wcol-snappy,66,4000040,4000419,38.921,24.232
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,WatchID,snap,66,4000040,4000419,38.986,25.386
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,WatchID,C++ snappy,66,4000040,4000419,38.346,19.802
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,WatchID,minlz,66,4000040,,39.275,
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,EventTime,wcol-snappy,66,3982251,1606125,1.270,0.686
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,EventTime,snap,66,3982251,1606629,1.537,0.781
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,EventTime,C++ snappy,66,3982251,1606154,1.416,0.916
+2027-01-02,blocks of 64 KiB,AMD Ryzen 5 3600,Clang 21,65536,EventTime,minlz,66,3982251,,0.545,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_orderkey,wcol-snappy,1205,4915240,966181,2.232,1.154
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_orderkey,snap,1205,4915240,970823,2.009,1.302
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_orderkey,C++ snappy,1205,4915240,970840,2.296,1.376
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_orderkey,minlz,1205,4915240,,0.934,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_partkey,wcol-snappy,1205,4915240,2955635,1.202,0.526
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_partkey,snap,1205,4915240,2964808,1.305,0.595
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_partkey,C++ snappy,1205,4915240,2964693,1.375,0.698
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_partkey,minlz,1205,4915240,,0.459,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_suppkey,wcol-snappy,1205,4915240,2496225,1.295,0.626
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_suppkey,snap,1205,4915240,2504611,1.095,0.724
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_suppkey,C++ snappy,1205,4915240,2511057,1.718,0.811
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_suppkey,minlz,1205,4915240,,0.490,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_linenumber,wcol-snappy,635,2280494,1699040,1.081,0.293
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_linenumber,snap,635,2280494,1671274,0.883,0.317
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_linenumber,C++ snappy,635,2280494,1672924,1.407,0.375
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_linenumber,minlz,635,2280494,,0.315,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_quantity,wcol-snappy,1032,4009406,4006879,34.699,6.701
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_quantity,snap,1032,4009406,4007327,38.691,7.587
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_quantity,C++ snappy,1032,4009406,4007341,31.178,5.695
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_quantity,minlz,1032,4009406,,31.374,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_extendedprice,wcol-snappy,1205,4915240,3273710,1.333,0.508
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_extendedprice,snap,1205,4915240,3282225,1.302,0.565
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_extendedprice,C++ snappy,1205,4915240,3282683,1.389,0.659
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_extendedprice,minlz,1205,4915240,,0.460,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_discount,wcol-snappy,830,3033320,3031806,35.325,7.681
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_discount,snap,830,3033320,3032235,40.132,8.618
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_discount,C++ snappy,830,3033320,3032235,35.153,6.504
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_discount,minlz,830,3033320,,38.362,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_tax,wcol-snappy,830,3030903,3031041,36.399,7.592
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_tax,snap,830,3030903,3031454,41.274,8.585
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_tax,C++ snappy,830,3030903,3031454,35.984,6.530
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_tax,minlz,830,3030903,,39.789,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_returnflag,wcol-snappy,440,1524201,1451076,1.499,0.481
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_returnflag,snap,440,1524201,1437161,1.285,0.519
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_returnflag,C++ snappy,440,1524201,1437302,1.982,0.583
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_returnflag,minlz,440,1524201,,0.510,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_shipdate,wcol-snappy,1029,4100930,4098613,43.167,6.965
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_shipdate,snap,1029,4100930,4098582,43.487,7.895
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_shipdate,C++ snappy,1029,4100930,4098582,41.913,6.424
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_shipdate,minlz,1029,4100930,,43.787,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_commitdate,wcol-snappy,1029,4096090,4093774,39.569,6.416
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_commitdate,snap,1029,4096090,4093781,40.575,7.318
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_commitdate,C++ snappy,1029,4096090,4093748,39.247,5.616
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_commitdate,minlz,1029,4096090,,40.311,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_receiptdate,wcol-snappy,1029,4102086,4099732,42.050,6.783
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_receiptdate,snap,1029,4102086,4099749,42.461,7.637
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_receiptdate,C++ snappy,1029,4102086,4099749,40.757,5.903
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_receiptdate,minlz,1029,4102086,,42.286,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_shipmode,wcol-snappy,635,2278564,2281418,37.126,7.886
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_shipmode,snap,635,2278564,2281442,41.854,8.831
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_shipmode,C++ snappy,635,2278564,2281450,36.940,6.800
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_shipmode,minlz,635,2278564,,41.973,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_comment,wcol-snappy,1832,7502335,3931617,1.379,0.398
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_comment,snap,1832,7502335,3944940,1.320,0.441
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_comment,C++ snappy,1832,7502335,3926296,1.863,0.513
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,l_comment,minlz,1832,7502335,,0.429,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_orderkey,wcol-snappy,1205,4915240,2457647,1.404,0.685
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_orderkey,snap,1205,4915240,2468556,1.240,0.832
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_orderkey,C++ snappy,1205,4915240,2468586,1.214,0.938
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_orderkey,minlz,1205,4915240,,0.544,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_custkey,wcol-snappy,1205,4915240,2917056,1.092,0.514
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_custkey,snap,1205,4915240,2926450,1.281,0.585
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_custkey,C++ snappy,1205,4915240,2926694,1.363,0.683
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_custkey,minlz,1205,4915240,,0.405,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_totalprice,wcol-snappy,1205,4915240,3514835,1.332,0.450
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_totalprice,snap,1205,4915240,3521832,1.373,0.508
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_totalprice,C++ snappy,1205,4915240,3521580,1.435,0.606
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_totalprice,minlz,1205,4915240,,0.442,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_orderdate,wcol-snappy,601,2385949,2384673,41.012,7.813
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_orderdate,snap,601,2385949,2384680,41.671,8.784
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_orderdate,C++ snappy,601,2385949,2384694,39.724,6.788
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_orderdate,minlz,601,2385949,,41.550,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_comment,wcol-snappy,1578,6460785,3117736,1.712,0.443
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_comment,snap,1578,6460785,3117210,1.591,0.493
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_comment,C++ snappy,1578,6460785,3106916,2.267,0.575
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,o_comment,minlz,1578,6460785,,0.450,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_partkey,wcol-snappy,1205,4915240,1084884,2.370,1.526
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_partkey,snap,1205,4915240,1085385,2.400,1.740
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_partkey,C++ snappy,1205,4915240,1085452,2.081,1.869
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_partkey,minlz,1205,4915240,,1.178,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_suppkey,wcol-snappy,1205,4915240,2470730,1.387,0.700
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_suppkey,snap,1205,4915240,2482087,1.386,0.839
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_suppkey,C++ snappy,1205,4915240,2482379,1.154,0.950
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_suppkey,minlz,1205,4915240,,0.544,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_availqty,wcol-snappy,1205,4915240,2496096,1.274,0.648
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_availqty,snap,1205,4915240,2504808,1.134,0.749
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_availqty,C++ snappy,1205,4915240,2511364,1.709,0.864
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_availqty,minlz,1205,4915240,,0.502,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_supplycost,wcol-snappy,1205,4915240,2854540,1.205,0.500
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_supplycost,snap,1205,4915240,2864241,1.369,0.569
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_supplycost,C++ snappy,1205,4915240,2863981,1.523,0.662
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_supplycost,minlz,1205,4915240,,0.419,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_comment,wcol-snappy,3826,15668358,6867212,2.003,0.492
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_comment,snap,3826,15668358,6856132,1.815,0.551
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_comment,C++ snappy,3826,15668358,6833671,2.565,0.637
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ps_comment,minlz,3826,15668358,,0.514,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,URL,wcol-snappy,2416,9895928,2488858,4.073,1.145
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,URL,snap,2416,9895928,2491960,2.533,1.269
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,URL,C++ snappy,2416,9895928,2491320,4.743,1.351
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,URL,minlz,2416,9895928,,1.521,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,Title,wcol-snappy,6874,28152293,8726757,3.555,0.868
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,Title,snap,6874,28152293,8728499,2.646,0.909
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,Title,C++ snappy,6874,28152293,8727916,4.271,1.069
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,Title,minlz,6874,28152293,,1.243,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,Referer,wcol-snappy,2608,10680846,2932232,3.982,1.158
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,Referer,snap,2608,10680846,2935232,2.667,1.269
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,Referer,C++ snappy,2608,10680846,2935013,4.658,1.381
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,Referer,minlz,2608,10680846,,1.511,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,SearchPhrase,wcol-snappy,442,1790505,864320,1.686,0.421
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,SearchPhrase,snap,442,1790505,861588,1.194,0.460
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,SearchPhrase,C++ snappy,442,1790505,860849,2.077,0.521
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,SearchPhrase,minlz,442,1790505,,0.495,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,UserID,wcol-snappy,969,3945525,510557,6.000,2.374
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,UserID,snap,969,3945525,511066,3.675,2.564
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,UserID,C++ snappy,969,3945525,511087,5.115,2.639
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,UserID,minlz,969,3945525,,1.836,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ClientIP,wcol-snappy,488,1977290,328411,3.520,1.719
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ClientIP,snap,488,1977290,328829,2.491,1.920
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ClientIP,C++ snappy,488,1977290,328863,3.707,2.013
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,ClientIP,minlz,488,1977290,,1.325,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,WatchID,wcol-snappy,981,4000040,4004933,40.282,7.781
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,WatchID,snap,981,4000040,4004933,40.380,8.712
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,WatchID,C++ snappy,981,4000040,4004933,39.719,6.340
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,WatchID,minlz,981,4000040,,40.431,
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,EventTime,wcol-snappy,977,3982251,1621383,1.287,0.659
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,EventTime,snap,977,3982251,1628847,1.540,0.764
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,EventTime,C++ snappy,977,3982251,1628908,1.430,0.872
+2027-01-02,blocks of 4 KiB,AMD Ryzen 5 3600,Clang 21,4096,EventTime,minlz,977,3982251,,0.580,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_orderkey,wcol-snappy,5,4915240,956546,2.419,1.006
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_orderkey,snap,5,4915240,956919,1.583,1.021
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_orderkey,C++ snappy,5,4915240,956890,2.439,1.222
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_orderkey,minlz,5,4915240,,1.026,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_partkey,wcol-snappy,5,4915240,2887251,1.238,0.368
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_partkey,snap,5,4915240,2887827,0.851,0.457
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_partkey,C++ snappy,5,4915240,2884503,0.936,0.489
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_partkey,minlz,5,4915240,,0.423,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_suppkey,wcol-snappy,5,4915240,2276771,1.144,0.417
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_suppkey,snap,5,4915240,2277368,0.731,0.443
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_suppkey,C++ snappy,5,4915240,2294815,1.023,0.514
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_suppkey,minlz,5,4915240,,0.496,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_linenumber,wcol-snappy,98,2280494,1467641,1.102,0.230
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_linenumber,snap,98,2280494,1468361,0.680,0.224
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_linenumber,C++ snappy,98,2280494,1455211,1.019,0.279
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_linenumber,minlz,98,2280494,,0.231,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_quantity,wcol-snappy,86,4009406,4002321,27.603,13.459
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_quantity,snap,86,4009406,4002769,27.369,13.531
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_quantity,C++ snappy,86,4009406,4002783,24.768,10.916
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_quantity,minlz,86,4009406,,22.410,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_extendedprice,wcol-snappy,5,4915240,3172625,1.342,0.432
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_extendedprice,snap,5,4915240,3173136,0.802,0.479
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_extendedprice,C++ snappy,5,4915240,3170124,0.914,0.505
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_extendedprice,minlz,5,4915240,,0.452,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_discount,wcol-snappy,98,3033320,3031493,29.592,15.953
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_discount,snap,98,3033320,3031922,31.642,15.942
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_discount,C++ snappy,98,3033320,3031922,29.804,11.826
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_discount,minlz,98,3033320,,30.232,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_tax,wcol-snappy,98,3030903,3029467,36.327,17.563
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_tax,snap,98,3030903,3029880,38.395,17.767
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_tax,C++ snappy,98,3030903,3029880,36.274,13.124
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_tax,minlz,98,3030903,,37.256,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_returnflag,wcol-snappy,98,1524201,1408553,1.624,0.320
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_returnflag,snap,98,1524201,1408644,0.935,0.331
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_returnflag,C++ snappy,98,1524201,1406115,1.467,0.383
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_returnflag,minlz,98,1524201,,0.348,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_shipdate,wcol-snappy,42,4100930,4101292,31.582,14.616
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_shipdate,snap,42,4100930,4101293,31.022,14.882
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_shipdate,C++ snappy,42,4100930,4101293,30.184,6.967
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_shipdate,minlz,42,4100930,,30.964,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_commitdate,wcol-snappy,42,4096090,4096449,29.715,14.747
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_commitdate,snap,42,4096090,4096453,31.587,14.879
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_commitdate,C++ snappy,42,4096090,4096453,30.093,7.450
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_commitdate,minlz,42,4096090,,29.967,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_receiptdate,wcol-snappy,42,4102086,4102446,29.687,14.118
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_receiptdate,snap,42,4102086,4102447,31.375,14.286
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_receiptdate,C++ snappy,42,4102086,4102447,30.145,5.585
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_receiptdate,minlz,42,4102086,,30.590,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_shipmode,wcol-snappy,98,2278564,2278782,31.414,14.136
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_shipmode,snap,98,2278564,2278806,33.289,14.273
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_shipmode,C++ snappy,98,2278564,2278814,31.281,9.675
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_shipmode,minlz,98,2278564,,32.793,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_comment,wcol-snappy,2,7502335,3156827,1.430,0.359
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_comment,snap,2,7502335,3157770,0.902,0.353
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_comment,C++ snappy,2,7502335,3129038,1.359,0.429
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,l_comment,minlz,2,7502335,,0.262,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_orderkey,wcol-snappy,5,4915240,2449236,1.252,0.521
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_orderkey,snap,5,4915240,2449921,0.852,0.513
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_orderkey,C++ snappy,5,4915240,2449603,0.941,0.688
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_orderkey,minlz,5,4915240,,0.563,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_custkey,wcol-snappy,5,4915240,2827281,1.075,0.434
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_custkey,snap,5,4915240,2827868,0.811,0.493
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_custkey,C++ snappy,5,4915240,2822282,0.918,0.563
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_custkey,minlz,5,4915240,,0.402,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_totalprice,wcol-snappy,5,4915240,3440404,1.314,0.396
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_totalprice,snap,5,4915240,3440838,0.850,0.434
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_totalprice,C++ snappy,5,4915240,3437281,1.020,0.492
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_totalprice,minlz,5,4915240,,0.383,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_orderdate,wcol-snappy,26,2385949,2386164,28.412,13.769
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_orderdate,snap,26,2385949,2386171,28.382,13.894
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_orderdate,C++ snappy,26,2385949,2386171,27.865,7.012
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_orderdate,minlz,26,2385949,,28.305,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_comment,wcol-snappy,1,6460785,2436649,1.578,0.395
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_comment,snap,1,6460785,2437260,1.038,0.381
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_comment,C++ snappy,1,6460785,2415966,1.435,0.474
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,o_comment,minlz,1,6460785,,0.274,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_partkey,wcol-snappy,5,4915240,1077654,2.530,1.200
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_partkey,snap,5,4915240,1078588,1.976,1.210
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_partkey,C++ snappy,5,4915240,1078521,2.282,1.554
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_partkey,minlz,5,4915240,,1.208,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_suppkey,wcol-snappy,5,4915240,2460905,1.660,0.782
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_suppkey,snap,5,4915240,2461596,1.130,1.062
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_suppkey,C++ snappy,5,4915240,2461644,1.198,0.970
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_suppkey,minlz,5,4915240,,0.716,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_availqty,wcol-snappy,5,4915240,2276500,1.670,0.612
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_availqty,snap,5,4915240,2277089,1.036,0.646
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_availqty,C++ snappy,5,4915240,2294883,1.486,0.752
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_availqty,minlz,5,4915240,,0.770,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_supplycost,wcol-snappy,5,4915240,2756447,1.684,0.651
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_supplycost,snap,5,4915240,2757049,1.146,0.667
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_supplycost,C++ snappy,5,4915240,2751834,1.320,0.873
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_supplycost,minlz,5,4915240,,0.586,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_comment,wcol-snappy,1,15668358,5224697,2.332,0.622
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_comment,snap,1,15668358,5226236,1.463,0.577
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_comment,C++ snappy,1,15668358,5180400,2.095,0.764
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ps_comment,minlz,1,15668358,,0.408,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,URL,wcol-snappy,1,9895928,1866918,4.616,1.071
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,URL,snap,1,9895928,1866913,2.268,1.015
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,URL,C++ snappy,1,9895928,1858502,5.139,1.286
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,URL,minlz,1,9895928,,1.162,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,Title,wcol-snappy,1,28152293,5589989,4.249,1.152
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,Title,snap,1,28152293,5590314,2.331,1.129
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,Title,C++ snappy,1,28152293,5563543,4.149,1.373
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,Title,minlz,1,28152293,,1.015,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,Referer,wcol-snappy,1,10680846,2191610,5.166,1.317
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,Referer,snap,1,10680846,2192440,2.604,1.290
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,Referer,C++ snappy,1,10680846,2181114,5.554,1.551
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,Referer,minlz,1,10680846,,1.281,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,SearchPhrase,wcol-snappy,10,1790505,750281,2.214,0.635
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,SearchPhrase,snap,10,1790505,750503,1.168,0.594
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,SearchPhrase,C++ snappy,10,1790505,745098,2.077,0.735
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,SearchPhrase,minlz,10,1790505,,0.444,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,UserID,wcol-snappy,6,3945525,500255,10.027,4.531
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,UserID,snap,6,3945525,500290,5.339,4.953
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,UserID,C++ snappy,6,3945525,500345,9.960,6.232
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,UserID,minlz,6,3945525,,3.172,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ClientIP,wcol-snappy,6,1977290,323763,6.147,2.899
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ClientIP,snap,6,1977290,323768,4.039,3.117
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ClientIP,C++ snappy,6,1977290,323815,6.810,4.042
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,ClientIP,minlz,6,1977290,,2.144,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,WatchID,wcol-snappy,5,4000040,4000245,59.529,31.246
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,WatchID,snap,5,4000040,4000245,59.588,32.243
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,WatchID,C++ snappy,5,4000040,4000245,59.461,25.932
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,WatchID,minlz,5,4000040,,59.809,
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,EventTime,wcol-snappy,6,3982251,1605953,1.398,0.486
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,EventTime,snap,6,3982251,1606457,1.092,0.494
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,EventTime,C++ snappy,6,3982251,1605982,1.318,0.610
+2027-01-02,arm64,"Apple M4, busy: ratios only",Apple Clang 17,0,EventTime,minlz,6,3982251,,0.609,
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_orderkey,wcol-snappy,5,4915240,956546,2.347,1.202
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_orderkey,a branch on literal or copy,5,4915240,956546,1.972,1.194
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_orderkey,each element's own length,5,4915240,956546,1.431,1.189
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_orderkey,no numbers,5,4915240,956546,2.372,1.203
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_orderkey,no repeated values,5,4915240,956546,1.600,1.186
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_orderkey,"unsafe, no checks",5,4915240,956546,2.454,1.275
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_partkey,wcol-snappy,5,4915240,2887251,1.304,0.532
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_partkey,a branch on literal or copy,5,4915240,2887251,1.261,0.530
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_partkey,each element's own length,5,4915240,2887251,1.127,0.533
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_partkey,no numbers,5,4915240,2887251,1.161,0.532
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_partkey,no repeated values,5,4915240,2887251,1.291,0.529
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_partkey,"unsafe, no checks",5,4915240,2887251,1.407,0.553
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_suppkey,wcol-snappy,5,4915240,2276771,1.320,0.548
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_suppkey,a branch on literal or copy,5,4915240,2276771,0.750,0.560
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_suppkey,each element's own length,5,4915240,2276771,0.511,0.537
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_suppkey,no numbers,5,4915240,2276771,1.305,0.542
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_suppkey,no repeated values,5,4915240,2276771,1.270,0.542
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_suppkey,"unsafe, no checks",5,4915240,2276771,1.365,0.562
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_linenumber,wcol-snappy,98,2280494,1467641,1.113,0.305
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_linenumber,a branch on literal or copy,98,2280494,1467641,0.656,0.319
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_linenumber,each element's own length,98,2280494,1467641,0.425,0.305
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_linenumber,no numbers,98,2280494,1467641,1.145,0.303
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_linenumber,no repeated values,98,2280494,1467641,1.094,0.303
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_linenumber,"unsafe, no checks",98,2280494,1467641,1.171,0.326
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_quantity,wcol-snappy,86,4009406,4002321,33.311,18.243
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_quantity,a branch on literal or copy,86,4009406,4002321,32.814,18.184
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_quantity,each element's own length,86,4009406,4002321,30.976,18.222
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_quantity,no numbers,86,4009406,4002321,29.504,18.162
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_quantity,no repeated values,86,4009406,4002321,33.152,18.251
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_quantity,"unsafe, no checks",86,4009406,4002321,33.652,18.766
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_extendedprice,wcol-snappy,5,4915240,3172625,1.434,0.505
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_extendedprice,a branch on literal or copy,5,4915240,3172625,1.423,0.503
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_extendedprice,each element's own length,5,4915240,3172625,1.349,0.503
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_extendedprice,no numbers,5,4915240,3172625,1.169,0.501
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_extendedprice,no repeated values,5,4915240,3172625,1.438,0.503
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_extendedprice,"unsafe, no checks",5,4915240,3172625,1.600,0.528
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_discount,wcol-snappy,98,3033320,3031493,35.642,23.444
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_discount,a branch on literal or copy,98,3033320,3031493,35.737,23.076
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_discount,each element's own length,98,3033320,3031493,35.571,23.391
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_discount,no numbers,98,3033320,3031493,34.918,23.253
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_discount,no repeated values,98,3033320,3031493,35.512,23.384
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_discount,"unsafe, no checks",98,3033320,3031493,35.807,23.897
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_tax,wcol-snappy,98,3030903,3029467,36.488,23.548
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_tax,a branch on literal or copy,98,3030903,3029467,36.464,23.299
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_tax,each element's own length,98,3030903,3029467,36.124,23.580
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_tax,no numbers,98,3030903,3029467,36.390,23.449
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_tax,no repeated values,98,3030903,3029467,36.452,23.635
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_tax,"unsafe, no checks",98,3030903,3029467,36.557,24.174
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_returnflag,wcol-snappy,98,1524201,1408553,1.665,0.322
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_returnflag,a branch on literal or copy,98,1524201,1408553,1.114,0.324
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_returnflag,each element's own length,98,1524201,1408553,0.621,0.322
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_returnflag,no numbers,98,1524201,1408553,1.699,0.322
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_returnflag,no repeated values,98,1524201,1408553,1.530,0.322
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_returnflag,"unsafe, no checks",98,1524201,1408553,1.734,0.345
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipdate,wcol-snappy,42,4100930,4101292,41.715,22.169
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipdate,a branch on literal or copy,42,4100930,4101292,41.732,22.221
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipdate,each element's own length,42,4100930,4101292,41.696,22.225
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipdate,no numbers,42,4100930,4101292,42.089,22.225
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipdate,no repeated values,42,4100930,4101292,41.822,22.214
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipdate,"unsafe, no checks",42,4100930,4101292,41.801,22.773
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_commitdate,wcol-snappy,42,4096090,4096449,41.162,21.907
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_commitdate,a branch on literal or copy,42,4096090,4096449,41.222,22.005
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_commitdate,each element's own length,42,4096090,4096449,41.157,21.927
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_commitdate,no numbers,42,4096090,4096449,41.748,22.007
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_commitdate,no repeated values,42,4096090,4096449,41.321,21.971
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_commitdate,"unsafe, no checks",42,4096090,4096449,41.455,22.517
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_receiptdate,wcol-snappy,42,4102086,4102446,42.202,21.946
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_receiptdate,a branch on literal or copy,42,4102086,4102446,42.252,21.921
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_receiptdate,each element's own length,42,4102086,4102446,42.226,21.917
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_receiptdate,no numbers,42,4102086,4102446,42.579,21.974
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_receiptdate,no repeated values,42,4102086,4102446,42.226,22.027
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_receiptdate,"unsafe, no checks",42,4102086,4102446,42.330,22.541
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipmode,wcol-snappy,98,2278564,2278782,37.272,20.367
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipmode,a branch on literal or copy,98,2278564,2278782,37.269,20.245
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipmode,each element's own length,98,2278564,2278782,37.174,20.435
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipmode,no numbers,98,2278564,2278782,39.432,20.399
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipmode,no repeated values,98,2278564,2278782,37.234,20.372
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_shipmode,"unsafe, no checks",98,2278564,2278782,37.329,20.975
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_comment,wcol-snappy,2,7502335,3156827,1.587,0.467
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_comment,a branch on literal or copy,2,7502335,3156827,1.020,0.470
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_comment,each element's own length,2,7502335,3156827,0.549,0.462
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_comment,no numbers,2,7502335,3156827,1.605,0.465
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_comment,no repeated values,2,7502335,3156827,1.555,0.464
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,l_comment,"unsafe, no checks",2,7502335,3156827,1.641,0.502
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderkey,wcol-snappy,5,4915240,2449236,1.391,0.680
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderkey,a branch on literal or copy,5,4915240,2449236,1.406,0.694
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderkey,each element's own length,5,4915240,2449236,1.304,0.669
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderkey,no numbers,5,4915240,2449236,1.076,0.672
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderkey,no repeated values,5,4915240,2449236,1.415,0.668
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderkey,"unsafe, no checks",5,4915240,2449236,1.556,0.732
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_custkey,wcol-snappy,5,4915240,2827281,1.141,0.538
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_custkey,a branch on literal or copy,5,4915240,2827281,1.032,0.547
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_custkey,each element's own length,5,4915240,2827281,0.837,0.540
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_custkey,no numbers,5,4915240,2827281,1.090,0.533
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_custkey,no repeated values,5,4915240,2827281,1.132,0.539
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_custkey,"unsafe, no checks",5,4915240,2827281,1.228,0.566
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_totalprice,wcol-snappy,5,4915240,3440404,1.380,0.466
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_totalprice,a branch on literal or copy,5,4915240,3440404,1.354,0.462
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_totalprice,each element's own length,5,4915240,3440404,1.316,0.465
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_totalprice,no numbers,5,4915240,3440404,1.084,0.463
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_totalprice,no repeated values,5,4915240,3440404,1.387,0.465
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_totalprice,"unsafe, no checks",5,4915240,3440404,1.532,0.484
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderdate,wcol-snappy,26,2385949,2386164,41.903,21.480
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderdate,a branch on literal or copy,26,2385949,2386164,41.726,21.357
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderdate,each element's own length,26,2385949,2386164,41.652,21.423
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderdate,no numbers,26,2385949,2386164,42.181,21.395
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderdate,no repeated values,26,2385949,2386164,42.012,21.417
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_orderdate,"unsafe, no checks",26,2385949,2386164,42.164,21.887
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_comment,wcol-snappy,1,6460785,2436649,1.768,0.519
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_comment,a branch on literal or copy,1,6460785,2436649,1.187,0.526
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_comment,each element's own length,1,6460785,2436649,0.591,0.513
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_comment,no numbers,1,6460785,2436649,1.786,0.512
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_comment,no repeated values,1,6460785,2436649,1.756,0.514
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,o_comment,"unsafe, no checks",1,6460785,2436649,1.822,0.561
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_partkey,wcol-snappy,5,4915240,1077654,2.394,1.540
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_partkey,a branch on literal or copy,5,4915240,1077654,2.142,1.528
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_partkey,each element's own length,5,4915240,1077654,1.516,1.499
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_partkey,no numbers,5,4915240,1077654,2.393,1.506
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_partkey,no repeated values,5,4915240,1077654,1.941,1.524
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_partkey,"unsafe, no checks",5,4915240,1077654,2.401,1.596
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_suppkey,wcol-snappy,5,4915240,2460905,1.478,0.692
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_suppkey,a branch on literal or copy,5,4915240,2460905,1.451,0.694
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_suppkey,each element's own length,5,4915240,2460905,1.400,0.684
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_suppkey,no numbers,5,4915240,2460905,1.055,0.686
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_suppkey,no repeated values,5,4915240,2460905,1.496,0.692
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_suppkey,"unsafe, no checks",5,4915240,2460905,1.644,0.726
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_availqty,wcol-snappy,5,4915240,2276500,1.362,0.543
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_availqty,a branch on literal or copy,5,4915240,2276500,0.771,0.547
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_availqty,each element's own length,5,4915240,2276500,0.530,0.537
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_availqty,no numbers,5,4915240,2276500,1.378,0.535
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_availqty,no repeated values,5,4915240,2276500,1.322,0.529
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_availqty,"unsafe, no checks",5,4915240,2276500,1.405,0.563
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_supplycost,wcol-snappy,5,4915240,2756447,1.214,0.568
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_supplycost,a branch on literal or copy,5,4915240,2756447,1.098,0.569
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_supplycost,each element's own length,5,4915240,2756447,0.905,0.564
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_supplycost,no numbers,5,4915240,2756447,1.171,0.567
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_supplycost,no repeated values,5,4915240,2756447,1.191,0.562
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_supplycost,"unsafe, no checks",5,4915240,2756447,1.309,0.593
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_comment,wcol-snappy,1,15668358,5224697,1.994,0.597
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_comment,a branch on literal or copy,1,15668358,5224697,1.372,0.599
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_comment,each element's own length,1,15668358,5224697,0.676,0.594
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_comment,no numbers,1,15668358,5224697,2.045,0.594
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_comment,no repeated values,1,15668358,5224697,2.000,0.595
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ps_comment,"unsafe, no checks",1,15668358,5224697,2.089,0.656
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,URL,wcol-snappy,1,9895928,1866918,3.969,1.098
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,URL,a branch on literal or copy,1,9895928,1866918,2.674,1.073
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,URL,each element's own length,1,9895928,1866918,1.663,1.081
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,URL,no numbers,1,9895928,1866918,4.063,1.070
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,URL,no repeated values,1,9895928,1866918,3.932,1.065
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,URL,"unsafe, no checks",1,9895928,1866918,4.132,1.138
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Title,wcol-snappy,1,28152293,5589989,3.518,1.004
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Title,a branch on literal or copy,1,28152293,5589989,2.216,0.986
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Title,each element's own length,1,28152293,5589989,1.413,0.984
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Title,no numbers,1,28152293,5589989,3.575,0.984
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Title,no repeated values,1,28152293,5589989,3.488,0.981
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Title,"unsafe, no checks",1,28152293,5589989,3.726,1.048
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Referer,wcol-snappy,1,10680846,2191610,3.908,1.078
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Referer,a branch on literal or copy,1,10680846,2191610,2.617,1.059
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Referer,each element's own length,1,10680846,2191610,1.633,1.052
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Referer,no numbers,1,10680846,2191610,3.924,1.063
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Referer,no repeated values,1,10680846,2191610,3.929,1.060
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,Referer,"unsafe, no checks",1,10680846,2191610,4.073,1.117
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,SearchPhrase,wcol-snappy,10,1790505,750281,1.630,0.451
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,SearchPhrase,a branch on literal or copy,10,1790505,750281,1.046,0.455
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,SearchPhrase,each element's own length,10,1790505,750281,0.648,0.451
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,SearchPhrase,no numbers,10,1790505,750281,1.663,0.449
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,SearchPhrase,no repeated values,10,1790505,750281,1.351,0.449
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,SearchPhrase,"unsafe, no checks",10,1790505,750281,1.697,0.475
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,UserID,wcol-snappy,6,3945525,500255,5.824,2.442
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,UserID,a branch on literal or copy,6,3945525,500255,5.117,2.350
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,UserID,each element's own length,6,3945525,500255,4.708,2.391
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,UserID,no numbers,6,3945525,500255,5.960,2.371
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,UserID,no repeated values,6,3945525,500255,2.977,2.405
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,UserID,"unsafe, no checks",6,3945525,500255,6.092,2.589
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ClientIP,wcol-snappy,6,1977290,323763,3.443,1.753
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ClientIP,a branch on literal or copy,6,1977290,323763,2.968,1.750
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ClientIP,each element's own length,6,1977290,323763,2.474,1.752
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ClientIP,no numbers,6,1977290,323763,3.539,1.728
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ClientIP,no repeated values,6,1977290,323763,1.780,1.736
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,ClientIP,"unsafe, no checks",6,1977290,323763,3.523,1.807
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,WatchID,wcol-snappy,5,4000040,4000245,40.069,23.350
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,WatchID,a branch on literal or copy,5,4000040,4000245,39.972,23.428
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,WatchID,each element's own length,5,4000040,4000245,40.251,23.342
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,WatchID,no numbers,5,4000040,4000245,40.201,23.354
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,WatchID,no repeated values,5,4000040,4000245,40.181,23.438
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,WatchID,"unsafe, no checks",5,4000040,4000245,40.119,23.912
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,EventTime,wcol-snappy,6,3982251,1605953,1.273,0.689
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,EventTime,a branch on literal or copy,6,3982251,1605953,1.015,0.697
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,EventTime,each element's own length,6,3982251,1605953,0.634,0.679
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,EventTime,no numbers,6,3982251,1605953,1.275,0.680
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,EventTime,no repeated values,6,3982251,1605953,1.227,0.682
+2027-01-02,decisions,AMD Ryzen 5 3600,,0,EventTime,"unsafe, no checks",6,3982251,1605953,1.294,0.744
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_orderkey,wcol-snappy,5,4915240,956546,2.331,1.187
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_orderkey,one comparison for the room,5,4915240,956546,2.241,1.191
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_partkey,wcol-snappy,5,4915240,2887251,1.252,0.521
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_partkey,one comparison for the room,5,4915240,2887251,1.252,0.524
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_suppkey,wcol-snappy,5,4915240,2276771,1.321,0.531
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_suppkey,one comparison for the room,5,4915240,2276771,1.207,0.546
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_linenumber,wcol-snappy,98,2280494,1467641,1.059,0.302
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_linenumber,one comparison for the room,98,2280494,1467641,0.974,0.307
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_quantity,wcol-snappy,86,4009406,4002321,33.843,17.999
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_quantity,one comparison for the room,86,4009406,4002321,33.640,18.022
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_extendedprice,wcol-snappy,5,4915240,3172625,1.445,0.484
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_extendedprice,one comparison for the room,5,4915240,3172625,1.431,0.486
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_discount,wcol-snappy,98,3033320,3031493,35.676,23.357
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_discount,one comparison for the room,98,3033320,3031493,35.605,23.348
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_tax,wcol-snappy,98,3030903,3029467,36.600,23.782
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_tax,one comparison for the room,98,3030903,3029467,36.616,23.719
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_returnflag,wcol-snappy,98,1524201,1408553,1.609,0.320
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_returnflag,one comparison for the room,98,1524201,1408553,1.478,0.322
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_shipdate,wcol-snappy,42,4100930,4101292,42.326,21.578
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_shipdate,one comparison for the room,42,4100930,4101292,42.256,21.603
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_commitdate,wcol-snappy,42,4096090,4096449,41.662,21.865
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_commitdate,one comparison for the room,42,4096090,4096449,41.570,21.980
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_receiptdate,wcol-snappy,42,4102086,4102446,41.533,21.806
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_receiptdate,one comparison for the room,42,4102086,4102446,41.435,21.819
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_shipmode,wcol-snappy,98,2278564,2278782,37.235,20.511
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_shipmode,one comparison for the room,98,2278564,2278782,36.997,20.407
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_comment,wcol-snappy,2,7502335,3156827,1.650,0.459
+2027-01-02,one check,AMD Ryzen 5 3600,,0,l_comment,one comparison for the room,2,7502335,3156827,1.504,0.464
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_orderkey,wcol-snappy,5,4915240,2449236,1.355,0.657
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_orderkey,one comparison for the room,5,4915240,2449236,1.355,0.663
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_custkey,wcol-snappy,5,4915240,2827281,1.176,0.529
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_custkey,one comparison for the room,5,4915240,2827281,1.136,0.532
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_totalprice,wcol-snappy,5,4915240,3440404,1.439,0.465
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_totalprice,one comparison for the room,5,4915240,3440404,1.439,0.467
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_orderdate,wcol-snappy,26,2385949,2386164,42.032,21.044
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_orderdate,one comparison for the room,26,2385949,2386164,41.804,21.079
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_comment,wcol-snappy,1,6460785,2436649,1.822,0.518
+2027-01-02,one check,AMD Ryzen 5 3600,,0,o_comment,one comparison for the room,1,6460785,2436649,1.689,0.525
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_partkey,wcol-snappy,5,4915240,1077654,2.426,1.515
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_partkey,one comparison for the room,5,4915240,1077654,2.318,1.536
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_suppkey,wcol-snappy,5,4915240,2460905,1.507,0.681
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_suppkey,one comparison for the room,5,4915240,2460905,1.498,0.685
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_availqty,wcol-snappy,5,4915240,2276500,1.307,0.530
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_availqty,one comparison for the room,5,4915240,2276500,1.189,0.542
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_supplycost,wcol-snappy,5,4915240,2756447,1.211,0.551
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_supplycost,one comparison for the room,5,4915240,2756447,1.174,0.553
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_comment,wcol-snappy,1,15668358,5224697,2.056,0.582
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ps_comment,one comparison for the room,1,15668358,5224697,1.902,0.593
+2027-01-02,one check,AMD Ryzen 5 3600,,0,URL,wcol-snappy,1,9895928,1866918,3.939,1.051
+2027-01-02,one check,AMD Ryzen 5 3600,,0,URL,one comparison for the room,1,9895928,1866918,3.711,1.072
+2027-01-02,one check,AMD Ryzen 5 3600,,0,Title,wcol-snappy,1,28152293,5589989,3.689,0.987
+2027-01-02,one check,AMD Ryzen 5 3600,,0,Title,one comparison for the room,1,28152293,5589989,3.387,0.997
+2027-01-02,one check,AMD Ryzen 5 3600,,0,Referer,wcol-snappy,1,10680846,2191610,3.997,1.052
+2027-01-02,one check,AMD Ryzen 5 3600,,0,Referer,one comparison for the room,1,10680846,2191610,3.749,1.071
+2027-01-02,one check,AMD Ryzen 5 3600,,0,SearchPhrase,wcol-snappy,10,1790505,750281,1.636,0.445
+2027-01-02,one check,AMD Ryzen 5 3600,,0,SearchPhrase,one comparison for the room,10,1790505,750281,1.508,0.447
+2027-01-02,one check,AMD Ryzen 5 3600,,0,UserID,wcol-snappy,6,3945525,500255,5.696,2.356
+2027-01-02,one check,AMD Ryzen 5 3600,,0,UserID,one comparison for the room,6,3945525,500255,5.637,2.440
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ClientIP,wcol-snappy,6,1977290,323763,3.257,1.692
+2027-01-02,one check,AMD Ryzen 5 3600,,0,ClientIP,one comparison for the room,6,1977290,323763,3.115,1.693
+2027-01-02,one check,AMD Ryzen 5 3600,,0,WatchID,wcol-snappy,5,4000040,4000245,39.443,23.289
+2027-01-02,one check,AMD Ryzen 5 3600,,0,WatchID,one comparison for the room,5,4000040,4000245,39.508,23.376
+2027-01-02,one check,AMD Ryzen 5 3600,,0,EventTime,wcol-snappy,6,3982251,1605953,1.270,0.658
+2027-01-02,one check,AMD Ryzen 5 3600,,0,EventTime,one comparison for the room,6,3982251,1605953,1.210,0.662

@@ -4,14 +4,16 @@
 mod duckdb;
 #[path = "../common/jobs.rs"]
 mod jobs;
+#[path = "../common/snappy.rs"]
+mod snappy;
 #[path = "../common/temp.rs"]
 mod temp;
 
 use std::path::Path;
 
 use compact_parquet_thrift::encode::{
-    write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues, RowGroupFooter,
-    SNAPPY, UNCOMPRESSED,
+    write_footer, write_magic, write_row_group, ChunkPlace, Codec, Column, ColumnValues,
+    RowGroupFooter, SNAPPY, UNCOMPRESSED,
 };
 use compact_parquet_thrift::parquet::footer_range;
 use temp::TempPath;
@@ -23,7 +25,7 @@ use wcol_exec::transport::spill::RunParts;
 use wcol_parquet::open_plan;
 use wcol_plan::plan::concat_program_from_footers;
 
-fn write_three_row_group_fixture(path: &Path, codec: i32) {
+fn write_three_row_group_fixture(path: &Path, codec: Codec<'_>) {
     write_fixture(
         path,
         &[Column {
@@ -45,7 +47,6 @@ fn write_fixture(path: &Path, columns: &[Column<'_>]) {
 /// the file, where parquet-cpp puts those of an empty table.
 fn write_row_groups(path: &Path, columns: &[Column<'_>], held: &[bool]) {
     let mut scratch = vec![0u8; 4096];
-    let mut snappy = [0u32; 4096];
     let mut out = vec![0u8; 64 * 1024];
     let mut at = write_magic(&mut out).unwrap();
     let mut all_places: Vec<Vec<ChunkPlace>> = Vec::new();
@@ -55,15 +56,8 @@ fn write_row_groups(path: &Path, columns: &[Column<'_>], held: &[bool]) {
             all_places.push(places);
             continue;
         }
-        let rg_len = write_row_group(
-            &mut out[at..],
-            4,
-            columns,
-            &mut places,
-            &mut scratch,
-            &mut snappy,
-        )
-        .unwrap();
+        let rg_len =
+            write_row_group(&mut out[at..], 4, columns, &mut places, &mut scratch).unwrap();
         for place in &mut places {
             place.offset = place.offset.saturating_add(at as u64);
             place.data_page_offset = place.data_page_offset.saturating_add(at as u64);
@@ -152,19 +146,19 @@ fn footer_plan(output: &[u8]) -> wcol_parquet::Plan {
 
 #[test]
 fn page_compact_copies_each_row_group() {
-    for codec in [UNCOMPRESSED, SNAPPY] {
-        copies_each_row_group(codec);
+    for (code, codec) in [(UNCOMPRESSED, Codec::Uncompressed), (SNAPPY, snappy::CODEC)] {
+        copies_each_row_group(code, codec);
     }
 }
 
-fn copies_each_row_group(codec: i32) {
+fn copies_each_row_group(code: i32, codec: Codec<'_>) {
     let path = TempPath::new("page-compact-src.parquet");
     write_three_row_group_fixture(&path, codec);
     let (output, reads) = compact_files(&[&path]);
     let out_plan = footer_plan(&output);
     assert_eq!(out_plan.rows, 12);
     assert_eq!(out_plan.chunks.len(), 3);
-    assert!((out_plan.chunks.iter()).all(|chunk| chunk.pages.codec == codec));
+    assert!((out_plan.chunks.iter()).all(|chunk| chunk.pages.codec == code));
     assert_eq!(reads, 3);
     // The pages are the source's, byte for byte, in row-group order after the magic.
     let source = std::fs::read(&path).unwrap();
@@ -188,21 +182,21 @@ fn page_compact_keeps_each_column_type_in_the_built_footer() {
             Column {
                 name: "n",
                 rows: 4,
-                codec: UNCOMPRESSED,
+                codec: Codec::Uncompressed,
                 present: None,
                 values: ColumnValues::I32(&[1, 2, 3, 4]),
             },
             Column {
                 name: "s",
                 rows: 4,
-                codec: UNCOMPRESSED,
+                codec: Codec::Uncompressed,
                 present: None,
                 values: ColumnValues::Bytes(&words),
             },
             Column {
                 name: "f",
                 rows: 4,
-                codec: UNCOMPRESSED,
+                codec: Codec::Uncompressed,
                 present: None,
                 values: ColumnValues::F64(&[0.5, 1.5, 2.5, 3.5]),
             },
@@ -234,7 +228,7 @@ fn page_compact_leaves_out_row_groups_of_no_rows() {
     let columns = [Column {
         name: "v",
         rows: 4,
-        codec: SNAPPY,
+        codec: snappy::CODEC,
         present: None,
         values: ColumnValues::I64(&[1, 2, 3, 4]),
     }];

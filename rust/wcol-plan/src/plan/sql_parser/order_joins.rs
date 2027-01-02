@@ -8,6 +8,8 @@
 //! makes each inner join a step.
 
 use super::fuse::{conjunction, conjuncts};
+use super::group_first::{as_inner, group_first};
+use super::groups_once::groups_once;
 use super::implied::{implied, GROUPED, JOINED};
 use super::inline::grouped;
 use super::keys_within;
@@ -70,6 +72,13 @@ pub(super) fn order_joins<'a>(
 /// [`order_joins`] of `query`: the rows it is estimated to have.
 fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
     let mut scope = scope.clone();
+    let makes_steps = scope.graph_rows.is_some();
+    if let Some(once) = makes_steps
+        .then(|| groups_once(query, scope.names))
+        .flatten()
+    {
+        *query = once;
+    }
     for cte in &mut query.from.with {
         let rows = order(&mut cte.query, &scope);
         scope.known.push(Known {
@@ -83,6 +92,12 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
     if is_joined {
         let ons = ons_mut(&mut query.from.source);
         ons.into_iter().chain(&mut query.where_).for_each(factor);
+    }
+    if let Some((graph_rows, inner)) = scope.graph_rows.zip(as_inner(query)) {
+        let joins = JoinGraph::of(&inner, &scope);
+        if let Some(grouped) = group_first(query, joins, graph_rows, scope.names) {
+            *query = grouped;
+        }
     }
     // Before an OR is asked of each table, as what it then asks keeps no fewer rows than it does.
     let filter = query.where_.clone().map_or_else(Vec::new, conjuncts);

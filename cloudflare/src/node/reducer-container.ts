@@ -8,7 +8,7 @@
  * The inactivity timeout is a backstop for a coordinator that disappears mid-job, and the
  * deadline alarm one for a container kept busy (and billed) by an attempt nobody ends.
  *
- * The object is one attempt's slot (`containerObjectName`), so it runs the reducer of each of
+ * The object is one attempt's slot (`graphSlotObjectName`), so it runs the reducer of each of
  * the attempt's graphs in turn, and the shared objects then serve the next job's attempt. What
  * it is doing for the attempt it serves is one value, `Reducer`.
  */

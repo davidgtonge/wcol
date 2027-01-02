@@ -1,19 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sharedJobId } from "../cloudflare/src/job-id.ts";
-import { alarmDue, attemptSuperseded, checkDeploy, claimNode, containerObjectName, graphSlotObjectName, lastEndOf, releaseNode } from "../cloudflare/src/node/session.ts";
+import { alarmDue, attemptSuperseded, checkDeploy, claimNode, graphSlotObjectName, lastEndOf, releaseNode } from "../cloudflare/src/node/session.ts";
 
 test("each job attempt names its own node objects", () => {
-  assert.equal(graphSlotObjectName("j1", 2, 3), "graph:j1:a2:s3");
-  assert.notEqual(graphSlotObjectName("j1", 1, 3), graphSlotObjectName("j1", 2, 3));
+  assert.equal(graphSlotObjectName("j1", 2, 3, "d1"), "graph:j1:a2:s3");
+  assert.notEqual(graphSlotObjectName("j1", 1, 3, "d1"), graphSlotObjectName("j1", 2, 3, "d1"));
 });
 
-test("jobs on the shared objects have the same containers, until the next deploy, and nodes of their own", () => {
-  const name = (jobId: string, deployId: string) => containerObjectName(sharedJobId(jobId), 1, 3, deployId);
+test("jobs on the shared objects have the same ones, until the next deploy", () => {
+  const name = (jobId: string, deployId: string) => graphSlotObjectName(sharedJobId(jobId), 1, 3, deployId);
   assert.equal(name("j1", "d1"), name("j2", "d1"));
   assert.notEqual(name("j1", "d1"), name("j1", "d2"));
-  assert.notEqual(graphSlotObjectName(sharedJobId("j1"), 1, 3), graphSlotObjectName(sharedJobId("j2"), 1, 3));
-  assert.equal(containerObjectName("own", 1, 3, "d1"), graphSlotObjectName("own", 1, 3));
 });
 
 test("a late cleanup cannot release a newer session", () => {

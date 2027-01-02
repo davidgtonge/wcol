@@ -51,7 +51,7 @@ Nothing runs between jobs. The coordinator clears its alarm when a job ends, nod
 
 A container of the shared objects is kept for the next job (`node/kept-container.ts`). Once its output has been read, its process replaces itself (`POST /restart`), so no memory, spill or late request of one reducer reaches the next. An alarm stops it after `WCOL_CONTAINER_IDLE_SECONDS`. What the object must know of its container is in its storage, so it may hibernate meanwhile. The container of a job with its own objects is destroyed with its reducer.
 
-A container's object is named `shared:{deploy}:a{attempt}:s{slot}` for jobs on the shared objects. It serves one job at a time, so a later job that comes to it ends what is left there of the one before. Nodes are not shared: each attempt has its own. Queries on reused nodes lost attempts on 2027-01-02, before edges waited for a plain call (`reach`), and reuse has not been measured since.
+Nodes and container objects are named `shared:{deploy}:a{attempt}:s{slot}` for jobs on the shared objects. Each serves one job at a time, so a later job that comes to one ends what is left there of the one before. A node whose attempt was aborted is destroyed, unless a later job has come to it by then.
 
 ## Code layout
 

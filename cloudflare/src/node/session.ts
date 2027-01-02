@@ -65,22 +65,16 @@ function deployTime(id: string): number | null {
   return Number.isFinite(at) ? at : null;
 }
 
-/** The Durable Object name of plan slot `slot` in one job attempt: fresh objects per attempt. */
-export function graphSlotObjectName(jobId: string, attempt: number, slot: number): string {
-  return `graph:${jobId}:a${attempt}:s${slot}`;
-}
-
 /**
- * The name of the object whose container reduces at plan slot `slot`: for a job on the shared
- * objects, that of every such job of deploy `deployId`, which keeps its container between them.
- * Its nodes are its own all the same (docs/architecture.md).
+ * The Durable Object name of plan slot `slot` in one job attempt: fresh objects per attempt, or
+ * for a job on the shared objects, those of every such job of deploy `deployId`.
  */
-export function containerObjectName(jobId: string, attempt: number, slot: number, deployId: string | undefined): string {
-  return isSharedJob(jobId) ? `shared:${deployId ?? ""}:a${attempt}:s${slot}` : graphSlotObjectName(jobId, attempt, slot);
+export function graphSlotObjectName(jobId: string, attempt: number, slot: number, deployId: string | undefined): string {
+  return `${isSharedJob(jobId) ? `shared:${deployId ?? ""}` : `graph:${jobId}`}:a${attempt}:s${slot}`;
 }
 
 export function graphNodeStub(env: GraphTaskEnv, jobId: string, attempt: number, slot: number): GraphTaskNode {
-  const id = env.WCOL_NODE.idFromName(graphSlotObjectName(jobId, attempt, slot));
+  const id = env.WCOL_NODE.idFromName(graphSlotObjectName(jobId, attempt, slot, env.WCOL_DEPLOY_ID));
   return env.WCOL_NODE.get(id, doLocation(env)) as unknown as GraphTaskNode;
 }
 
@@ -101,7 +95,7 @@ export function reducerStub(
     case "container": {
       const containers = env.WCOL_REDUCER_CONTAINER;
       if (!containers) throw new WcolError("bug", "container reducers need the WCOL_REDUCER_CONTAINER binding");
-      const id = containers.idFromName(containerObjectName(jobId, attempt, slot, env.WCOL_DEPLOY_ID));
+      const id = containers.idFromName(graphSlotObjectName(jobId, attempt, slot, env.WCOL_DEPLOY_ID));
       return containers.get(id, doLocation(env)) as unknown as ReducerNode;
     }
   }

@@ -212,7 +212,7 @@ describe("attempt liveness", () => {
   it("runs a hash job again at once when a prepared reducer's object loses its session unseen", { timeout: 60_000 }, async () => {
     const jobId = "lost-reducer";
     // Slots 0 and 1 scan, 2 and 3 reduce: the scans' edges reach an instance nobody prepared.
-    const jobs = cluster(jobBucket(source), { replaced: (name) => name === graphSlotObjectName(jobId, 1, 3) });
+    const jobs = cluster(jobBucket(source), { replaced: (name) => name === graphSlotObjectName(jobId, 1, 3, undefined) });
     const answer = await jobs.submit(jobBody(jobId, "node"));
     assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
     assert.deepEqual(rowsOf(answer.body), expectedRows());

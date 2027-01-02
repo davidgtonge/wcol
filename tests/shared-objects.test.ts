@@ -1,6 +1,6 @@
 /**
  * Jobs on the shared objects, as the front Worker sends them there: one after another they have
- * the same coordinator and containers, and one that overlaps has objects of its own.
+ * the same coordinator, nodes and containers, and one that overlaps has objects of its own.
  * Needs the Wasm and `cargo build -p wcol-reducer-server`.
  */
 import fs from "node:fs";

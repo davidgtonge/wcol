@@ -8,11 +8,11 @@ wcol hits.vortex 'SELECT RegionID, COUNT(*) FROM hits GROUP BY RegionID'
 ```
 
 The code is behind the `vortex` cargo feature, which is off: the released programs do not have it,
-and the browser and Workers do not read Vortex. Without it, such a file
-is refused, and the message says that the build does not read Vortex.
+and the browser and Workers do not read Vortex. Without it, such a file is refused, and the message
+says that the build does not read Vortex.
 
-A file is Vortex if it starts with `VTXF`, whatever its name. A table of Vortex has one file, and a query may join
-it with other tables, of Vortex, CSV or Parquet.
+A file is Vortex if it starts with `VTXF`, whatever its name. A table of Vortex has one file, and a
+query may join it with other tables, of Vortex, CSV or Parquet.
 
 ## How it is read
 

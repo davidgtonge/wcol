@@ -570,10 +570,7 @@ fn likely(footer: &ScanFooter, bounds: ScannerSettings) -> Result<ScannerSetting
 }
 
 /// The largest of `0..=most` that `fits`, which holds for 0 and, once false, stays false.
-fn largest(
-    most: usize,
-    fits: impl Fn(usize) -> Result<bool, Unscannable>,
-) -> Result<usize, Unscannable> {
+pub fn largest<E>(most: usize, fits: impl Fn(usize) -> Result<bool, E>) -> Result<usize, E> {
     if fits(most)? {
         return Ok(most);
     }

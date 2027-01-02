@@ -57,6 +57,7 @@ rust/
   wcol-predicate/  predicate compile and filter kernels
   wcol-snappy/     raw Snappy blocks, compressed and decompressed in the caller's buffers
   wcol-parquet/    the Sans-I/O scanner, the footer plan, the Parquet writer
+  wcol-vortex/     a Vortex file's footer, and a Sans-I/O scanner of it
   wcol-iceberg/    an Iceberg table's metadata: its columns, data files, deletes and appends
   wcol-delta/      a Delta Lake table's log: its columns, data files and deletes
   wcol-aggregate/  the group table, aggregates and sketches, the combiner, partial frames, spill

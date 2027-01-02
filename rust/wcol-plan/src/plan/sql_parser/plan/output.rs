@@ -8,7 +8,6 @@ use crate::plan::sql_parser::{
 };
 use std::ops::Range;
 use wcol_data::catalog::ColumnKind;
-use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types;
 
 /// An aggregate query's result columns, each the key or value of `groups` that `sources` gives a
@@ -58,7 +57,7 @@ pub(super) fn row_items(
         out.push(OutputItem {
             name: item_name(written, cols.table),
             source: OutputSource::Column(id),
-            print: column.map_or(Print::Plain, |id| cols.print(id)),
+            print: window::print(id, windows, cols),
             number: number(&item.expr, column, cols),
         });
     }

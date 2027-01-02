@@ -502,8 +502,8 @@ fn a_frame_of_nulls_sums_to_null_and_averages_to_null() {
         run(&rows, window(function, &[0], &[])).1
     };
     assert_eq!(over(Sum(1)), strings(&["NULL", "3", "NULL", "4"]));
-    assert_eq!(over(Avg(1)), strings(&["NULL", "3", "NULL", "4"]));
-    let avg = aggregate(Avg(1), Frame::PARTITION);
+    assert_eq!(over(Avg { column: 1, scale: 0 }), strings(&["NULL", "3", "NULL", "4"]));
+    let avg = aggregate(Avg { column: 1, scale: 0 }, Frame::PARTITION);
     assert_eq!(
         run(&rows, window(avg, &[], &[])).1,
         strings(&["3.5", "3.5", "3.5", "3.5"])
@@ -518,6 +518,30 @@ fn an_integer_sum_past_i64_is_exact_text() {
     assert_eq!(
         run(&rows, window(sum, &[], &[])).1,
         strings(&["18446744073709551614"; 2])
+    );
+}
+
+/// A DECIMAL's column holds its units: its SUM is of them, and its AVG is a double of its
+/// values, the units' average over 10^scale, in a sliding frame too.
+#[test]
+fn a_decimals_sum_is_of_its_units_and_its_average_of_its_values() {
+    let v: &[Option<i64>] = &[Some(-250), Some(100), None, Some(i64::MAX), Some(i64::MAX)];
+    let rows = [batch(&[v])];
+    let over = |of| {
+        let frame = Frame::Rows {
+            start: Some(-1),
+            end: Some(0),
+        };
+        run(&rows, window(aggregate(of, frame), &[], &[])).1
+    };
+    assert_eq!(
+        over(Sum(0)),
+        strings(&["-250", "-150", "100", "9223372036854775807", "18446744073709551614"])
+    );
+    let past = (i64::MAX as f64 / 100.0).to_string();
+    assert_eq!(
+        over(Avg { column: 0, scale: 2 }),
+        strings(&["-2.5", "-0.75", "1", &past, &past])
     );
 }
 
@@ -861,7 +885,7 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
                 );
             }
             assert_eq!(
-                over(Avg(2)),
+                over(Avg { column: 2, scale: 0 }),
                 expect(
                     &|_, values| null(values, &|sum| (sum as f64 / values.len() as f64)
                         .to_string())
@@ -1034,5 +1058,5 @@ fn an_aggregate_goes_only_in_a_column_of_its_type() {
     assert_eq!(fits(CountStar), [true, false, false]);
     assert_eq!(fits(Count(0)), [true, false, false]);
     assert_eq!(fits(Sum(0)), [false, true, true]);
-    assert_eq!(fits(Avg(0)), [false, false, true]);
+    assert_eq!(fits(Avg { column: 0, scale: 0 }), [false, false, true]);
 }

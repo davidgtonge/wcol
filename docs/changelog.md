@@ -10,7 +10,7 @@ What each release changed for the people who use it. [The releases](https://gith
 
 ### Changed
 
-- **`ORDER BY` an alias that the `SELECT` gives twice is the last of the two, as in DuckDB.** `SELECT id AS q, -id AS q … ORDER BY q` was in the order of the first. `DISTINCT ON` takes the last too. After an `INTERSECT` or `EXCEPT` the name is still the first's, as it is in DuckDB. In Trino's SQL such an `ORDER BY` is refused, as Trino does.
+- **An alias that the `SELECT` gives twice is the last of the two, as in DuckDB.** `SELECT id AS q, -id AS q … ORDER BY q` was in the order of the first. `HAVING q > 3`, `ORDER BY q + 1`, `DISTINCT ON (q)` and `GROUP BY ROLLUP (q)` read the first as well, so they could keep other rows than DuckDB does. `QUALIFY` by such an alias, which was refused, is answered. Still the first's is the name that another query reads it by, and that of an `ORDER BY` after an `INTERSECT` or `EXCEPT`, as in DuckDB. In Trino's SQL an `ORDER BY` of such a name is refused, as Trino does.
 
 ## v0.3.0
 

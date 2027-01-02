@@ -127,8 +127,8 @@ fn an_alias_alone_in_order_by_is_its_place() {
     );
 }
 
-/// Of two items of one alias, ORDER BY names the last, as does DISTINCT ON, which reads its rows in
-/// that order.
+/// Of two items of one alias, every clause names the last, as does DISTINCT ON, which reads its rows
+/// in the order of ORDER BY. A group's key of that name goes before both in HAVING.
 #[test]
 fn an_alias_given_twice_is_the_last_ones() {
     qualifies(
@@ -139,6 +139,24 @@ fn an_alias_given_twice_is_the_last_ones() {
         "SELECT DISTINCT ON (n) ak AS n, x AS n FROM a ORDER BY n, ak",
         "SELECT ak AS n, x AS n FROM a \
          QUALIFY row_number() OVER (PARTITION BY x ORDER BY x, ak) = 1 ORDER BY 2, ak",
+    );
+    qualifies(
+        "SELECT COUNT(*) AS n, SUM(x) AS n FROM a, b GROUP BY bk HAVING n > 1 ORDER BY n + 1",
+        "SELECT COUNT(*) AS n, SUM(a.x) AS n FROM a, b GROUP BY b.bk HAVING SUM(a.x) > 1 \
+         ORDER BY SUM(a.x) + 1",
+    );
+    // One table's too, but for a name that is a column's within a key of ORDER BY.
+    qualifies(
+        "SELECT ak AS n, -ak AS N, ak AS x, -ak AS x FROM a QUALIFY n > 1 ORDER BY n + x",
+        "SELECT ak AS n, -ak AS N, ak AS x, -ak AS x FROM a QUALIFY -ak > 1 ORDER BY -ak + x",
+    );
+    qualifies(
+        "SELECT COUNT(*) AS x, SUM(ak) AS x FROM a, b GROUP BY x HAVING x > 1",
+        "SELECT COUNT(*) AS x, SUM(a.ak) AS x FROM a, b GROUP BY a.x HAVING a.x > 1",
+    );
+    qualifies(
+        "SELECT ak + 1 AS n, x + 1 AS n, MAX(ak) AS n FROM a GROUP BY ROLLUP (n)",
+        "SELECT ak + 1 AS n, x + 1 AS n, MAX(ak) AS n FROM a GROUP BY ROLLUP (x + 1)",
     );
 }
 

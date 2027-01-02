@@ -17,10 +17,9 @@ use wcol_plan::plan::iceberg_table::tables_named;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::concurrent;
 use wcol_request::stop::{Stop, Watch};
-
-use crate::engine::Engine;
-use crate::remote::Remote;
-use crate::tables::{Table, Version};
+use wcol_tables::engine::Engine;
+use wcol_tables::remote::Remote;
+use wcol_tables::tables::{Table, Version};
 
 /// Tables asked after at once.
 pub(crate) const AT_ONCE: usize = CONNECTIONS;

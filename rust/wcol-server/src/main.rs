@@ -78,12 +78,12 @@ use wcol_remote::service::Services;
 use wcol_request::room::LARGEST;
 use wcol_request::stop::{Stop, Watch};
 use wcol_server::callers::Callers;
-use wcol_server::engine::{Engine, Limits};
-use wcol_server::footers::FOOTER_BYTES;
 use wcol_server::open_files;
-use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_server::server::{Mode, Server, Settings, Tables};
-use wcol_server::tables::Table;
+use wcol_tables::engine::{Engine, Limits};
+use wcol_tables::footers::FOOTER_BYTES;
+use wcol_tables::remote::{CacheFile, Remote, STORE_REQUESTS};
+use wcol_tables::tables::Table;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

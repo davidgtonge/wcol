@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with twenty-five crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with twenty-seven crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -30,7 +30,8 @@ wcol-lake             wcol-plan, wcol-remote, wcol-cache, wcol-data
 wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan
 wcol-reducer-server   wcol-host, wcol-exec, wcol-data, wcol-http
-wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-request, wcol-http
+wcol-tables           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake
+wcol-server           wcol, wcol-tables, wcol-host, wcol-plan, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-request, wcol-http
 wcol-arrow            wcol, wcol-data
 wcol-nodejs           wcol, wcol-host, wcol-plan, wcol-exec, wcol-data
 wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
@@ -93,6 +94,8 @@ wcol-exec/src/
 
 **[`wcol-lake`](../rust/wcol-lake/)** says which files an Iceberg table of a catalog is of now, and which of those a query may need. The catalog is one of the Iceberg REST protocol, or AWS Glue. `wcol-plan` reads the metadata and names the next files to read; this crate fetches them and keeps them in memory. It opens no data file and runs no query, so it knows nothing of the native host.
 
+**[`wcol-tables`](../rust/wcol-tables/)** keeps tables open between queries, and answers queries over them on `wcol`'s native host. A table is of files on this machine, in S3 and at URLs, or an Iceberg one (`wcol-lake`). Files stay open with their footers, and blocks of those elsewhere are in one `wcol-cache`. It does nothing of its own between calls, and knows nothing of who asks: a program that has it says when a table is looked at again and how many queries run at once.
+
 **[`wcol-athena`](../rust/wcol-athena/)** puts Amazon Athena beside a query server. It hands Athena what the server did not answer, and answers Athena's own API, so that Athena's clients need only the server's address. Of the server it knows one trait, `Here`: answer this SQL while the request lasts, or say why not. It has no engine.
 
 ### Programs
@@ -107,7 +110,7 @@ wcol-exec/src/
 
 **[`wcol-reducer-server`](../rust/wcol-reducer-server/)** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol-host` and has no reduction, scheduling or spill logic of its own.
 
-**[`wcol-server`](../rust/wcol-server/)** answers SQL over HTTP, of files on its machine, in S3 and at URLs, and of Iceberg tables ([server.md](server.md)). Queries run on `wcol`'s native host, a bounded number at once. Between them it keeps files open with their footers, of Iceberg tables (`wcol-lake`) their metadata too, and blocks of files elsewhere in one `wcol-cache`. With `--athena`, and only then, `wcol-athena` stands beside it ([athena.md](athena.md)). It alone turns on `wcol-plan`'s `trino` feature.
+**[`wcol-server`](../rust/wcol-server/)** answers SQL over HTTP, of files on its machine, in S3 and at URLs, and of Iceberg tables ([server.md](server.md)). `wcol-tables` keeps the tables open and runs the queries, of which the server lets a bounded number run at once. It looks every few seconds at whether each table changed. With `--athena`, and only then, `wcol-athena` stands beside it ([athena.md](athena.md)). It and `wcol-tables` alone turn on `wcol-plan`'s `trino` feature.
 
 **[`wcol-nodejs`](../rust/wcol-nodejs/)** is the native add-on of the `@wcol/node` npm package (`nodejs/`). All of its `unsafe` is in `src/napi.rs`.
 

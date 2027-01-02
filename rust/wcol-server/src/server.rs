@@ -37,13 +37,13 @@ use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_remote::turns::{Turn, Turns};
 use wcol_request::room::{held, NoRoom, Room, Share};
 use wcol_request::stop::{Stop, Watch, Why};
+use wcol_tables::engine::{Answer, Engine, Limits};
+use wcol_tables::tables::Table;
 
 use crate::background::Cores;
 use crate::callers::Callers;
-use crate::engine::{Answer, Engine, Limits};
 use crate::heavy_texts::HeavyTexts;
 use crate::rest::Rest;
-use crate::tables::Table;
 use crate::versions::Versions;
 
 /// Each has a thread, and at most one query that runs or waits.

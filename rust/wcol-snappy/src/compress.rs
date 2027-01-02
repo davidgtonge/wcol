@@ -88,28 +88,77 @@ fn compress_block<'a>(block: &[u8], mut out: &'a mut [u8], table: &mut [u16]) ->
     let (mut at, mut literal_from) = (1, 0);
     // In 32nds of a byte. It grows while nothing repeats, to skip ever more of such bytes.
     let mut step = 32;
-    while let Some(word) = chunk::<4>(block, at) {
-        let last = &mut table[slot(word, table.len())];
-        let from = u32::from(core::mem::replace(last, at as u16));
-        if chunk(block, from) != Some(word) {
+    // The bytes from `at` on, 4 at least. After a copy they come from what `repeated` has read, so
+    // that looking them up does not wait for a load from `at`: in a column of numbers, each copy
+    // waits for the one before it.
+    let mut word = padded(block.get(1..).unwrap_or_default());
+    'block: loop {
+        let mut from = loop {
+            if !holds_four(block, at) {
+                break 'block;
+            }
+            if let Some(from) = look_up(block, slot(table, word as u32), word as u32, at) {
+                break from;
+            }
             at += step / 32;
             step += step / 32;
-            continue;
+            let Some(next) = chunk::<4>(block, at) else {
+                break 'block;
+            };
+            word = u32::from_le_bytes(*next).into();
+        };
+        out = write_literal_before(block, literal_from, at, out)?;
+        // Numbers are often copy after copy, with no literal between them.
+        loop {
+            let len;
+            (len, word) = repeated(block, from, at);
+            out = write_copy(at - from, len, out)?;
+            at += len;
+            literal_from = at;
+            // Of the places in the copy the table gets the last alone, which finds most of the
+            // repeats that all of them would.
+            if !holds_four(block, at) {
+                break 'block;
+            }
+            let Some(last) = chunk::<4>(block, at - 1) else {
+                break 'block;
+            };
+            *slot(table, u32::from_le_bytes(*last)) = (at - 1) as u16;
+            let Some(earlier) = look_up(block, slot(table, word as u32), word as u32, at) else {
+                break;
+            };
+            from = earlier;
         }
-        if literal_from < at {
-            out = write_literal_before(block, literal_from, at, out)?;
-        }
-        let len = repeated(block, from, at);
-        out = write_copy(at - from, len, out)?;
-        at += len;
-        (literal_from, step) = (at, 32);
-        // Of the places in the copy the table gets the last alone, which finds most of the repeats
-        // that all of them would.
-        if let Some(word) = chunk::<4>(block, at - 1) {
-            table[slot(word, table.len())] = (at - 1) as u16;
-        }
+        // That was this place's turn, and `word` has five bytes after a copy.
+        (at, word, step) = (at + 1, word >> 8, 33);
     }
     write_literal(&block[literal_from as usize..], out)
+}
+
+/// Where the four bytes `word`, which are at `at` in `block`, were before, if their `slot` knows;
+/// from now on it knows `at`.
+#[inline(always)]
+fn look_up(block: &[u8], slot: &mut u16, word: u32, at: u32) -> Option<u32> {
+    let from = u32::from(core::mem::replace(slot, at as u16));
+    // `from` is always below `at`. Asking shows the compiler that it is in `block` as `at` is, and
+    // takes the place of the checks for each load from there.
+    (from < at && chunk(block, from) == Some(&word.to_le_bytes())).then_some(from)
+}
+
+/// The bits of a slot's number, at most.
+const SLOT_BITS: u32 = 14;
+
+/// The slot for the four bytes `word` in `table`, whose length is a power of two.
+#[inline(always)]
+fn slot(table: &mut [u16], word: u32) -> &mut u16 {
+    let hash = word.wrapping_mul(0x1e35_a7bd) >> (32 - SLOT_BITS);
+    &mut table[hash as usize & (table.len() - 1)]
+}
+
+/// Whether `block` has four bytes from `at` on.
+#[inline(always)]
+fn holds_four(block: &[u8], at: u32) -> bool {
+    at as usize + 4 <= block.len()
 }
 
 /// The `N` bytes of `block` from `at` on, if it has as many.
@@ -120,30 +169,61 @@ fn chunk<const N: usize>(block: &[u8], at: u32) -> Option<&[u8; N]> {
     block.get(at..at + N)?.first_chunk()
 }
 
-/// The bits of a slot's number, at most.
-const SLOT_BITS: u32 = 14;
-
-/// The slot for `word` in a table of `slots`, a power of two.
+/// The eight bytes that `bytes` starts with, or as many as it has and zeros.
 #[inline(always)]
-fn slot(word: &[u8; 4], slots: usize) -> usize {
-    let hash = u32::from_le_bytes(*word).wrapping_mul(0x1e35_a7bd) >> (32 - SLOT_BITS);
-    hash as usize & (slots - 1)
+fn padded(bytes: &[u8]) -> u64 {
+    #[cold]
+    #[inline(never)]
+    fn short(bytes: &[u8]) -> u64 {
+        bytes
+            .iter()
+            .rfold(0, |word, &byte| word << 8 | u64::from(byte))
+    }
+    match bytes.first_chunk() {
+        Some(word) => u64::from_le_bytes(*word),
+        None => short(bytes),
+    }
 }
 
-/// How many of `block`'s bytes from `from` on are those from `to` on, when the first four are.
+/// How many of `block`'s bytes from `from` on are those from `to` on, when the first four are; and
+/// the bytes after those from `to` on, five at least if `block` has them.
 #[inline(always)]
-fn repeated(block: &[u8], from: u32, to: u32) -> u32 {
-    let mut len = 4;
-    while let (Some(a), Some(b)) = (chunk(block, from + len), chunk(block, to + len)) {
+fn repeated(block: &[u8], from: u32, to: u32) -> (u32, u64) {
+    let eight = |bytes: &[u8]| bytes.first_chunk().map(|eight| u64::from_le_bytes(*eight));
+    if let (Some(here), Some(there)) = (chunk::<16>(block, to), chunk::<12>(block, from)) {
+        if let (Some(low), Some(high), Some(earlier)) =
+            (eight(&here[4..]), eight(&here[8..]), eight(&there[4..]))
+        {
+            let differ = earlier ^ low;
+            if differ != 0 {
+                // Shifted out of what is read already, which is sooner than another load.
+                let same = differ.trailing_zeros() / 8;
+                let word = select_unpredictable(differ as u32 == 0, high, low);
+                return (4 + same, word >> (same % 4 * 8));
+            }
+        }
+    }
+    repeated_far(block, from, to)
+}
+
+/// [`repeated`] for 12 bytes or more, or near the end of `block`.
+// Out of line, so that the loop for short copies, which are most, keeps its registers.
+#[inline(never)]
+fn repeated_far(block: &[u8], from: u32, to: u32) -> (u32, u64) {
+    let bytes = &block[to as usize + 4..];
+    let earlier = &block[from as usize + 4..][..bytes.len()];
+    let mut same = 0;
+    for (a, b) in earlier.as_chunks().0.iter().zip(bytes.as_chunks().0) {
         let differ = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
         if differ != 0 {
-            return len + differ.trailing_zeros() / 8;
+            same += differ.trailing_zeros() as usize / 8;
+            return (4 + same as u32, padded(&bytes[same..]));
         }
-        len += 8;
+        same += 8;
     }
-    let rest = |at: u32| &block[(at + len) as usize..];
-    let same = rest(from).iter().zip(rest(to)).take_while(|(a, b)| a == b);
-    len + same.count() as u32
+    let last = earlier[same..].iter().zip(&bytes[same..]);
+    same += last.take_while(|(a, b)| a == b).count();
+    (4 + same as u32, padded(&bytes[same..]))
 }
 
 /// Write a block's uncompressed length as a varint.
@@ -187,12 +267,12 @@ fn write_copy(offset: u32, mut len: u32, mut out: &mut [u8]) -> Written<'_> {
     }
 }
 
-/// Write `block`'s bytes from `from` to `to` as a literal: a short one by moving 16 bytes, where
-/// there are as many and room for them, since moving just its own would be a call.
+/// Write `block`'s bytes from `from` to `to`, one or more, as a literal: a short one by moving 16
+/// bytes, where there are as many and room for them, since moving just its own would be a call.
 #[inline(always)]
 fn write_literal_before<'a>(block: &[u8], from: u32, to: u32, out: &'a mut [u8]) -> Written<'a> {
     let len = (to - from) as usize;
-    if let (1..=16, Some(bytes), Some([tag, room @ ..])) =
+    if let (..=16, Some(bytes), Some([tag, room @ ..])) =
         (len, chunk::<16>(block, from), out.first_chunk_mut::<17>())
     {
         *tag = (len as u8 - 1) << 2;

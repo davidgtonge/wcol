@@ -250,6 +250,7 @@ fn every_output_round_trips() {
                 RowSend::Hash {
                     keys: vec![2, 0],
                     partitions: 8,
+                    tells: None,
                 },
             ),
         ),

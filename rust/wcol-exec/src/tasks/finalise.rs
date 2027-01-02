@@ -20,8 +20,7 @@ pub(crate) use task::{FinaliseAction, FinaliseTask, Input, Rows};
 pub use values::ValuesError;
 
 use crate::program::codec::{
-    decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs, push_u32,
-    push_u64,
+    decode_bound, decode_schema_inputs, encode_bound, encode_schema_inputs, push_u32, push_u64,
 };
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
@@ -31,7 +30,7 @@ use crate::program::types::{
 };
 use crate::tasks::reduce::program::{decode_target, encode_target, SpillTarget};
 use coordinator::{decode_tail, encode_tail, TailProgram};
-use wcol_aggregate::CountBound;
+use wcol_aggregate::Bound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_predicate::CmpOp;
 
@@ -91,7 +90,7 @@ pub struct MergeInput {
     pub groups: Groups,
     pub spill_target: SpillTarget,
     pub partition: u32,
-    pub having: Option<CountBound>,
+    pub having: Option<Bound>,
     pub sort_room: SortRoom,
 }
 
@@ -145,7 +144,7 @@ pub struct Groups {
 }
 
 /// The version of a finaliser's program, its input's and its tail's bytes.
-const FINALISE_WIRE_VERSION: u8 = 15;
+const FINALISE_WIRE_VERSION: u8 = 16;
 
 const ADD_MULTIPLE: u8 = 0;
 const KEY_PLUS: u8 = 1;
@@ -299,7 +298,7 @@ fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malform
         MERGE => FinaliseInput::Merge(MergeInput {
             spill_target: decode_target(cur)?,
             partition: cur.u32()?,
-            having: decode_count_bound(cur)?,
+            having: decode_bound(cur)?,
             sort_room: decode_sort_room(cur)?,
             groups: decode_groups(cur)?,
         }),
@@ -334,7 +333,7 @@ fn encode_input(out: &mut Vec<u8>, input: &FinaliseInput) {
             out.push(MERGE);
             encode_target(out, merge.spill_target);
             out.extend_from_slice(&merge.partition.to_le_bytes());
-            encode_count_bound(out, merge.having);
+            encode_bound(out, merge.having);
             encode_sort_room(out, merge.sort_room);
             encode_groups(out, &merge.groups);
         }

@@ -886,10 +886,10 @@ fn having_goes_where_groups_are_whole() {
             .collect()
     };
     let merging = |exec: &ExecutionPlan| merge_input(root_program(exec)).having;
-    let bound = Some(wcol_aggregate::CountBound {
+    let bound = Some(wcol_aggregate::Bound {
         aggregate: 0,
         min: 3,
-        max: u64::MAX,
+        max: i128::MAX,
     });
     let ranked = "ORDER BY c DESC LIMIT 5";
     // One family partitioned by `a`: each reducer holds its groups whole, drops those HAVING
@@ -981,18 +981,18 @@ fn reducers_of_whole_groups_cut_them_to_a_limit_s_groups() {
             "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a LIMIT 3",
             none(0, Some(3)),
         ),
-        // A HAVING no count bounds keeps groups only once their values are final, on the
+        // A HAVING that is no bound keeps groups only once their values are final, on the
         // finaliser: a reducer cuts none, ranked or not.
         (
-            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 LIMIT 3",
+            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING AVG(a) > 2 LIMIT 3",
             none(0, Some(3)),
         ),
         (
-            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2 ORDER BY a LIMIT 3",
+            "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING AVG(a) > 2 ORDER BY a LIMIT 3",
             none(0, Some(3)),
         ),
         (
-            "SELECT a, COUNT(*) AS c FROM flat GROUP BY a HAVING SUM(a) > 2 \
+            "SELECT a, COUNT(*) AS c FROM flat GROUP BY a HAVING AVG(a) > 2 \
              ORDER BY c DESC LIMIT 3",
             none(0, Some(3)),
         ),
@@ -1022,9 +1022,9 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
     assert_eq!(merge_input(exports[0]).groups.keep, Some(0));
-    // A HAVING no count bounds, over few groups: one finaliser merges the groups, keeps them by
+    // A HAVING that is no bound, over few groups: one finaliser merges the groups, keeps them by
     // its truth, the one value computed, and writes them.
-    let kept = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2";
+    let kept = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING AVG(a) > 2";
     let (exec, _) = built(kept, 2, Some(4096));
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
@@ -1125,10 +1125,10 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
              HAVING COUNT(*) > 2 ORDER BY c DESC LIMIT 10"
         )
     };
-    let bound = Some(wcol_aggregate::CountBound {
+    let bound = Some(wcol_aggregate::Bound {
         aggregate: 0,
         min: 3,
-        max: u64::MAX,
+        max: i128::MAX,
     });
     // Each phrase is whole on one partition, where the counts' reducer reads the scans and the
     // distinct count's reducer: HAVING drops the phrase there or it is ranked, and the finaliser

@@ -33,7 +33,7 @@
 //! hash on, and tables index by bits the reducer does not choose by, so a reducer's groups do
 //! not crowd its table's slots.
 
-use crate::agg::{Input, Runs};
+use crate::agg::{Input, Kept, Runs};
 use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::frame;
@@ -557,10 +557,19 @@ impl Combining<'_> {
     }
 }
 
-impl KeyGroups<'_> {
+impl<'a> KeyGroups<'a> {
     /// How many leading keys have groups.
     pub fn count(&self) -> usize {
         self.ids.len()
+    }
+
+    /// The groups of runs whose keys recur, run `r`'s key `keys[r]` being one with a group, which
+    /// takes its place: [`KeyGroups::update`] then takes a head for each run, not each key.
+    pub fn by_run(self, keys: &'a mut [u32]) -> Self {
+        for key in keys.iter_mut() {
+            *key = self.ids[*key as usize];
+        }
+        Self { ids: keys, ..self }
     }
 
     /// Update every aggregate of each key's group with its kept rows' values of `inputs`, `rows`
@@ -583,7 +592,7 @@ impl KeyGroups<'_> {
         let runs = Runs {
             groups: self.ids,
             heads: rows.heads,
-            kept: Some(rows.kept),
+            kept: Kept::Bits(rows.kept),
             start: rows.start,
             end: rows.end,
         };

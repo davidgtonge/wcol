@@ -179,7 +179,8 @@ equal. `rank::cut_table` then takes its equal-counts pass, one heap of `keep` ta
 order, and a reducer that spilled cuts each partition so, as a rank does. It holds what a rank
 holds and is planned under the same budget (`rank_bytes`). Like `Any`, it is refused for pairs
 and for an ungrouped query; the planner gives it only to a reducer of whole groups when nothing
-after the final aggregate drops them but a count's HAVING, which the reducer runs first.
+after the final aggregate drops them but a count's or a sum's HAVING, which the reducer runs
+first.
 
 The planner orders an unordered LIMIT of at most 1024 groups whose first key is an integer by
 its group keys, and its scans then drop rows past the least first keys (ClickBench's Q17).

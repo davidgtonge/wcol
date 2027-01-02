@@ -7,17 +7,31 @@ pub(crate) type Run = (usize, Range<usize>);
 
 /// A batch's kept rows by group, as a scan keys them: run `k` is group `groups[k]`'s rows from
 /// batch row `heads[k]` up to the next run's head, the last's up to `end`, and of them those
-/// whose bit in `kept` is set, or all of them with no bits. The inputs' row `i` is batch row
-/// `start + i`, and no row before the first head is kept. A run folds in registers and writes
-/// its group's state once; a filtered one costs its kept rows, found by their bits, not every
-/// row.
+/// `kept`. The inputs' row `i` is batch row `start + i`, and no row before the first head is
+/// kept. A run folds in registers and writes its group's state once; a filtered one costs its
+/// kept rows, found by their bits, not every row.
 #[derive(Clone, Copy, Debug)]
 pub struct Runs<'a> {
     pub groups: &'a [u32],
     pub heads: &'a [u32],
-    pub kept: Option<&'a [u32]>,
+    pub kept: Kept<'a>,
     pub start: usize,
     pub end: usize,
+}
+
+/// Which of a batch's rows are kept.
+#[derive(Clone, Copy, Debug)]
+pub enum Kept<'a> {
+    All,
+    /// Batch row `r`, when bit `r % 32` of word `r / 32` is set.
+    Bits(&'a [u32]),
+    /// The inputs' rows in `rows`, all of `from..to`: a head, and a run's rows, are places in
+    /// `rows` ([`super::Listing`]).
+    Listed {
+        rows: &'a [u32],
+        from: usize,
+        to: usize,
+    },
 }
 
 impl<'a> Runs<'a> {
@@ -59,11 +73,14 @@ impl<'a> Runs<'a> {
             let b = self.groups.len().min(a + n);
             let end = self.heads.get(b).map_or(self.end, |&h| h as usize);
             let rows = self.heads[a] as usize - self.start..end - self.start;
-            let all = self.kept_count(rows.clone()) == rows.len() as u64;
+            let kept = match self.kept_count(rows.clone()) == rows.len() as u64 {
+                true => Kept::All,
+                false => self.kept,
+            };
             Self {
                 groups: &self.groups[a..b],
                 heads: &self.heads[a..b],
-                kept: self.kept.filter(|_| !all),
+                kept,
                 end,
                 ..self
             }
@@ -73,8 +90,9 @@ impl<'a> Runs<'a> {
     /// How many of `rows` are kept: a popcount a word.
     #[inline]
     pub(crate) fn kept_count(&self, rows: Range<usize>) -> u64 {
-        let Some(kept) = self.kept.filter(|_| !rows.is_empty()) else {
-            return rows.len() as u64;
+        let kept = match self.kept {
+            Kept::Bits(kept) if !rows.is_empty() => kept,
+            _ => return rows.len() as u64,
         };
         let (first, last) = (self.start + rows.start, self.start + rows.end - 1);
         let (low, high) = (u32::MAX << (first & 31), u32::MAX >> (31 - (last & 31)));
@@ -93,21 +111,25 @@ impl<'a> Runs<'a> {
     /// `update::all_present` leaves them: a filtered scan of many groups has runs of a
     /// row or two, and counting each one's bits cost more than walking them.
     pub(super) fn all_kept(&self, rows: Range<usize>) -> bool {
-        self.kept.is_none()
-            || rows.len() >= 16 && self.kept_count(rows.clone()) == rows.len() as u64
+        match self.kept {
+            Kept::All => true,
+            Kept::Bits(_) => rows.len() >= 16 && self.kept_count(rows.clone()) == rows.len() as u64,
+            Kept::Listed { .. } => false,
+        }
     }
 
     /// The kept rows of `rows`, in order, a set bit at a time.
     pub(crate) fn kept_rows(self, rows: Range<usize>) -> impl Iterator<Item = usize> + 'a {
         let start = self.start;
-        let mut bits = self.kept.map(|kept| {
-            let bits = KeptRows::new(kept, start + rows.start..start + rows.end);
-            (kept, bits)
-        });
+        let mut bits = match self.kept {
+            Kept::Bits(kept) => KeptRows::new(kept, start + rows.start..start + rows.end),
+            Kept::All | Kept::Listed { .. } => KeptRows::new(&[], 0..0),
+        };
         let mut all = rows;
-        core::iter::from_fn(move || match &mut bits {
-            Some((kept, bits)) => bits.next(kept).map(|row| row - start),
-            None => all.next(),
+        core::iter::from_fn(move || match self.kept {
+            Kept::All => all.next(),
+            Kept::Bits(kept) => bits.next(kept).map(|row| row - start),
+            Kept::Listed { rows, .. } => all.next().map(|at| rows[at] as usize),
         })
     }
 }

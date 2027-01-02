@@ -110,7 +110,8 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         | Expr::Not(one)
         | Expr::IsNull { left: one, .. }
         | Expr::Cast { expr: one, .. }
-        | Expr::InQuery { left: one, .. } => vec![one],
+        | Expr::InQuery { left: one, .. }
+        | Expr::Found { key: one, .. } => vec![one],
         Expr::Between {
             left, low, high, ..
         } => vec![left, low, high],
@@ -178,7 +179,8 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
         | Expr::Not(one)
         | Expr::IsNull { left: one, .. }
         | Expr::Cast { expr: one, .. }
-        | Expr::InQuery { left: one, .. } => vec![one],
+        | Expr::InQuery { left: one, .. }
+        | Expr::Found { key: one, .. } => vec![one],
         Expr::Between {
             left, low, high, ..
         } => vec![left, low, high],

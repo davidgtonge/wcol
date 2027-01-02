@@ -2,7 +2,7 @@
 //! column's values in doubles, so the literal is the double of the FLOAT nearest it.
 
 use super::exact::exact_number;
-use super::{Column, Columns, NumberKind, Numbers};
+use super::{Column, Columns, NumberKind};
 use crate::plan::sql_parser::walk::children_mut;
 use crate::plan::sql_parser::{BinOp, Expr, Function, Number};
 
@@ -11,13 +11,8 @@ use crate::plan::sql_parser::{BinOp, Expr, Function, Number};
 pub(super) fn round_beside_singles<'q, 'a>(
     columns: &'q [Column<'q>],
 ) -> impl FnMut(&mut Expr<'a>) -> bool + 'q {
-    const SINGLE: Option<Numbers> = Some(Numbers::Float(NumberKind::Single));
-    let any = columns.iter().any(|column| column.numbers == SINGLE);
     let cols = Columns::new(columns);
     move |expr| {
-        if !any {
-            return false;
-        }
         let values = of_one_type(expr);
         // A DECIMAL that literals add up to is as exact as one of them.
         let kind = |value: &Expr<'_>| match cols.number_kind(value) {
@@ -73,6 +68,7 @@ fn nearest(value: &Expr<'_>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Numbers;
     use super::*;
     use crate::plan::sql_parser::{parse_query, plan_query};
     use wcol_data::catalog::ColumnKind;

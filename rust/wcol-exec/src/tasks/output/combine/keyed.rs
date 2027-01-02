@@ -12,12 +12,14 @@ use wcol_aggregate::{key_hash, Fold};
 use wcol_data::error::WcolResult;
 
 use super::agg_inputs::{agg_inputs, emptied, Failed};
+use super::few::{self, FEW};
 use super::{
     build, combine_error, words, AggInput, Columns, Inputs, KeyingStats, NO_KEY, STRING_KEY_BYTES,
 };
 use crate::tasks::scan::timings::{since, tick, Timings};
 
-/// A segment of the lent batch's rows, keyed: each distinct key once, and each row's key.
+/// A segment of the lent batch's rows, keyed: each run has a key of its own, or, of few, the one
+/// of every run that equals it.
 pub(super) struct Keyed {
     /// The longest key a frame holds.
     longest: usize,
@@ -28,9 +30,14 @@ pub(super) struct Keyed {
     /// The kept rows that start a run of one key, as `kept` lays its bits out
     /// ([`Keyed::mark_runs`]).
     starts: Box<[u32]>,
-    /// Each new key's row, its word of the part being written and its hash's fold, as they are
-    /// written ([`build::write_keys`]).
+    /// Each run's first row, and how many runs there are, of few keys those past the segment too.
     pub(super) heads: Box<[u32]>,
+    pub(super) runs: usize,
+    /// How many numbers the batch's keys take, when few ([`few::numbers`]) and not forwarded.
+    pub(super) few: Option<usize>,
+    /// Each new key's word of the part being written and its hash's fold, as they are written
+    /// ([`build::write_keys`]); before that, of few keys, `words` has each number's key
+    /// ([`Keyed::number_runs`]).
     words: Box<[u64]>,
     folds: Box<[Fold]>,
     /// The segment's keys, as the schema's tables store them: key `k` is
@@ -40,9 +47,10 @@ pub(super) struct Keyed {
     pub(super) keys: Box<[u8]>,
     pub(super) hashes: Box<[u64]>,
     pub(super) n_keys: usize,
-    /// Each kept row's key: its run's. A dropped row's is neither written nor read.
+    /// Each forwarded row's key ([`Keyed::point_at_keys`]), or, of few, each run's, until its
+    /// group takes its place.
     pub(super) refs: Box<[u32]>,
-    /// Room for each key's group, as the combiner gives them.
+    /// Each key's group, as the combiner gives them; before that, of few keys, its first row.
     ids: Box<[u32]>,
     /// Room for the lent batch's aggregates' inputs, a batch's at a time ([`inputs`]).
     pub(super) values: Vec<(Input<'static>, i8)>,
@@ -98,6 +106,8 @@ impl Keyed {
             kept: vec![0; batch_rows.div_ceil(32)].into(),
             starts: vec![0; rows.div_ceil(32)].into(),
             heads: vec![0; keys].into(),
+            runs: 0,
+            few: None,
             words: vec![0; keys].into(),
             folds: vec![Fold::START; keys].into(),
             key_offsets: vec![0; keys + 1].into(),
@@ -142,6 +152,7 @@ impl Keyed {
         // The one empty key has no runs to find.
         if self.key_parts > 0 {
             build::mark_runs(&mut self.starts, &self.kept, rows, columns, parts);
+            self.few = few::numbers(columns, parts, self.words.len().min(FEW));
         }
     }
 
@@ -150,12 +161,20 @@ impl Keyed {
     pub(super) fn start_each(&mut self, rows: Range<usize>) {
         let words = rows.start >> 5..rows.end.div_ceil(32);
         self.starts[words.clone()].copy_from_slice(&self.kept[words]);
+        self.few = None;
+    }
+
+    /// Point each of the segment's forwarded rows at its key, one each ([`Keyed::start_each`]).
+    pub(super) fn point_at_keys(&mut self) {
+        for (k, &row) in self.heads[..self.n_keys].iter().enumerate() {
+            self.refs[row as usize] = k as u32;
+        }
     }
 
     /// Key `rows`, their runs marked ([`Keyed::mark_runs`]), as a new segment, until its key
-    /// bytes are full: each kept row that starts a run takes a new key, and every other row its
-    /// run's. The new keys are written, as the schema's tables store them, and hashed, a key
-    /// part at a time ([`build::write_keys`]). Returns the row after the segment's last.
+    /// bytes are full: each run takes a new key, or, of few, the one an earlier run has. The new
+    /// keys are written, as the schema's tables store them, and hashed, a key part at a time
+    /// ([`build::write_keys`]). Returns the row after the segment's last.
     pub(super) fn key(
         &mut self,
         schema: &Schema,
@@ -163,13 +182,14 @@ impl Keyed {
         columns: Columns<'_, '_>,
         rows: Range<usize>,
     ) -> WcolResult<usize> {
-        (self.n_keys, self.key_offsets[0]) = (0, 0);
+        (self.n_keys, self.runs, self.key_offsets[0]) = (0, 0, 0);
         let Some(first) = KeptRows::new(&self.kept, rows.clone()).next(&self.kept) else {
             return Ok(rows.end);
         };
         if self.key_parts == 0 {
             // The one key, the empty one, its run from the first kept row.
-            (self.n_keys, self.key_offsets[1], self.heads[0]) = (1, 0, first as u32);
+            (self.n_keys, self.runs) = (1, 1);
+            (self.key_offsets[1], self.heads[0]) = (0, first as u32);
             self.hashes[0] = key_hash(schema, &[]);
             self.stats.keys_built += 1;
             return Ok(rows.end);
@@ -179,10 +199,14 @@ impl Keyed {
         let end = self
             .heads(schema, columns, rows.clone())
             .map_err(combine_error)?;
-        self.point_at_runs(rows.start..end);
+        let kept = words(rows.start..end).map(|(w, bits)| (self.kept[w] & bits).count_ones());
+        self.stats.rows += u64::from(kept.sum::<u32>());
         let n = self.n_keys;
         let scratch = build::Scratch {
-            heads: &self.heads[..n],
+            heads: match self.few {
+                Some(_) => &self.ids[..n],
+                None => &self.heads[..n],
+            },
             words: &mut self.words[..n],
             folds: &mut self.folds[..n],
         };
@@ -202,84 +226,64 @@ impl Keyed {
         Ok(end)
     }
 
-    /// Give each kept row of `rows` that starts a run a new key, its row its head, until the
-    /// segment's key bytes are full. Returns the row after the segment's last: the head that
-    /// did not fit, or the end of `rows`.
+    /// Give each run of `rows` its key, and each key its room, until the segment's key bytes are
+    /// full. Returns the row after the segment's last: the first of the key that did not fit, or
+    /// the end of `rows`.
     fn heads(
         &mut self,
         schema: &Schema,
         columns: Columns<'_, '_>,
         rows: Range<usize>,
     ) -> Result<usize, CombineError> {
-        let (base, strings) = (schema.min_stored_key_bytes(), schema.string_keys());
-        let texts = (0..schema.key_parts()).filter(|&p| strings >> p & 1 == 1);
-        let (heads, offsets, room) = (
-            &mut self.heads[..],
-            &mut self.key_offsets[..],
-            self.keys.len(),
-        );
-        let (mut n, mut at, mut end) = (0, 0, rows.end);
-        let mut starts = KeptRows::new(&self.starts, rows);
-        while let Some(row) = starts.next(&self.starts) {
-            let need = match strings {
-                0 => base,
-                _ => {
-                    base + texts
-                        .clone()
-                        .map(|p| build::text_len(columns.key(p), row))
-                        .sum::<usize>()
-                }
-            };
-            if need > self.longest {
-                return Err(CombineError::KeyTooLong);
+        let (longest, bytes) = (self.longest, self.keys.len());
+        let (keys, full) = match self.few {
+            Some(numbers) => {
+                let keys = self.number_runs(columns, numbers, rows.clone());
+                let firsts = self.ids[..keys].iter().map(|&row| row as usize);
+                let ends = &mut self.key_offsets[1..];
+                fit(schema, columns, firsts, (longest, bytes, ends))?
             }
-            if at + need > room {
-                // The segment's key bytes are full: the next segment takes this row.
-                end = row;
-                break;
+            None => {
+                let mut starts = KeptRows::new(&self.starts, rows.clone());
+                let starts = std::iter::from_fn(|| starts.next(&self.starts));
+                let firsts = starts.zip(&mut self.heads).map(|(row, head)| {
+                    *head = row as u32;
+                    row
+                });
+                let ends = &mut self.key_offsets[1..];
+                let (keys, full) = fit(schema, columns, firsts, (longest, bytes, ends))?;
+                self.runs = keys;
+                (keys, full)
             }
-            heads[n] = row as u32;
-            at += need;
-            n += 1;
-            offsets[n] = at as u32;
-        }
-        self.n_keys = n;
-        Ok(end)
+        };
+        self.n_keys = keys;
+        Ok(full.unwrap_or(rows.end))
     }
 
-    /// Point each kept row of `rows` at its run's key, the runs' heads given their keys in
-    /// order, a word of rows at a time. Counts the kept rows keyed.
-    fn point_at_runs(&mut self, rows: Range<usize>) {
-        let (kept, starts, refs) = (&self.kept, &self.starts, &mut self.refs);
-        // The last run's key.
-        let mut key = NO_KEY;
-        let mut keyed = 0;
-        for (w, bits) in words(rows) {
-            let (kept, starts) = (kept[w] & bits, starts[w] & bits);
-            // Runs start only at kept rows.
-            if kept == 0 {
-                continue;
+    /// Find the keys of the runs of `rows` by their numbers, below `numbers`: each run's in
+    /// `refs`, and each key's first row in `ids`, in row order. Returns how many keys there are.
+    fn number_runs(
+        &mut self,
+        columns: Columns<'_, '_>,
+        numbers: usize,
+        rows: Range<usize>,
+    ) -> usize {
+        let numbered = &mut self.words[..numbers];
+        numbered.fill(u64::from(NO_KEY));
+        let (mut keys, mut runs) = (0, 0);
+        let mut starts = KeptRows::new(&self.starts, rows);
+        while let Some(row) = starts.next(&self.starts) {
+            let key = &mut numbered[few::number(columns, self.key_parts, row)];
+            if *key == u64::from(NO_KEY) {
+                *key = keys as u64;
+                self.ids[keys] = row as u32;
+                keys += 1;
             }
-            keyed += kept.count_ones();
-            if kept == u32::MAX {
-                let mut starts = starts;
-                for at in &mut refs[w << 5..][..32] {
-                    key = key.wrapping_add(starts & 1);
-                    starts >>= 1;
-                    *at = key;
-                }
-                continue;
-            }
-            let mut rest = kept;
-            while rest != 0 {
-                let bit = rest.trailing_zeros();
-                rest &= rest - 1;
-                let started = (starts & (u32::MAX >> (31 - bit))).count_ones();
-                refs[(w << 5) + bit as usize] = key.wrapping_add(started);
-            }
-            key = key.wrapping_add(starts.count_ones());
+            (self.heads[runs], self.refs[runs]) = (row as u32, *key as u32);
+            runs += 1;
         }
-        self.stats.rows += u64::from(keyed);
+        self.runs = runs;
+        keys
     }
 
     /// Give the segment's keys their groups, as many as the combiner holds, and update those
@@ -307,16 +311,24 @@ impl Keyed {
         timings.lookup += since(started);
         let groups = groups?;
         let started = tick();
+        // The runs up to the first whose key has no group: of few, maybe one past the segment.
         let given = groups.count();
-        let stop = match given < n {
-            true => self.heads[given] as usize,
-            false => rows.end,
+        let (runs, groups) = match self.few {
+            Some(_) => {
+                let keys = &mut self.refs[..self.runs];
+                let none = keys.iter().position(|&key| key as usize >= given);
+                let runs = none.unwrap_or(keys.len());
+                (runs, groups.by_run(&mut keys[..runs]))
+            }
+            None => (given, groups),
         };
+        let (heads, rest) = self.heads[..self.runs].split_at(runs);
+        let stop = rest.first().map_or(rows.end, |&row| row as usize);
         let taken = match stop > rows.start {
             true => {
                 let values = agg_inputs(&mut self.values, aggs, columns, rows.start..stop)?;
                 let keyed = KeyRows {
-                    heads: &self.heads[..given],
+                    heads,
                     kept: &self.kept,
                     start: rows.start,
                     end: stop,
@@ -331,4 +343,39 @@ impl Keyed {
         let at = rows.start + taken;
         Ok((at < rows.end).then_some(at))
     }
+}
+
+/// Give the key of each of `rows` its room: `longest` bytes at most, and `bytes` for them all,
+/// each one's end in `ends`. Returns how many have it, and the row of the first that has not.
+fn fit(
+    schema: &Schema,
+    columns: Columns<'_, '_>,
+    rows: impl Iterator<Item = usize>,
+    (longest, bytes, ends): (usize, usize, &mut [u32]),
+) -> Result<(usize, Option<usize>), CombineError> {
+    let (base, strings) = (schema.min_stored_key_bytes(), schema.string_keys());
+    let texts = (0..schema.key_parts()).filter(|&p| strings >> p & 1 == 1);
+    let (mut keys, mut at) = (0, 0);
+    for (row, end) in rows.zip(ends) {
+        let need = match strings {
+            0 => base,
+            _ => {
+                base + texts
+                    .clone()
+                    .map(|p| build::text_len(columns.key(p), row))
+                    .sum::<usize>()
+            }
+        };
+        if need > longest {
+            return Err(CombineError::KeyTooLong);
+        }
+        if at + need > bytes {
+            // The segment's key bytes are full: the next segment takes this row.
+            return Ok((keys, Some(row)));
+        }
+        at += need;
+        keys += 1;
+        *end = at as u32;
+    }
+    Ok((keys, None))
 }

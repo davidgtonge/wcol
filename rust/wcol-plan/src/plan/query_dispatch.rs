@@ -268,7 +268,7 @@ pub(crate) fn lower(
         }
         #[cfg(feature = "vortex")]
         TableFiles::Vortex(vortex) => {
-            let splits = vortex.splits(&logical.columns);
+            let splits = vortex.splits(&logical.columns)?;
             WcolPhysicalPlan::Scans(lower_splits(logical, splits, metadata, config)?)
         }
     })

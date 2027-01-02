@@ -6,7 +6,7 @@ mod make;
 mod support;
 
 use make::File;
-use support::{batches, footer, Run};
+use support::{batches, columns, footer, Run};
 
 const ENTRIES: usize = 4;
 const ENTRY: usize = 100_000;
@@ -168,7 +168,7 @@ fn plain_texts() -> Vec<u8> {
 #[test]
 fn a_batch_holds_as_many_rows_as_their_text_has_room_for() {
     let file = plain_texts();
-    let segment = footer(&file, 1 << 16).expect("a footer").columns[0].chunks[0].segment;
+    let segment = columns(&file)[0].chunks[0].segment;
     let fixed = segment.len as usize + 5 * ENTRIES;
     let rows = |memory_bytes, text_bytes| {
         let run = Run {
@@ -195,7 +195,8 @@ fn a_batch_holds_as_many_rows_as_their_text_has_room_for() {
 #[test]
 fn a_segment_that_does_not_fit_is_named() {
     let file = plain_texts();
-    let footer = footer(&file, 1 << 16).expect("a footer");
+    let whole = footer(&file, 1 << 16).expect("a footer");
+    let footer = whole.only(&[0]).expect("a column read");
     let segment = footer.columns[0].chunks[0].segment.len as usize;
     let least = segment + 5 * ENTRIES;
     assert_eq!(footer.least_bytes(ENTRIES, least).ok(), Some(least));

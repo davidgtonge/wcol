@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (i, column) in footer(&file, 1 << 16)?.columns.iter().enumerate() {
         match scan(&file, &[i], &Run::default()) {
             Ok(digests) => println!("{}", digests[0].line()),
-            Err(error) => println!("{}\t{error}", column.name),
+            Err(error) => println!("{}\t{error}", column.name()),
         }
     }
     Ok(())

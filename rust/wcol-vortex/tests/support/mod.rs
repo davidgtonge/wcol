@@ -10,7 +10,9 @@ use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entry, FloatValues, IntValues, WcolColumn};
 use wcol_predicate::Predicate;
-use wcol_vortex::{open, Action, Batch, Config, Counters, Event, Filter, Footer, Opening, Scanner};
+use wcol_vortex::{
+    open, Action, Batch, Column, Config, Counters, Event, File, Filter, Opening, Scanner,
+};
 
 /// A deterministic random source.
 pub struct Rng(pub u64);
@@ -25,7 +27,7 @@ impl Rng {
 }
 
 /// The footer of `file`, read as a host would: its end first, then from where it is asked.
-pub fn footer(file: &[u8], first: usize) -> WcolResult<Footer> {
+pub fn footer(file: &[u8], first: usize) -> WcolResult<File> {
     let mut from = file.len().saturating_sub(first);
     loop {
         match open(file.len() as u64, &file[from..])? {
@@ -36,6 +38,13 @@ pub fn footer(file: &[u8], first: usize) -> WcolResult<Footer> {
             }
         }
     }
+}
+
+/// The columns of `file`, each of which is read.
+pub fn columns(file: &[u8]) -> Vec<Column> {
+    let listed = footer(file, 1 << 16).expect("a footer").columns;
+    let read = listed.iter().map(|of| of.read().cloned());
+    read.collect::<WcolResult<_>>().expect("columns read")
 }
 
 pub struct Digest {
@@ -134,7 +143,7 @@ pub fn scan(file: &[u8], columns: &[usize], run: &Run) -> WcolResult<Vec<Digest>
     let mut digests: Vec<Digest> = columns
         .iter()
         .map(|&i| Digest {
-            name: names.columns[i].name.clone(),
+            name: names.columns[i].name().to_owned(),
             rows: 0,
             crc: crc32fast::Hasher::new(),
         })
@@ -180,7 +189,7 @@ pub fn filtered(
     mut bound: impl FnMut(&Batch<'_>) -> Option<Predicate>,
     mut each: impl FnMut(&Batch<'_>),
 ) -> WcolResult<(usize, Counters)> {
-    let footer = footer(file, 1 << 16)?.only(columns);
+    let footer = footer(file, 1 << 16)?.only(columns)?;
     let whole = std::iter::once(0..footer.rows);
     let mut rows = whole
         .filter(|_| run.rows.is_empty())

@@ -131,7 +131,7 @@ fn typed_file(file: &TableFile, types: &[(String, Logical)]) -> WcolResult<Table
         #[cfg(feature = "vortex")]
         TableFile::Vortex(vortex) => TableFile::Vortex(Arc::new(VortexFile {
             columns: typed_footer(&vortex.columns, types)?,
-            footer: Arc::clone(&vortex.footer),
+            file: Arc::clone(&vortex.file),
         })),
     })
 }

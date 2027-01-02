@@ -47,6 +47,9 @@ pub enum Unread {
     /// Of a table in memory, of a type that WCOL has none for.
     #[cfg(feature = "native")]
     Held { ty: String },
+    /// Of a Vortex file, of a type or in a layout that is not read, as its reader says.
+    #[cfg(feature = "vortex")]
+    Vortex { why: String },
 }
 
 impl core::fmt::Display for Refusal {
@@ -75,6 +78,8 @@ impl core::fmt::Display for Refusal {
                 Unread::Held { ty } => {
                     write!(f, "column {name} is {ty}, which WCOL does not read")
                 }
+                #[cfg(feature = "vortex")]
+                Unread::Vortex { why } => write!(f, "column {name}: {why}"),
             },
             Self::ScanTask(why) => write!(f, "{why}"),
             Self::GroupsMayNotSpill => f.write_str(

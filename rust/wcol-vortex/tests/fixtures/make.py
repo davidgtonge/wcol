@@ -6,6 +6,7 @@ what DuckDB reads from the same rows in Parquet, which is kept for some. The Vor
     venv/bin/python make.py digests file.parquet     # the digests of any Parquet file
 """
 
+import decimal
 import pathlib
 import random
 import struct
@@ -19,6 +20,8 @@ import pyarrow.parquet as pq
 
 EDITION = "core2026.08.1"
 ROWS = 10_000
+# Digits enough for any decimal.
+WIDE = decimal.Context(prec=80)
 
 
 def text_of(value, kind):
@@ -191,14 +194,32 @@ def zones(rng):
     )
 
 
-def write(here, name, table, edition=EDITION, keep=False):
+def mixed(rng):
+    """Columns that are read among some of types that are not."""
+    rows = 500
+    at = range(rows)
+    return pa.table(
+        {
+            "id": pa.array(at, pa.int64()),
+            "tags": pa.array([[rng.randrange(9)] * (i % 3) for i in at], pa.list_(pa.int32())),
+            "place": pa.array([{"x": i, "y": str(i)} for i in at]),
+            "big": pa.array([rng.randrange(2**64) for _ in at], pa.uint64()),
+            "half": pa.array([i % 100 / 4 for i in at], pa.float16()),
+            "wide": pa.array([decimal.Decimal(rng.randrange(10**38)).scaleb(-2, WIDE) for _ in at], pa.decimal128(38, 2)),
+            "word": pa.array([rng.choice(["one", "two", None]) for _ in at], pa.string()),
+        }
+    )
+
+
+def write(here, name, table, edition=EDITION, keep=False, digest=True):
     """`keep`: the rows as Parquet too, for the queries that `wcol`'s tests ask of both."""
     import vortex.io
 
     with tempfile.TemporaryDirectory() as scratch:
         parquet = pathlib.Path(scratch) / "rows.parquet"
         pq.write_table(table, parquet)
-        (here / f"{name}.digests").write_text(digests(parquet))
+        if digest:
+            (here / f"{name}.digests").write_text(digests(parquet))
         if keep:
             pq.write_table(table, here / f"{name}.parquet", compression="zstd")
     reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
@@ -223,6 +244,7 @@ def main():
     write(here, "small", small, keep=True)
     write(here, "long", long(random.Random(7)), keep=True)
     write(here, "zones", zones(random.Random(8)), keep=True)
+    write(here, "mixed", mixed(random.Random(9)), keep=True, digest=False)
     write(here, "empty", numbers(random.Random(3)).slice(0, 0))
     write(here, "one_row", strings(random.Random(4)).slice(0, 1))
 

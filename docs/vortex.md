@@ -72,8 +72,8 @@ Parquet file.
 
 Each with a message that names it:
 
-- A file with a column of another type, such as a date, a time, a decimal, `u64`, a list or a struct,
-  even if the query does not use the column.
+- A column of another type, such as a date, a time, a decimal, `u64`, a list or a struct. The file
+  opens, and a query is refused when it uses the column, as `SELECT *` does.
 - A column in a layout or an encoding that is not read: `vortex.alp` and `vortex.alprd`, in which the
   default writer puts floating-point numbers, and the compact writer's `vortex.pco` and
   `vortex.zstd`. The query is refused when it reads that column.

@@ -4,6 +4,7 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
 
 use crate::flat::Table;
+use crate::footer::id;
 use crate::{damaged, refused};
 
 /// A number's representation, numbered as the format numbers it.
@@ -122,7 +123,7 @@ pub fn column(dtype: Table<'_>) -> WcolResult<(Type, bool)> {
         6 => Ok((Type::Binary, flag(0)?)),
         9 => Err(refused(format_args!(
             "a column of the extension type {}",
-            of.string(0)?
+            id(of.bytes(0)?)?
         ))),
         _ => {
             let kind = KINDS.get(usize::from(tag)).copied().unwrap_or("unknown");

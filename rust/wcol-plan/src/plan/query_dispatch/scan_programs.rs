@@ -312,7 +312,7 @@ pub(crate) fn node_programs(
                     #[cfg(feature = "native")]
                     TableFiles::Held(held) => ScanInput::Held(held.input(&plan.columns)?),
                     #[cfg(feature = "vortex")]
-                    TableFiles::Vortex(vortex) => ScanInput::Vortex(vortex.input(&plan.columns)),
+                    TableFiles::Vortex(vortex) => ScanInput::Vortex(vortex.input(&plan.columns)?),
                 },
                 claim_units: scan.claim_units,
             };

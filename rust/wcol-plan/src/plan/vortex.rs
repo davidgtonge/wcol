@@ -9,8 +9,8 @@ use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::scan::program::vortex::{is_text, VortexInput};
 use wcol_parquet::footer_plan::Leaf;
-use wcol_parquet::Plan;
-use wcol_vortex::{open, Column, Footer, Opening, PType, Type};
+use wcol_parquet::{Physical, Plan};
+use wcol_vortex::{open, Column, File, Footer, Listed, Opening, PType, Type};
 
 /// The most rows of a split of a file of up to [`MAX_SPLITS`] of them: as many as the writer puts
 /// in a chunk of 64-bit integers.
@@ -22,9 +22,9 @@ const BLOCK_ROWS: u64 = 8192;
 /// What planning reads of a Vortex file. It has no statistics.
 #[derive(Clone, Debug)]
 pub struct VortexFile {
-    /// Its columns, as the footer of a Parquet file of no row groups, which is what `--types` types.
+    /// Its columns, those not read among them, as the footer of a Parquet file of no row groups, which is what `--types` types.
     pub(crate) columns: Arc<Plan>,
-    pub(crate) footer: Arc<Footer>,
+    pub(crate) file: Arc<File>,
 }
 
 impl VortexFile {
@@ -34,10 +34,10 @@ impl VortexFile {
         read: impl Fn(u64, usize) -> WcolResult<Vec<u8>>,
     ) -> WcolResult<Self> {
         let mut from = file_bytes;
-        let footer = loop {
+        let file = loop {
             let end = read(from, (file_bytes - from) as usize)?;
             match open(file_bytes, &end)? {
-                Opening::Footer(footer) => break footer,
+                Opening::Footer(file) => break file,
                 // Each ask is for more of the file, so there are few.
                 Opening::More { offset } if offset < from => from = offset,
                 Opening::More { .. } => return Err("a Vortex footer that never ends".into()),
@@ -45,16 +45,16 @@ impl VortexFile {
         };
         Ok(Self {
             columns: Arc::new(Plan {
-                rows: footer.rows,
-                leaves: footer.columns.iter().map(leaf).collect(),
-                field_ids: vec![None; footer.columns.len()],
+                rows: file.rows,
+                leaves: file.columns.iter().map(leaf).collect(),
+                field_ids: vec![None; file.columns.len()],
                 row_groups: Vec::new(),
                 deleted: Vec::new(),
                 constants: Default::default(),
                 chunks: Vec::new(),
                 split_hints: Vec::new(),
             }),
-            footer: Arc::new(footer),
+            file: Arc::new(file),
         })
     }
 
@@ -63,46 +63,62 @@ impl VortexFile {
     }
 
     pub fn rows(&self) -> u64 {
-        self.footer.rows
+        self.file.rows
     }
 
     /// About the bytes of the columns `read` once they are decoded: of text, as it is stored.
     pub fn bytes(&self, read: impl Fn(u32) -> bool) -> u64 {
-        let read = self.footer.columns.iter().filter(|column| read(column.id));
+        let columns = self.file.columns.iter().filter_map(|of| of.read().ok());
+        let read = columns.filter(|column| read(column.id));
         read.fold(0, |sum, column| {
             sum.saturating_add(bytes(column, self.rows()))
         })
     }
 
+    /// Why no query reads `column`, if none does.
+    pub(crate) fn unread(&self, column: u32) -> Option<&str> {
+        match self.file.columns.get(column as usize)? {
+            Listed::Read(_) => None,
+            Listed::Unread { why, .. } => Some(why),
+        }
+    }
+
     /// Each split's bytes, as its share of the columns', and its rows, for a scan of `columns`.
-    pub fn splits(&self, columns: &[u32]) -> impl Iterator<Item = (u64, u64)> {
+    pub fn splits(&self, columns: &[u32]) -> WcolResult<impl Iterator<Item = (u64, u64)>> {
         let bytes = self.bytes(|id| columns.contains(&id));
         let row_bytes = bytes.div_ceil(self.rows().max(1));
-        let splits = splits(&self.only(columns)).into_iter();
-        splits.map(move |split| {
+        let splits = splits(&self.only(columns)?).into_iter();
+        Ok(splits.map(move |split| {
             let rows = split.end - split.start;
             (rows.saturating_mul(row_bytes), rows)
-        })
+        }))
     }
 
     /// The input of a scan of `columns`, which may claim any split. Its memory is not yet said.
-    pub fn input(&self, columns: &[u32]) -> VortexInput {
-        let file = self.only(columns);
-        VortexInput {
+    pub fn input(&self, columns: &[u32]) -> WcolResult<VortexInput> {
+        let file = self.only(columns)?;
+        Ok(VortexInput {
             source: 0,
             splits: splits(&file),
             file: Arc::new(file),
             memory_bytes: 0,
-        }
+        })
     }
 
-    fn only(&self, columns: &[u32]) -> Footer {
+    fn only(&self, columns: &[u32]) -> WcolResult<Footer> {
         let places: Vec<usize> = columns.iter().map(|&column| column as usize).collect();
-        self.footer.only(&places)
+        self.file.only(&places)
     }
 }
 
-fn leaf(column: &Column) -> Leaf {
+fn leaf(listed: &Listed) -> Leaf {
+    let Listed::Read(column) = listed else {
+        // There for its name. A number, as most types not read are kinds of: a query is refused for
+        // comparing text with a number before it is for the columns it reads.
+        let mut leaf = Leaf::flat(listed.name(), Physical::Int64, true);
+        leaf.logical = Logical::Other(0);
+        return leaf;
+    };
     let integer = |bits, signed| Logical::Integer { bits, signed };
     let logical = match column.ty {
         Type::Utf8 => Logical::String,

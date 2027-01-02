@@ -55,10 +55,27 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
-# The parser of regular expressions, which a scan runs once as it opens, is made small rather than
-# fast: a pattern takes some microseconds more, or 0.7 ms if it is as large as a scan takes. The
-# search itself stays at opt-level 3.
+# What no loop over rows or bytes runs is made small rather than fast. The parser of regular
+# expressions runs once as a scan opens: a pattern takes some microseconds more, or 0.7 ms if it is
+# as large as a scan takes. The HTTP crates run a few times for each request of a remote file. The
+# search itself, and TLS (`rustls`, `ring`), which all of a file's bytes go through, stay at 3.
 [profile.release.package.regex-syntax]
+opt-level = "z"
+[profile.release.package.ureq]
+opt-level = "z"
+[profile.release.package.ureq-proto]
+opt-level = "z"
+[profile.release.package.http]
+opt-level = "z"
+[profile.release.package.httparse]
+opt-level = "z"
+[profile.release.package.url]
+opt-level = "z"
+[profile.release.package.idna]
+opt-level = "z"
+[profile.release.package.percent-encoding]
+opt-level = "z"
+[profile.release.package.form_urlencoded]
 opt-level = "z"
 
 # Scanner v2's differential tests decode the hits subset with both scanners. At opt-level 1 they

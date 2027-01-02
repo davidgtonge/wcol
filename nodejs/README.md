@@ -76,6 +76,8 @@ await pipeline(query(tables, sql).arrow(), createWriteStream('answer.arrows'));
 - **Types** are those of [this table](https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md#types-of-an-answer).
 - **A `SUM` of integers** is a decimal of 128 bits, which `apache-arrow` gives as four integers of 32.
   `CAST(SUM(x) AS DOUBLE)` gives a `number`.
+- **Give each column a name of its own** for `apache-arrow`. Where two share one, its `table.schema` says
+  that both have the type of the last. `table.getChildAt(0).type` is right.
 - **An answer of no rows** still has its schema.
 
 ## Parameters

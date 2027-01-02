@@ -5,7 +5,7 @@
 //! of `customers` meets a sum where it met the rows of it. A pure rewrite of the syntax tree, while
 //! [`super::order_joins`] has what the footers tell of the tables.
 
-use super::fuse::conjunction;
+use super::fuse::{conjunction, conjuncts};
 use super::implied::key_column;
 use super::inline::has_window;
 use super::keys_within::beside;
@@ -101,7 +101,12 @@ pub(super) fn group_first<'a>(
     let of: Vec<_> = (grouped.iter())
         .flat_map(|(leaf, _)| leaf.names.iter().copied())
         .collect();
-    if !rest.iter().all(|test| reads_only(test, &of)) {
+    // A test of a LEFT JOIN's left side alone pads the rows that it drops.
+    let asks_left = |test: &Expr<'a>| reads_only(test, &left);
+    let pads_more =
+        pads && (join.on.iter().cloned().flat_map(conjuncts)).any(|test| asks_left(&test));
+    let are_read = named_by(query).any(|expr| reads_beside_aggregates(expr, &of));
+    if pads_more || are_read || !rest.iter().all(|test| reads_only(test, &of)) {
         return None;
     }
     let all = |leaves: Vec<(Leaf<'a, '_>, &bool)>| {

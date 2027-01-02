@@ -15,7 +15,7 @@ use super::inline::grouped;
 use super::keys_within;
 use super::looked_up;
 use super::lower::same_name;
-use super::nest_join::{reads_only, tables, tables_of};
+use super::nest_join::{names_tables, reads_only, tables, tables_of};
 use super::walk::{children, exprs_mut, ons_mut, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, MadeRows, Names, SetOpKind, Source, TableShape, Written,
@@ -113,7 +113,10 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
     let mut joins = (joined > 1).then(|| JoinGraph::of(query, &scope));
     let (mut sets, mut reorders) = (Vec::new(), joined > 2);
     if let (Some(graph_rows), Some(joins)) = (scope.graph_rows, &mut joins) {
-        let by = joins.look_up(graph_rows);
+        let by = match names_tables(query) {
+            true => joins.look_up(graph_rows),
+            false => vec![None; joins.leaves.len()],
+        };
         sets = implied(joins, 0..joins.leaves.len(), JOINED, graph_rows);
         if by.iter().any(Option::is_some) {
             reorders = true;

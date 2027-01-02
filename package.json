@@ -29,7 +29,7 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p src/browser/tsconfig.json && tsc -p nodejs",
     "lint:ts": "oxlint --type-aware src cloudflare/src cloudflare/console tests scripts site nodejs",
     "test:datafusion": "cd rust/wcol-datafusion && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked",
-    "lint:rust": "cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets --features wcol/kmeans,wcol/delta,wcol-plan/trino -- -D warnings && cargo clippy -p wcol-parquet --lib -- -D warnings && cargo clippy -p wcol -p wcol-arrow --bin native_bench --example memory_fuzz --test row_memory --test record_batch_memory --features wcol/native,wcol-arrow/alloc-track-native -- -D warnings",
+    "lint:rust": "cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets --features wcol/kmeans,wcol/delta,wcol-plan/trino -- -D warnings && cargo clippy -p wcol-parquet --lib -- -D warnings && cargo clippy -p wcol-tables --all-targets -- -D warnings && cargo clippy -p wcol -p wcol-arrow --bin native_bench --example memory_fuzz --test row_memory --test record_batch_memory --features wcol/native,wcol-arrow/alloc-track-native -- -D warnings",
     "check": "npm run check:rust && npm run build:native && npm run build && npm run typecheck && npm run lint:ts && npm test && npm run clickbench:local && npm run gate:speed",
     "check:rust": "npm run lint:rust && npm run test:rust && npm run test:rust:default",
     "check:fast": "npm run lint:rust && npm run typecheck && npm run lint:ts",

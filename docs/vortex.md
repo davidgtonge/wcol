@@ -33,7 +33,9 @@ of its columns. `COUNT(*)` alone reads only the footer.
 **A segment is held whole** while its rows are read, one for each column. So a scan needs the
 largest segment of each column that it reads, and room to decode into. If `--memory` has less, the
 query is refused before it runs, and the message names the column that takes the most and the size
-of its largest segment. Fewer `--threads` leave more for each scan.
+of its largest segment. The size of decoded text is not known then, so a scan with little room can
+still stop at a dictionary that does not fit, and says how much it needed. Fewer `--threads` leave
+more for each scan.
 
 ## What is read
 
@@ -59,7 +61,8 @@ Each with a message that names it:
 - A file with a column of another type, such as a date, a time, a decimal, `u64`, a list or a struct,
   even if the query does not use the column.
 - A column in a layout or an encoding that is not read, such as the `vortex.pco` and `vortex.zstd` of
-  the compact writer. The query is refused when it reads that column.
+  the compact writer, and the `vortex.alp` of floating-point numbers with few decimals, such as
+  prices. The query is refused when it reads that column.
 - Several files as one table, and a file in S3 or at a URL.
 - A text value longer than 2 MiB.
 

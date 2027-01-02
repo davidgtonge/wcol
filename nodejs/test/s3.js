@@ -2,12 +2,21 @@
 // AWS.
 
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { devNull } from 'node:os';
 
 const KEY = 'MADE-UP-ID';
 export const SECRET = 'made-up/secret';
+
+/** So many bytes of `file` from `start`, and no more: most requests are for little of a large one. */
+function part(file, start, length) {
+  const bytes = Buffer.alloc(length);
+  const open = openSync(file);
+  readSync(open, bytes, 0, length, start);
+  closeSync(open);
+  return bytes;
+}
 
 /**
  * A server of `files`, paths by their names after `s3://`, until test `t` ends. This process knows
@@ -38,11 +47,12 @@ export async function bucket(t, files) {
     if (!Object.hasOwn(served.files, name)) return refuse(404, 'NoSuchKey');
     const etag = `"${at >= served.changesAt}"`;
     if ((request.headers['if-match'] ?? etag) !== etag) return refuse(412, 'PreconditionFailed');
-    const data = readFileSync(served.files[name]);
+    const { size } = statSync(served.files[name]);
     const [, first, last] = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range);
-    const start = first === '' ? Math.max(0, data.length - Number(last)) : Number(first);
-    const body = data.subarray(start, first === '' ? data.length : Number(last) + 1);
-    const range = `bytes ${start}-${start + body.length - 1}/${data.length}`;
+    const start = first === '' ? Math.max(0, size - Number(last)) : Number(first);
+    const end = first === '' ? size : Math.min(size, Number(last) + 1);
+    const body = part(served.files[name], start, end - start);
+    const range = `bytes ${start}-${end - 1}/${size}`;
     reply(206, { 'content-range': range, etag }, body);
   });
   await once(server.listen(0, '127.0.0.1'), 'listening');

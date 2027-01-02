@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
+use wcol_data::mask::each_row;
 use wcol_data::{DictRef, FloatValues, IntValues, WcolColumn};
 
-use crate::kernels::integers::{each_integer, each_row};
 use crate::program::lookup::{Found, FoundValues, Lookup};
 
 /// The place in a lookup of each row of the last batch that has one.
@@ -36,7 +36,7 @@ impl Places {
         present.fill(0);
         let values = &mut self.values[..rows];
         let of = &*self.of;
-        each_integer(input, rows, selected, |row, key| {
+        input.each_int(rows, selected, |row, key| {
             if let Some(place) = key.and_then(|key| of.place(key)) {
                 (values[row], present[row]) = (place.into(), 1);
             }

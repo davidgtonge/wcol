@@ -102,13 +102,10 @@ impl Lookup {
             let mut storage = Vec::new();
             let view = batch.view_with(&mut storage);
             let column = column_of(view.columns, key)?;
-            for row in 0..view.row_count {
-                match column.entry(row)? {
-                    None => return Ok(None),
-                    Some(Entry::Int(key)) => found.push(key),
-                    Some(_) => return Err("a lookup's key that is no integer".into()),
-                }
-            }
+            column.each_int(view.row_count, None, |_, key| found.extend(key))?;
+        }
+        if found.len() < rows {
+            return Ok(None);
         }
         let keys = match found.is_empty() {
             true => Some(Bits::none()),
@@ -202,18 +199,28 @@ impl Found {
     /// Column `column` of `batches`, whose rows go to `places`.
     fn of(batches: &[OwnedWcolBatch], column: u32, places: &[u32]) -> WcolResult<Self> {
         let rows = places.len();
-        let mut present = vec![1; rows];
+        let (mut present, mut range) = (vec![1; rows], None);
         let values = match kind_of(batches, column)? {
             EntryKind::Int => {
                 let mut values = vec![0; rows];
-                each_row(batches, column, places, |place, value| {
-                    match value {
-                        None => present[place] = 0,
-                        Some(Entry::Int(value)) => values[place] = value,
-                        Some(_) => return Err(MIXED.into()),
-                    }
-                    Ok(())
-                })?;
+                let mut left = places;
+                for batch in batches {
+                    let mut storage = Vec::new();
+                    let view = batch.view_with(&mut storage);
+                    let (places, rest) = left.split_at(view.row_count);
+                    let column = column_of(view.columns, column)?;
+                    column.each_int(view.row_count, None, |row, value| {
+                        let place = places[row] as usize;
+                        let Some(value) = value else {
+                            present[place] = 0;
+                            return;
+                        };
+                        values[place] = value;
+                        let (least, most) = range.unwrap_or((value, value));
+                        range = Some((least.min(value), most.max(value)));
+                    })?;
+                    left = rest;
+                }
                 FoundValues::Ints(values)
             }
             EntryKind::Float => {
@@ -234,13 +241,6 @@ impl Found {
             },
         };
         let all = present.iter().all(|&one| one == 1);
-        let range = match &values {
-            FoundValues::Ints(values) => (values.iter().zip(&present))
-                .filter(|(_, &present)| present == 1)
-                .map(|(&value, _)| (value, value))
-                .reduce(|(least, most), (a, b)| (least.min(a), most.max(b))),
-            _ => None,
-        };
         Ok(Self {
             values,
             present: (!all).then_some(present),

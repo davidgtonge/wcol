@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
-use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::lookup::{Lookup, LookupOf};
 use wcol_exec::tasks::scan::program::BitsOf;
 use wcol_predicate::Bits;
@@ -86,13 +86,10 @@ fn bits(rows: &[u8], of: BitsOf, nulls: Nulls) -> WcolResult<Option<Bits>> {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
         for column in view.columns {
-            for row in 0..view.row_count {
-                match column.entry(row)? {
-                    None => is_null = true,
-                    Some(Entry::Int(row)) => words.push(((row >> 32) as u32, row as u32)),
-                    Some(_) => return Err("the bits of a set that are no integers".into()),
-                }
-            }
+            column.each_int(view.row_count, None, |_, row| match row {
+                None => is_null = true,
+                Some(row) => words.push(((row >> 32) as u32, row as u32)),
+            })?;
         }
     }
     let bits = Bits::joined(of.least, of.span, words.into_iter());
@@ -109,13 +106,7 @@ fn integers_in(rows: &[u8], column: u32) -> WcolResult<Vec<i64>> {
         let view = batch.view_with(&mut storage);
         let found = (view.columns.iter()).find(|found| found.column() == column);
         let found = found.ok_or("a set's rows lack its column")?;
-        for row in 0..view.row_count {
-            match found.entry(row)? {
-                None => {}
-                Some(Entry::Int(value)) => integers.push(value),
-                Some(_) => return Err("an integer key whose rows hold another value".into()),
-            }
-        }
+        found.each_int(view.row_count, None, |_, value| integers.extend(value))?;
     }
     Ok(integers)
 }

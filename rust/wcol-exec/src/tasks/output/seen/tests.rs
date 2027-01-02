@@ -29,9 +29,7 @@ fn rows(seen: &Seen) -> Vec<Option<i64>> {
     let mut rows = Vec::new();
     seen.each_batch(|batch| {
         assert_eq!(batch.columns[0].column(), 7);
-        each_integer(batch.columns[0], batch.row_count, None, |_, row| {
-            rows.push(row)
-        })
+        batch.columns[0].each_int(batch.row_count, None, |_, row| rows.push(row))
     })
     .unwrap();
     rows

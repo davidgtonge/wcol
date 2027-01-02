@@ -1878,6 +1878,8 @@
 {"id":"E901","ordered":true,"rows":[[1,1,0,1,1,1],[2,1,0,1,1,1],[3,null,null,null,null,null],[4,1,0,1,1,1],[5,0,0,1,0,0],[6,1,0,1,1,1],[7,1,0,1,1,1],[8,1,0,1,1,1]]}
 {"id":"E902","ordered":true,"rows":[[2,46065,6,0],[3,8215,2,0],[4,4546,0,null],[9,1652,0,null],[13,1388,0,null],[14,724,0,null],[1,200,0,null],[123,181,0,null],[89,127,0,null],[12,74,0,null],[7,67,0,null],[197,65,0,null],[116,46,0,null],[67,39,0,null],[54,26,0,null],[95,22,0,null],[22,16,0,null],[112,16,0,null],[122,12,0,null],[110,11,0,null],[124,11,0,null],[76,10,0,null],[15,6,0,null],[72,6,0,null],[147,6,0,null],[17,2,0,null],[65,2,0,null],[73,2,0,null]]}
 {"id":"E903","ordered":true,"rows":[["a","apple",3],["c","apple",1]]}
+{"id":"E910","ordered":true,"rows":[[1,"apple","ap","pp","a","",""],[2,"Banana","Ba","an","B","",""],[3,null,null,null,null,null,null],[4,"cherry pie","ch","he","c","",""],[5,"","","","","",""],[6,"apple","ap","pp","a","",""],[7,"Äpfel","Äp","pf","Ä","",""],[8,"naïve café","na","aï","n","",""]]}
+{"id":"E911","ordered":true,"rows":[[1,"ple","ap"],[2,"ana","Ba"],[3,null,null],[4,"pie","ch"],[5,"",""],[6,"ple","ap"],[7,"fel","Äp"],[8,"afé","na"]]}
 {"id":"G900","ordered":true,"rows":[[0,3],[1,2],[null,3]]}
 {"id":"S900","ordered":true,"rows":[["first",19994],["longer",50],["other",3935],["repeat",39527],["shorter",31]]}
 {"id":"S901","ordered":true,"rows":[[2,"Banana","apple"],[6,"apple",""],[7,"Äpfel","apple"],[8,"naïve café","Äpfel"]]}

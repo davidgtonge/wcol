@@ -259,8 +259,8 @@ fn misstates_timestamps(created_by: &[u8]) -> bool {
 }
 
 impl Chunk {
-    /// The chunk of a column its file lacks, whose every row is NULL. It has no bytes, as no
-    /// chunk of a file's rows does: its footer is refused for one.
+    /// The chunk of a column its file lacks, whose every row is NULL or a constant that its table
+    /// has. It has no bytes, as no chunk of a file's rows does: its footer is refused for one.
     pub const ABSENT: Self = Self {
         start: FIRST_PAGE,
         len: 0,

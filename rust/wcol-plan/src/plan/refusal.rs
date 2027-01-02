@@ -41,6 +41,9 @@ pub enum Unread {
     /// An unsigned integer of its physical type's full width, whose statistics do not prove
     /// every value below the sign bit, from which WCOL's signed integers would read it wrong.
     Unsigned { bits: u8 },
+    /// Its value in a data file is in the file's partition alone, which does not say what it is: a
+    /// time without its zone, or a type that WCOL does not take from one.
+    Partition,
     /// Of a table in memory, of a type that WCOL has none for.
     #[cfg(feature = "native")]
     Held { ty: String },
@@ -62,6 +65,11 @@ impl core::fmt::Display for Refusal {
                     "column {name} is INT({bits}, unsigned), and its statistics do not prove \
                      every value below 2^{}",
                     bits - 1
+                ),
+                Unread::Partition => write!(
+                    f,
+                    "column {name} has a value that a data file leaves to its partition, where \
+                     WCOL cannot tell what it is, as of a time without its zone"
                 ),
                 #[cfg(feature = "native")]
                 Unread::Held { ty } => {

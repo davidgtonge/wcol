@@ -354,6 +354,7 @@ fn read_back_scans(
             row_groups: footer.row_groups.clone(),
             // The ids are of rows a scan kept, so of none deleted.
             deleted: Vec::new(),
+            constants: footer.constants.clone(),
             chunks: footer
                 .chunks
                 .iter()

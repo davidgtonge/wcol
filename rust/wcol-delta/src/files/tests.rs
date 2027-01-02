@@ -236,7 +236,7 @@ fn a_file_long_gone_is_not_judged_by_what_the_table_is_now() {
     let read = |commits| table.files(commits, &[], &mut { Room::WHOLE });
     assert_eq!(read(&commits).unwrap()[0].path, "new");
     let error = read(&commits[..1]).unwrap_err();
-    assert!(error.to_string().contains("commit 0, line 1: "), "{error}");
+    assert!(error.to_string().contains("version 0, line 1: "), "{error}");
 }
 
 /// Before any vector is read, a few bytes of which may stand for billions of rows.
@@ -256,7 +256,7 @@ fn deleted_rows_take_of_the_room_that_metadata_has() {
 #[test]
 fn a_damaged_action_says_where_it_is() {
     let error = read(&[&[add("a")], &[add("b"), json!({"add": {}})]], &[]).unwrap_err();
-    assert!(error.to_string().contains("commit 1, line 2: "), "{error}");
+    assert!(error.to_string().contains("version 1, line 2: "), "{error}");
     let commits = [Commit {
         version: 3,
         bytes: br#"{"add":{"path":"a","partitionVal"#,

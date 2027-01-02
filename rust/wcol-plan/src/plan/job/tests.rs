@@ -73,7 +73,8 @@ fn parquet_request_binds_the_output_alias() {
     let err = bind_partition_columns(by, &["UserID".into()]).unwrap_err();
     assert_eq!(err.class(), ErrorClass::BadInput);
     assert!(err.as_str().contains("not an output column"), "{err}");
-    assert_eq!(job.idempotency_key(), Some("client-token"));
+    let key = parse_job(hits()).unwrap().idempotency_key;
+    assert_eq!(key.as_deref(), Some("client-token"));
 }
 
 #[test]
@@ -225,7 +226,6 @@ fn create_model_is_a_sinkless_job_request() {
         options,
         source,
         query_sql,
-        ..
     } = parse_job_request(body).unwrap()
     else {
         panic!("expected create model request");

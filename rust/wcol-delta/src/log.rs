@@ -1,6 +1,7 @@
 //! The log: which of its files make a version, and the actions in them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use serde_json::Value as Json;
 use wcol_iceberg::{json_bytes, Room};
@@ -13,11 +14,53 @@ pub const LOG: &str = "_delta_log";
 /// The digits of a version in the name of a file of the log.
 const DIGITS: usize = 20;
 
-/// A commit of the log, read.
+/// The digits of a part of a checkpoint, and of how many it has, in such a name.
+const PART_DIGITS: usize = 10;
+
+/// A commit of the log, read. A checkpoint is one too, the first: its actions, as a commit has
+/// them, make its version from nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct Commit<'a> {
     pub version: u64,
     pub bytes: &'a [u8],
+}
+
+/// The files of a log that make a version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Log {
+    /// The newest version saved whole that is not after it, if any is.
+    pub checkpoint: Option<Checkpoint>,
+    /// The commits since, up to its own: all of them where there is no checkpoint.
+    pub commits: Range<u64>,
+}
+
+impl Log {
+    pub fn version(&self) -> u64 {
+        self.commits.end - 1
+    }
+}
+
+/// A version saved whole, in one file or in parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Checkpoint {
+    pub version: u64,
+    parts: Option<u64>,
+}
+
+impl Checkpoint {
+    /// The names of its files in the log, in order.
+    pub fn names(&self) -> Vec<String> {
+        let Self { version, parts } = *self;
+        let Some(parts) = parts else {
+            return vec![format!("{version:0DIGITS$}.checkpoint.parquet")];
+        };
+        let name = |part| {
+            format!(
+                "{version:0DIGITS$}.checkpoint.{part:0PART_DIGITS$}.{parts:0PART_DIGITS$}.parquet"
+            )
+        };
+        (1..=parts).map(name).collect()
+    }
 }
 
 /// The name, in the log, of the commit that made `version`.
@@ -25,65 +68,116 @@ pub fn commit_name(version: u64) -> String {
     format!("{version:0DIGITS$}.json")
 }
 
-/// The commits that make `version`, or the newest one, in order: `names` are those of all that the
-/// log's folder holds.
-pub fn commits<'a>(
+/// What makes `version`, or the newest one: `names` are those of all that the log's folder holds.
+pub fn log<'a>(
     names: impl IntoIterator<Item = &'a str>,
     version: Option<u64>,
-) -> Result<Vec<u64>, Error> {
-    let (mut commits, mut checkpoints) = (BTreeSet::new(), BTreeSet::new());
+) -> Result<Log, Error> {
+    let mut commits = BTreeSet::new();
+    // The parts there are of each.
+    let mut checkpoints: BTreeMap<Checkpoint, BTreeSet<u64>> = BTreeMap::new();
+    let mut not_read = BTreeSet::new();
     for name in names {
         match Kind::of(name) {
             Some((version, Kind::Commit)) => commits.insert(version),
-            Some((version, Kind::Checkpoint)) => checkpoints.insert(version),
+            Some((version, Kind::Checkpoint { part, parts })) => {
+                let checkpoint = Checkpoint { version, parts };
+                checkpoints.entry(checkpoint).or_default().insert(part)
+            }
+            Some((version, Kind::OtherCheckpoint)) => not_read.insert(version),
             None => continue,
         };
     }
-    let newest = commits.last().max(checkpoints.last()).copied();
-    let newest = newest.ok_or_else(|| malformed("its log has no commit"))?;
+    let saved = checkpoints.keys().map(|checkpoint| checkpoint.version);
+    let all = commits.iter().chain(&not_read).copied().chain(saved);
+    let newest = all
+        .max()
+        .ok_or_else(|| malformed("its log has no commit"))?;
     let asked = version.unwrap_or(newest);
     if asked > newest {
         return Err(Error::NoVersion { asked, newest });
     }
+    let of_it = checkpoints.iter().filter(|(of, _)| of.version <= asked);
+    let is_whole = |(of, there): &(&Checkpoint, &BTreeSet<u64>)| {
+        of.parts.is_none_or(|parts| there.len() as u64 == parts)
+    };
+    let checkpoint = of_it.clone().rfind(is_whole).map(|(of, _)| *of);
+    let first = checkpoint.map_or(0, |checkpoint| checkpoint.version + 1);
+    let log = Log {
+        checkpoint,
+        commits: first..asked + 1,
+    };
     // Counted against the commits there are, as a version may be any number.
-    let read: Vec<u64> = commits.range(..=asked).copied().collect();
-    let missing = (0..).zip(&read).find(|(at, version)| at != *version);
-    let missing = missing.map_or(read.len() as u64, |(at, _)| at);
+    let read = commits.range(log.commits.clone()).zip(first..);
+    let missing = first + read.take_while(|(version, at)| *version == at).count() as u64;
     if missing > asked {
-        return Ok(read);
+        return Ok(log);
     }
-    Err(match checkpoints.range(missing..=asked).next_back() {
-        Some(checkpoint) => unsupported(format!(
-            "its log no longer has commit {missing}, so version {asked} needs the checkpoint of \
-             version {checkpoint}, and WCOL does not read checkpoints yet"
-        )),
-        None => malformed(format!("its log lacks commit {missing}")),
-    })
+    if let Some(needed) = not_read.range(missing..=asked).next_back() {
+        return Err(unsupported(format!(
+            "its log does not have commit {missing}, so version {asked} needs the checkpoint of \
+             version {needed}, which is of the kind named by a UUID (V2), and WCOL does not read \
+             those yet"
+        )));
+    }
+    Err(malformed(match of_it.map(|(of, _)| of.version).max() {
+        Some(cut) if cut >= missing => {
+            format!("its log lacks commit {missing}, and parts of the checkpoint of version {cut}")
+        }
+        _ => format!("its log lacks commit {missing}"),
+    }))
 }
 
 /// What a file of the log that names a version is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Commit,
-    /// A version saved whole, or a part of one: of any of the three ways to name it.
-    Checkpoint,
+    /// A version saved whole, or `part`, from 1, of its `parts`.
+    Checkpoint {
+        part: u64,
+        parts: Option<u64>,
+    },
+    /// A version saved whole as the feature `v2Checkpoint` has it.
+    OtherCheckpoint,
 }
 
 impl Kind {
     /// The version `name` is of, and what it is: none of a checksum, of commits compacted into one
     /// beside them, or of any other file, which no version needs.
     fn of(name: &str) -> Option<(u64, Self)> {
-        let (digits, rest) = name.split_at_checked(DIGITS)?;
-        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
+        let (version, rest) = number(name, DIGITS)?;
+        // A version is a signed 64-bit number.
+        i64::try_from(version).ok()?;
         let kind = match rest {
             ".json" => Self::Commit,
-            _ if rest.starts_with(".checkpoint.") => Self::Checkpoint,
-            _ => return None,
+            ".checkpoint.parquet" => Self::Checkpoint {
+                part: 1,
+                parts: None,
+            },
+            _ => match part(rest.strip_prefix(".checkpoint.")?) {
+                Some((part, parts)) => Self::Checkpoint {
+                    part,
+                    parts: Some(parts),
+                },
+                None => Self::OtherCheckpoint,
+            },
         };
-        Some((digits.parse().ok()?, kind))
+        Some((version, kind))
     }
+}
+
+/// Which part, of how many, `rest` of a checkpoint's name says it is, if it is one.
+fn part(rest: &str) -> Option<(u64, u64)> {
+    let (part, rest) = number(rest, PART_DIGITS)?;
+    let (parts, rest) = number(rest.strip_prefix('.')?, PART_DIGITS)?;
+    (rest == ".parquet" && (1..=parts).contains(&part)).then_some((part, parts))
+}
+
+/// The number that the first `digits` of `text` are, and what is after it.
+fn number(text: &str, digits: usize) -> Option<(u64, &str)> {
+    let (number, rest) = text.split_at_checked(digits)?;
+    let all_digits = number.bytes().all(|byte| byte.is_ascii_digit());
+    all_digits.then(|| Some((number.parse().ok()?, rest)))?
 }
 
 /// A line of a commit: one action.
@@ -157,7 +251,7 @@ impl Line<'_> {
     /// `error`, found in this line.
     pub fn of(&self, error: Error) -> Error {
         error.within(format_args!(
-            "commit {}, line {}",
+            "the actions of version {}, line {}",
             self.version, self.number
         ))
     }
@@ -165,13 +259,16 @@ impl Line<'_> {
 
 /// What `bytes` more leave of `room`.
 pub(crate) fn take(room: Room, bytes: u64) -> Result<Room, Error> {
-    room.less(bytes).map_err(|_| {
-        let most = Room::MAX_BYTES >> 20;
-        unsupported(format!(
-            "its log takes more than {most} MiB of memory to read; compacting its files makes it \
-             smaller"
-        ))
-    })
+    room.less(bytes).map_err(|_| too_large())
+}
+
+/// Of a log that takes more than a [`Room`] has.
+pub fn too_large() -> Error {
+    let most = Room::MAX_BYTES >> 20;
+    unsupported(format!(
+        "its log takes more than {most} MiB of memory to read; compacting its files makes it \
+         smaller"
+    ))
 }
 
 /// The text `json` holds as `field`.

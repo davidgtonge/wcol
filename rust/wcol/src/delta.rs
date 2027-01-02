@@ -43,12 +43,12 @@ impl DeltaFolder {
     }
 
     /// `files`, its data files, each as the table has it. Without any, one without rows: a table of
-    /// a job has a file, and this one's last commit is a file that is there.
+    /// a job has a file, and this one's log has one.
     pub fn data_files(&self, files: Vec<OpenFile>) -> WcolResult<Vec<OpenFile>> {
         if files.is_empty() {
             let none = TableFile::Parquet(Arc::new(self.table.without_rows()));
             return Ok(vec![OpenFile::unread(
-                self.folder.join(self.table.commit()),
+                self.folder.join(self.table.log_file()),
                 none,
             )?]);
         }

@@ -1,11 +1,12 @@
 //! A Delta Lake table's metadata, without I/O. A table is a folder with a log, `_delta_log`, of
-//! numbered commits, each a file of actions as JSON. The host lists the log, [`commits`] says which
-//! of them make a version, and once they are read [`Table::read`] gives the table's columns and
-//! [`Table::files`] the files that hold its rows, with the rows deleted from each.
+//! numbered commits, each a file of actions as JSON. The host lists the log, [`log`](log()) says
+//! which of its files make a version, and once they are read [`Table::read`] gives the table's
+//! columns and [`Table::files`] the files that hold its rows, with the rows deleted from each.
 //!
-//! The log is read from its first commit. Writers also save a version whole, as a checkpoint, and may
-//! then delete the commits before it: a version that needs one is refused, as checkpoints are not
-//! read yet.
+//! Writers also save a version whole, as a checkpoint, and may then delete the commits before it. So
+//! a version is read from the newest checkpoint that is all there, and the commits since. That is a
+//! Parquet file, which this crate does not read: whoever does gives its actions as a commit's. The
+//! checkpoints of the feature `v2Checkpoint`, named by a UUID, are refused.
 //!
 //! What this crate does not know it refuses: a file or a delete it passed over would be a wrong
 //! answer.
@@ -25,7 +26,7 @@ mod value;
 mod vector;
 
 pub use files::DataFile;
-pub use log::{commit_name, commits, Commit, LOG};
+pub use log::{commit_name, log, too_large, Checkpoint, Commit, Log, LOG};
 pub use table::{FoundBy, Table};
 pub use vector::{DeletionVector, Stored};
 

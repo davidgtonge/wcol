@@ -73,7 +73,7 @@ fn a_hosts_own_files_have_no_location() {
         panic!("a job of JSON");
     };
     sources[0].location = TableLocation::Host { files: 2 };
-    let unsaid = job_sources_json(&job.request).unwrap_err();
+    let unsaid = job_sources_json(&job).unwrap_err();
     assert_eq!(unsaid.class(), ErrorClass::Bug);
     let why = "table t is of the host's own files, which have no location";
     assert_eq!(unsaid.as_str(), why);

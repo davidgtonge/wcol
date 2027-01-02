@@ -12,10 +12,13 @@
 )]
 #![expect(unsafe_code, reason = "the exports read what the host's pointers name")]
 
+use crate::plan::iceberg_append::append_wire;
+use crate::plan::iceberg_table::read_table_wire;
+use crate::plan::job_plan::{concat_program_wire, job_sources, job_sources_json, plan_job_wire};
 use crate::plan::refusal::bad_input;
 use std::cell::RefCell;
 
-use wcol_data::error::WcolError;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::ffi::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
 
 thread_local! {
@@ -28,17 +31,12 @@ thread_local! {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
-    let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
-        return fail(bad_input("empty job body"));
-    };
-    let Ok(body) = std::str::from_utf8(request) else {
-        return fail(bad_input("job body is not UTF-8"));
-    };
-    let sources = crate::plan::job_plan::job_sources(body)
-        .and_then(|(job, _)| crate::plan::job_plan::job_sources_json(&job.request));
-    match sources {
-        Ok(sources) => set_plan_output(sources.into_bytes()),
-        Err(err) => fail(err.context("job")),
+    unsafe {
+        answer(ptr, len, "job", |body| {
+            let body = str::from_utf8(body).map_err(|_| bad_input("the body is not UTF-8"))?;
+            let (job, _) = job_sources(body)?;
+            job_sources_json(&job).map(String::into_bytes)
+        })
     }
 }
 
@@ -48,14 +46,9 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
 /// [`wcol_plan_output_ptr`].
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iceberg_table(ptr: *const u8, len: u32) -> u32 {
+    let read = |request: &[u8]| read_table_wire(request).map(String::into_bytes);
     // SAFETY: the host's request, lent for the call.
-    let Some(input @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
-        return fail("empty table metadata request");
-    };
-    match crate::plan::iceberg_table::read_table_wire(input) {
-        Ok(read) => set_plan_output(read.into_bytes()),
-        Err(err) => fail(err.context("iceberg table")),
-    }
+    unsafe { answer(ptr, len, "iceberg table", read) }
 }
 
 /// One step of an append to an Iceberg table (`iceberg_append`): a `u32` count of byte strings,
@@ -64,26 +57,14 @@ pub unsafe extern "C" fn wcol_iceberg_table(ptr: *const u8, len: u32) -> u32 {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_iceberg_append(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
-    let Some(input @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
-        return fail("empty table append request");
-    };
-    match crate::plan::iceberg_append::append_wire(input) {
-        Ok(out) => set_plan_output(out),
-        Err(err) => fail(err.context("iceberg append")),
-    }
+    unsafe { answer(ptr, len, "iceberg append", append_wire) }
 }
 
 /// Build a page-compact concat program from shard footers (preserve row groups).
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
-    let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
-        return fail("empty concat program request");
-    };
-    match crate::plan::job_plan::concat_program_wire(request) {
-        Ok(out) => set_plan_output(out),
-        Err(err) => fail(err.context("concat program")),
-    }
+    unsafe { answer(ptr, len, "concat program", concat_program_wire) }
 }
 
 /// Plan a job's next graph, after the steps run so far (see
@@ -91,12 +72,26 @@ pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_plan_job(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
-    let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
-        return fail("empty job plan request");
-    };
-    match crate::plan::job_plan::plan_job_wire(request) {
+    unsafe { answer(ptr, len, "plan job", plan_job_wire) }
+}
+
+/// The length of what `make` makes of the host's request, which is then the output; or 0, its
+/// failure told after `what`. No `make` takes an empty request.
+///
+/// # Safety
+///
+/// As [`bytes_at`].
+unsafe fn answer(
+    ptr: *const u8,
+    len: u32,
+    what: &str,
+    make: impl FnOnce(&[u8]) -> WcolResult<Vec<u8>>,
+) -> u32 {
+    // SAFETY: the caller's promise.
+    let request = unsafe { bytes_at(ptr, len) }.unwrap_or_default();
+    match make(request) {
         Ok(out) => set_plan_output(out),
-        Err(err) => fail(err.context("plan job")),
+        Err(err) => fail(err.context(what)),
     }
 }
 

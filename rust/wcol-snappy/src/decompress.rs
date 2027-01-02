@@ -108,8 +108,9 @@ impl Length {
 
 impl Decoder {
     /// Decompress the block's next piece into `out`: the same buffer each time, of the block's
-    /// uncompressed length, holding what earlier pieces wrote. Until the block ends, what is past that
-    /// may be anything.
+    /// uncompressed length, holding what earlier pieces wrote. Until the block ends, what is past
+    /// that may be anything. Whatever the input holds, this panics only if `out` has another length
+    /// than before, or if it is called again after an error.
     pub fn feed(&mut self, mut input: &[u8], out: &mut [u8]) -> Result<(), DecompressError> {
         loop {
             self.stage = match &mut self.stage {

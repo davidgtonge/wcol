@@ -26,8 +26,8 @@ belongs here, and
 [docs/native-host.md](https://github.com/davidgtonge/wcol/blob/main/docs/native-host.md) has the
 design.
 
-It is built on `wcol-exec`, `wcol-data` and the graph's types in `wcol-plan`. `wcol`, `wcol-server`,
-`wcol-reducer-server`, `wcol-nodejs` and `wcol-python` use it.
+It is built on `wcol-exec`, `wcol-data` and the graph's types in `wcol-plan`. `wcol`, `wcol-tables`,
+`wcol-server`, `wcol-reducer-server`, `wcol-nodejs` and `wcol-python` use it.
 
 ## Tests
 

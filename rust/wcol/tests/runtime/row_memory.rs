@@ -23,7 +23,7 @@ use wcol::query::{Limits, Query, Table, Tables};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_host::run_native::{check_budget, Executor, NativeError, Order, Source, Threads};
 use wcol_parquet::Plan;
-use wcol_plan::plan::job::PlannerHints;
+use wcol_plan::plan::job::{PlannerHints, TableLocation};
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 use wcol_plan::plan::TableFile;
 
@@ -643,7 +643,7 @@ fn many_tiny_files_are_read_in_little_memory() {
     let ran = |files: usize| {
         let table = NativeTable {
             name: "tiny",
-            files,
+            location: TableLocation::Host { files },
             types: Vec::new(),
         };
         let request = PlanRequest {

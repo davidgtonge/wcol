@@ -1,7 +1,6 @@
 //! An answer's columns as `nodejs/index.js` reads them. What a column's values are there follows
 //! from its type ([`ResultType`]) and the form asked for, and never from the values.
 
-use serde::Deserialize;
 use serde_json::json;
 use wcol::query::Column;
 use wcol_data::catalog::TimeUnit;
@@ -13,9 +12,8 @@ use wcol_plan::plan::ResultType;
 
 use crate::napi::Js;
 
-/// The form of an answer in JavaScript.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+/// The form of a batch's values in JavaScript.
+#[derive(Clone, Copy)]
 pub enum Form {
     /// Objects, where a type that JavaScript has no value for is text.
     Rows,

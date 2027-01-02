@@ -20,8 +20,8 @@ DataFusion.
 
 Calls block, as WCOL's I/O threads each wait for one read.
 
-It is built on `wcol-data`, for its errors. `wcol`, `wcol-lake`, `wcol-athena` and `wcol-server` use
-it.
+It is built on `wcol-data`, for its errors. `wcol`, `wcol-lake`, `wcol-athena`, `wcol-tables`
+and `wcol-server` use it.
 
 ## Tests
 

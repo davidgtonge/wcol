@@ -236,3 +236,39 @@ fn an_exists_beside_a_join_may_find_more_keys_than_a_list_has() {
         assert_eq!(found("NOT", some), count(&format!("WHERE NOT {test}")));
     }
 }
+
+/// What reads ahead begins with each graph, a step's and the last, and ends before the next begins.
+#[test]
+fn each_graph_is_read_ahead_of_while_it_runs() {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wcol::native_job::Ahead;
+
+    /// Whoever reads ahead holds the first, and the second counts who did.
+    #[derive(Default)]
+    struct Reads(Arc<()>, AtomicUsize);
+    impl Ahead for Reads {
+        fn begin(&self, _: &ExecutionPlan) -> Box<dyn Any> {
+            assert_eq!(Arc::strong_count(&self.0), 1, "the graph before this one");
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Box::new(Arc::clone(&self.0))
+        }
+    }
+
+    let file = fixture();
+    let sql = "SELECT COUNT(*) FROM t WHERE d > (SELECT AVG(d) FROM t WHERE p > 0)";
+    let request = request(&json_body(sql, ""), &[&file], 3, BATCH_ROWS).unwrap();
+    let job = plan_next(&request, &[]).unwrap();
+    for executor in executors() {
+        let reads = Reads::default();
+        let sources = [Source::Memory(&file)];
+        let on = Runner {
+            ahead: Some(&reads),
+            ..Runner::new(&sources, executor)
+        };
+        let graphs = run_job(&on, &request, &job).unwrap().graphs.len();
+        assert!(graphs > 1, "{executor:?}: a subquery is a graph");
+        assert_eq!(reads.1.into_inner(), graphs, "{executor:?}");
+        assert_eq!(Arc::strong_count(&reads.0), 1, "{executor:?}");
+    }
+}

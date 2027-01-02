@@ -70,7 +70,7 @@ use wcol_host::alloc_track;
 use wcol_host::file_at::temp_file_in;
 use wcol_host::usable_memory::{budget_of, usable_memory};
 use wcol_lake::catalog::{self, Catalog, Glue, Rest};
-use wcol_lake::{Lake, KEPT_BYTES};
+use wcol_lake::Lake;
 use wcol_plan::plan::job::{Dialect, IcebergName, Sql};
 use wcol_remote::config::Config;
 use wcol_remote::s3::S3;
@@ -78,12 +78,13 @@ use wcol_remote::service::Services;
 use wcol_request::room::LARGEST;
 use wcol_request::stop::{Stop, Watch};
 use wcol_server::callers::Callers;
-use wcol_server::engine::{Engine, Limits};
-use wcol_server::footers::FOOTER_BYTES;
 use wcol_server::open_files;
-use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
+use wcol_server::query::{Limits, Opened};
 use wcol_server::server::{Mode, Server, Settings, Tables};
-use wcol_server::tables::Table;
+use wcol_tables::engine::Engine;
+use wcol_tables::lake::{self, KEPT_BYTES};
+use wcol_tables::remote::{CacheFile, Remote, STORE_REQUESTS};
+use wcol_tables::tables::Table;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -210,7 +211,7 @@ impl Run {
                 of: Of::Tables(tables),
                 ..
             } if !any_iceberg(tables) => 0,
-            Self::One { .. } | Self::Serve { .. } => KEPT_BYTES + FOOTER_BYTES,
+            Self::One { .. } | Self::Serve { .. } => KEPT_BYTES,
         }
     }
 
@@ -383,7 +384,8 @@ fn one(
             .map(|table| engine.locate(table, None, until))
             .collect::<Result<Vec<_>, _>>()?;
         let opened = started.elapsed();
-        let answer = (engine.plan(&tables, sql, limits, until))?.run(limits.workers)??;
+        let query = Opened::new(engine, &tables, sql, limits, until)?;
+        let answer = query.plan()?.run(limits.workers, until)??;
         Ok((opened, answer))
     });
     let (opened, answer) = answered.map_err(|why| why.to_string())?;
@@ -596,7 +598,7 @@ fn engine_of(lake: Option<Lake>, cache: &Cache) -> Result<Engine, String> {
     }
     let file = temp_file_in(&cache.dir).map_err(|err| failed(&err))?;
     let blocks = Blocks::new(CacheFile(file), cache.bytes).map_err(|why| why.to_string())?;
-    let remote = Some(Remote::new(lake, blocks));
+    let remote = Some(Remote::new(lake.map(lake::Lake::new), blocks));
     Ok(Engine { remote })
 }
 
@@ -670,10 +672,9 @@ mod tests {
         assert_eq!(part(&one, machine), (15 * GIB, u64::MAX));
         // Four answers of 64 MiB, as many again for Athena's clients, and what a lake has kept.
         let beside = |bytes: u64| (budget_of(16 * GIB - bytes, AT_ONCE), 64 * MIB);
-        let kept = KEPT_BYTES + FOOTER_BYTES;
         assert_eq!(part(&files, machine), beside(256 * MIB));
-        assert_eq!(part(&lake, machine), beside(256 * MIB + kept));
-        assert_eq!(part(&athena, machine), beside(512 * MIB + kept));
+        assert_eq!(part(&lake, machine), beside(256 * MIB + KEPT_BYTES));
+        assert_eq!(part(&athena, machine), beside(512 * MIB + KEPT_BYTES));
 
         // Less than is kept leaves none.
         assert_eq!(part(&athena, Memory::Machine(MIB)).0, 0);

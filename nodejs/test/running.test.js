@@ -220,6 +220,17 @@ test('reads made at once take turns, and lose no row', async () => {
   assert.ok(reads[9].done);
 });
 
+test('rows that were read are let go as soon as the next is asked for', async () => {
+  const rows = query({ t: TINY }, 'SELECT id FROM t')[Symbol.asyncIterator]();
+  const first = new WeakRef((await rows.next()).value);
+  for (let n = 1; n < 8; n++) await rows.next();
+  const ninth = rows.next();
+  await collect();
+  assert.equal(first.deref(), undefined);
+  assert.ok((await ninth).done);
+  assert.ok((await rows.next()).done);
+});
+
 test('a program at rest holds no memory of the queries it ran', async () => {
   const sql = 'SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL ORDER BY n DESC LIMIT 5000';
   const after = [];

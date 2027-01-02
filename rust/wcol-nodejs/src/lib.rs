@@ -5,6 +5,7 @@
 //! - [`run`]: a query on a thread of its own, from its request to its last event.
 //! - [`params`]: the values of its parameters, from JavaScript.
 //! - [`values`]: an answer's columns as the JavaScript side reads them.
+//! - [`arrow`]: an answer as the bytes of an Arrow IPC stream.
 //! - [`gate`]: how far a query runs ahead of its reader, and its end when nobody reads on.
 //! - [`napi`]: Node-API, with every `unsafe` of the crate.
 
@@ -13,6 +14,7 @@
 #![deny(unsafe_code)]
 #![warn(clippy::unwrap_used)]
 
+mod arrow;
 mod gate;
 mod napi;
 mod params;

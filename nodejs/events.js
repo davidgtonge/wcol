@@ -35,9 +35,9 @@ const into = (inbox) => (/** @type {Event} */ ...event) => {
 
 /**
  * Wait until what `listen` is given is called. The process stays up while this waits, and an
- * abort ends the wait at once.
+ * abort ends the wait at once, calling what `listen` gave, if anything, to forget it.
  * @param {AbortSignal | undefined} signal
- * @param {(wake: () => void) => void} listen
+ * @param {(wake: () => void) => (() => void) | undefined} listen
  * @returns {Promise<void>}
  */
 const wait = (signal, listen) =>
@@ -48,9 +48,12 @@ const wait = (signal, listen) =>
       signal?.removeEventListener('abort', aborted);
       how();
     };
-    const aborted = () => settle(() => reject(signal?.reason));
+    const aborted = () => {
+      forget?.();
+      settle(() => reject(signal?.reason));
+    };
     signal?.addEventListener('abort', aborted);
-    listen(() => settle(resolve));
+    const forget = listen(() => settle(resolve));
   });
 
 /**
@@ -63,20 +66,78 @@ const turn = async (/** @type {AbortSignal | undefined} */ signal) => {
   signal?.throwIfAborted();
 };
 
-/** Tables, and the queries that read them, one at a time. */
+/**
+ * Places for so many queries at once, given in order. Apart from the connection, as the add-on holds
+ * what gives a query's place back until its thread has ended: the files of a forgotten query would
+ * stay open until then, and on to the next garbage collection.
+ */
+class Places {
+  #most;
+  /** How many are taken. */
+  #taken = 0;
+  /**
+   * What wakes each query that waits for one, in order.
+   * @type {Set<() => void>}
+   */
+  #waiting = new Set();
+  /** Called once none is taken: `empty` waits for it. */
+  #idle = () => {};
+
+  constructor(/** @type {number} */ most) {
+    this.#most = most;
+  }
+
+  /**
+   * Take one, after those who wait for one.
+   * @param {AbortSignal | undefined} signal
+   */
+  async take(signal) {
+    if (this.#taken < this.#most) {
+      this.#taken++;
+      return;
+    }
+    await wait(signal, (wake) => {
+      this.#waiting.add(wake);
+      return () => this.#waiting.delete(wake);
+    });
+  }
+
+  /** Give one back, to the first who waits. */
+  leave() {
+    const [next] = this.#waiting;
+    if (next) {
+      this.#waiting.delete(next);
+      next();
+      return;
+    }
+    this.#taken--;
+    if (this.#taken === 0) this.#idle();
+  }
+
+  /** Wait until none is taken. */
+  empty() {
+    return wait(undefined, (wake) => {
+      if (this.#taken === 0) wake();
+      else this.#idle = wake;
+    });
+  }
+}
+
+/** Tables, and the queries that read them, so many at a time. */
 export class Connection {
   #native;
-  /** Settles once every query so far has ended. */
-  #ended = Promise.resolve();
+  #places;
   /** @type {Promise<void> | undefined} */
   #closed;
 
   /**
    * @param {unknown[]} tables each a `Named` of `rust/wcol/src/package.rs`
    * @param {boolean} remote whether their files may be in S3 and at URLs
+   * @param {number} places the most queries that run at once
    */
-  constructor(tables, remote) {
+  constructor(tables, remote, places) {
     this.#native = addon.connect(JSON.stringify(tables), JSON.stringify(remote));
+    this.#places = new Places(places);
   }
 
   /**
@@ -90,19 +151,15 @@ export class Connection {
   async *events(request, signal) {
     signal?.throwIfAborted();
     if (this.#closed) throw new WcolError('WCOL_CLOSED', 'The connection is closed.');
-    const before = this.#ended;
+    const places = this.#places;
     /** @type {Inbox} */
-    const inbox = { events: [], end: () => {} };
-    this.#ended = new Promise((resolve) => {
-      inbox.end = resolve;
-    });
+    const inbox = { events: [], end: () => places.leave() };
+    await places.take(signal);
     let query;
     try {
-      await wait(signal, (go) => before.then(go));
       query = addon.start(this.#native, JSON.stringify(request), into(inbox));
     } catch (cause) {
-      // It never ran, so the next one waits for those before it.
-      void before.then(inbox.end);
+      places.leave();
       throw cause;
     }
     let batches = 0;
@@ -145,8 +202,7 @@ export class Connection {
 
   /** Take no more queries, and close the files once those that were read so far have ended. */
   close() {
-    const ended = this.#ended;
-    this.#closed ??= wait(undefined, (go) => ended.then(go)).then(() => addon.close(this.#native));
+    this.#closed ??= this.#places.empty().then(() => addon.close(this.#native));
     return this.#closed;
   }
 }

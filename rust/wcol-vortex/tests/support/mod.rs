@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{FloatValues, IntValues, WcolColumn};
-use wcol_vortex::{open, Action, Batch, Config, Event, Footer, Opening, Scanner};
+use wcol_predicate::Predicate;
+use wcol_vortex::{open, Action, Batch, Config, Counters, Event, Filter, Footer, Opening, Scanner};
 
 /// A deterministic random source.
 pub struct Rng(pub u64);
@@ -102,6 +103,7 @@ pub struct Run {
     pub rows: Vec<Range<u64>>,
     /// Completes the reads in flight in an order of this seed's.
     pub seed: u64,
+    pub filter: Filter,
 }
 
 impl Default for Run {
@@ -112,6 +114,7 @@ impl Default for Run {
             text_bytes: 256 << 20,
             rows: Vec::new(),
             seed: 1,
+            filter: Filter::default(),
         }
     }
 }
@@ -163,6 +166,18 @@ pub fn batches(
     run: &Run,
     mut each: impl FnMut(&Batch<'_>),
 ) -> WcolResult<usize> {
+    filtered(file, columns, run, |_| None, |batch| each(batch)).map(|(reads, _)| reads)
+}
+
+/// The same, where `bound` may give the scanner a bound after each batch. Returns what the scan
+/// counted too.
+pub fn filtered(
+    file: &[u8],
+    columns: &[usize],
+    run: &Run,
+    mut bound: impl FnMut(&Batch<'_>) -> Option<Predicate>,
+    mut each: impl FnMut(&Batch<'_>),
+) -> WcolResult<(usize, Counters)> {
     let footer = footer(file, 1 << 16)?.only(columns);
     let whole = std::iter::once(0..footer.rows);
     let mut rows = whole
@@ -175,6 +190,7 @@ pub fn batches(
             memory_bytes: run.memory_bytes,
             text_bytes: run.text_bytes,
         },
+        &run.filter,
     )?;
     let mut rng = Rng(run.seed);
     // The reads asked for and not answered: their operation, place and length.
@@ -201,14 +217,17 @@ pub fn batches(
             Action::Batch(batch) => {
                 assert!((1..=run.batch_rows).contains(&batch.rows));
                 each(&batch);
+                let bound = bound(&batch);
+                bound.into_iter().for_each(|bound| scanner.bound(bound));
                 event = Event::Poll;
             }
+            Action::Passed => event = Event::Poll,
             Action::Done => match rows.next() {
                 Some(rows) => {
                     scanner.start(rows)?;
                     event = Event::Poll;
                 }
-                None => return Ok(asked),
+                None => return Ok((asked, scanner.counters())),
             },
         }
     }

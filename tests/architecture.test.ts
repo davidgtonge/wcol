@@ -26,7 +26,7 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-aggregate": ["wcol-data"],
   "wcol-predicate": ["wcol-data"],
   "wcol-parquet": ["wcol-data", "wcol-predicate", "wcol-snappy"],
-  "wcol-vortex": ["wcol-data"],
+  "wcol-vortex": ["wcol-data", "wcol-predicate"],
   "wcol-exec": ["wcol-aggregate", "wcol-data", "wcol-parquet", "wcol-predicate", "wcol-vortex"],
   "wcol-plan": ["wcol-aggregate", "wcol-data", "wcol-delta", "wcol-exec", "wcol-iceberg", "wcol-parquet", "wcol-predicate", "wcol-vortex"],
   "wcol-host": ["wcol-data", "wcol-exec", "wcol-plan"],

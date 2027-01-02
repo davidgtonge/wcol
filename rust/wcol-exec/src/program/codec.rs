@@ -13,7 +13,7 @@ use super::types::{
     AggExpr, AggKind, Frame, KeyOrder, Pick, Rank, SortKey, SortTarget, Window, WindowAggregate,
     WindowFunction,
 };
-use wcol_aggregate::CountBound;
+use wcol_aggregate::Bound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_predicate::{Bits, CmpOp, Literal, Predicate};
 
@@ -531,30 +531,30 @@ pub fn decode_aggregates(cur: &mut Cursor<'_>) -> Result<Vec<AggExpr>, Malformed
     Ok(aggregates)
 }
 
-/// A HAVING's count bound, or none: a reducer's and a merging finaliser's.
-pub fn encode_count_bound(out: &mut Vec<u8>, having: Option<CountBound>) {
+/// A HAVING's bound, or none: a reducer's and a merging finaliser's.
+pub fn encode_bound(out: &mut Vec<u8>, having: Option<Bound>) {
     match having {
         None => out.push(0),
-        Some(CountBound {
+        Some(Bound {
             aggregate,
             min,
             max,
         }) => {
             out.push(1);
             push_u32(out, aggregate as u32);
-            push_u64(out, min);
-            push_u64(out, max);
+            out.extend_from_slice(&min.to_le_bytes());
+            out.extend_from_slice(&max.to_le_bytes());
         }
     }
 }
 
-/// The count bound [`encode_count_bound`] wrote.
-pub fn decode_count_bound(cur: &mut Cursor<'_>) -> Result<Option<CountBound>, Malformed> {
-    cur.option("count bound", |cur| {
-        Ok(CountBound {
+/// The bound [`encode_bound`] wrote.
+pub fn decode_bound(cur: &mut Cursor<'_>) -> Result<Option<Bound>, Malformed> {
+    cur.option("bound", |cur| {
+        Ok(Bound {
             aggregate: cur.u32()? as usize,
-            min: cur.u64()?,
-            max: cur.u64()?,
+            min: cur.i128()?,
+            max: cur.i128()?,
         })
     })
 }

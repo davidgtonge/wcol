@@ -75,7 +75,7 @@ use memory::InUse;
 pub(crate) use pairs::{
     fold_pairs, fold_room, fold_widen, group_pairs, store_as, FoldError, MOST_PAIRS,
 };
-pub(crate) use resize::{grow, largest_buffer, retain_counts, retain_ids, shrink_groups, widen};
+pub(crate) use resize::{grow, largest_buffer, retain_ids, retain_within, shrink_groups, widen};
 
 pub(crate) struct GroupTable {
     len: usize,
@@ -201,6 +201,12 @@ impl GroupTable {
     /// id order.
     pub(crate) fn each_count(&self, word: usize, f: impl FnMut(usize, u64)) {
         self.states.each_count(word, self.len, f);
+    }
+
+    /// Each group's integer in the state whose words start at `word` in a row, with its id, in id
+    /// order ([`Columns::each_int`]).
+    pub(crate) fn each_int(&self, word: usize, f: impl FnMut(usize, i128)) {
+        self.states.each_int(word, self.len, f);
     }
 
     pub(crate) fn states(&self) -> &Columns {

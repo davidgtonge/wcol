@@ -1,16 +1,16 @@
 //! The hash reducer program's wire.
 
 use crate::program::codec::{
-    decode_aggregates, decode_count_bound, decode_schema_inputs, encode_agg, encode_count_bound,
+    decode_aggregates, decode_bound, decode_schema_inputs, encode_agg, encode_bound,
     encode_schema_inputs, push_u32, push_u64,
 };
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
 use crate::program::types::AggExpr;
-use wcol_aggregate::{CountBound, Cut};
+use wcol_aggregate::{Bound, Cut};
 use wcol_data::catalog::CatalogColumn;
 
-pub(super) const REDUCER_WIRE_VERSION: u8 = 2;
+pub(super) const REDUCER_WIRE_VERSION: u8 = 3;
 
 /// The body of a hash reducer program, after its version, as [`decode_hash_reducer_program`]
 /// reads it: the same for both reducers.
@@ -43,7 +43,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
     for &part in ties {
         push_u32(out, part);
     }
-    encode_count_bound(out, *having);
+    encode_bound(out, *having);
     let (target, partition) = *spill;
     encode_target(out, target);
     push_u32(out, partition);
@@ -74,7 +74,7 @@ pub struct HashReducerProgram {
     /// NULLs last ([`wcol_aggregate::Limit::ties`]).
     pub ties: Vec<u32>,
     /// The HAVING it applies to its groups, which are whole ([`wcol_aggregate::Limit`]).
-    pub having: Option<CountBound>,
+    pub having: Option<Bound>,
     /// How large its table grows before it spills, and the partition whose session its runs are
     /// of. The planner refuses a job whose reducers may not spill.
     pub spill: (SpillTarget, u32),
@@ -101,7 +101,7 @@ fn read_program(cur: &mut Cursor<'_>) -> Result<HashReducerProgram, Malformed> {
     let fetch = cur.option("option's flag", Cursor::u64)?;
     let cut = decode_cut(cur.u32()?);
     let ties = cur.list(Cursor::u32)?;
-    let having = decode_count_bound(cur)?;
+    let having = decode_bound(cur)?;
     let spill = (decode_target(cur)?, cur.u32()?);
     let emit_aggregates = match cur.exhausted() {
         true => None,

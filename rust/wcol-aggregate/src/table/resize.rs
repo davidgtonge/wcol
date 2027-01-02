@@ -6,19 +6,14 @@ use super::memory::{key_buffers, note_fullest};
 use super::{slot_count, Find, GroupTable, Part};
 use crate::columns::Widen;
 use crate::pack::Packing;
-use crate::{regrow, ConfigError};
+use crate::{regrow, Bound, ConfigError};
 
-/// Keep the groups whose count in row word `word` is within `counts`. `ids` holds at least the
-/// table's groups.
-pub(crate) fn retain_counts(
-    t: &mut GroupTable,
-    word: usize,
-    counts: std::ops::RangeInclusive<u64>,
-    ids: &mut [u32],
-) {
+/// Keep the groups whose count or integer SUM, in the state whose words start at `word` in a row,
+/// `bound` holds. `ids` holds at least the table's groups.
+pub(crate) fn retain_within(t: &mut GroupTable, word: usize, bound: Bound, ids: &mut [u32]) {
     let mut kept = 0;
-    t.each_count(word, |id, count| {
-        if counts.contains(&count) {
+    t.each_int(word, |id, value| {
+        if bound.holds(value) {
             ids[kept] = id as u32;
             kept += 1;
         }

@@ -198,6 +198,40 @@ fn elements_with_room_move_in_pieces() {
     }
 }
 
+/// Forty literals and copies in turn, as numbers like an earlier one but for their low bytes
+/// are: of few enough bytes to move as one word, and a few more; from every offset up to 24, and
+/// one of two bytes; in each width; up to the page's end, and with room after; whole, and fed in
+/// pieces.
+#[test]
+fn literals_and_copies_in_turn_decompress() {
+    let data: Vec<u8> = (0..300u32).map(|i| ((i * i * 31) >> 3) as u8).collect();
+    let copies = (1..=10).flat_map(|len| (1..=24).chain([300]).map(move |offset| (len, offset)));
+    for (low, (len, offset)) in (1..=5).flat_map(|low| copies.clone().map(move |c| (low, c))) {
+        for (width, after) in [(1, 1), (1, 100), (2, 1), (2, 100), (4, 100)] {
+            if width == 1 && len < 4 {
+                continue;
+            }
+            let (mut elements, mut want) = (vec![literal(&data, 2)], data.clone());
+            for i in 0..40 {
+                elements.extend([literal(&data[i..i + low], 0), copy(len, offset, width)]);
+                want.extend(&data[i..i + low]);
+                reference(&mut want, len, offset);
+            }
+            elements.push(literal(&data[..after], 1));
+            want.extend(&data[..after]);
+            let input = block(want.len(), &elements);
+            let cuts: Vec<usize> = (61..input.len()).step_by(61).collect();
+            for cuts in [&[][..], &cuts] {
+                assert_eq!(
+                    in_pieces(Codec::Snappy, &input, cuts, want.len()).as_ref(),
+                    Ok(&want),
+                    "{low} bytes, then {len} from {offset} back, width {width}, {after} after"
+                );
+            }
+        }
+    }
+}
+
 /// A Snappy block of `size` bytes decoded a byte at a time, as the format says; `None` if it
 /// is corrupt or of another size.
 fn decode_slowly(input: &[u8], size: usize) -> Option<Vec<u8>> {
@@ -297,10 +331,28 @@ fn random_pages_decompress_as_a_byte_at_a_time() {
 }
 
 /// Copies from before the page or of offset 0, and a literal longer than the page, are
-/// errors with room for whole pieces too.
+/// errors with room for whole pieces too, and so are such copies among literals and copies in
+/// turn.
 #[test]
 fn corrupt_elements_with_room_are_rejected() {
     let tail = literal(&[1; 100], 1);
+    for offset in [0, 9 + 20 * 8 + 2, 9 + 20 * 8 + 8] {
+        let mut elements = vec![literal(&[7; 9], 0)];
+        for _ in 0..20 {
+            elements.extend([literal(&[1], 0), copy(7, 8, 2)]);
+        }
+        elements.extend([literal(&[1], 0), copy(7, offset, 2), tail.clone()]);
+        let size = 9 + 21 * 8 + 100;
+        assert_eq!(
+            Decompressor::default().decompress(
+                Codec::Snappy,
+                &block(size, &elements),
+                &mut vec![0; size]
+            ),
+            Err(Malformed::Snappy),
+            "{offset} back"
+        );
+    }
     for (seed, element, why) in [
         (100, copy(4, 0, 2), "offset 0"),
         (100, copy(4, 101, 2), "offset before the start"),

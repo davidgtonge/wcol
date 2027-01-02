@@ -46,6 +46,8 @@ assert_eq!(&out, text);
 
 ## What it does not do
 
+- **`compress` does not look for every repeat.** It looks within each 64 KiB of the input alone, and
+  the longer it finds none there, the fewer places it tries. A table of 16,384 slots finds the most.
 - **The framed format** (`.sz` files, and streams with checksums) is another one, around blocks like
   these. This crate neither reads nor writes it.
 - **A block has no checksum.** One that is damaged is an error or other bytes, never a panic.

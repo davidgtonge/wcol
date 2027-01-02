@@ -15,7 +15,7 @@ use std::sync::Arc;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedColumn;
-use wcol_plan::plan::job::{check_table_names, Job, NamedObject, PlannerHints};
+use wcol_plan::plan::job::{check_table_names, Job, NamedObject, Params, PlannerHints};
 use wcol_plan::plan::job_plan::{table_statistics, PlanRequest};
 use wcol_plan::plan::physical_plan::ParquetMetadataCatalog;
 use wcol_plan::plan::{ResultType, TableFile};
@@ -117,6 +117,10 @@ pub struct Query {
     pub sql: String,
     /// What each run keeps to.
     pub limits: Limits,
+    /// What its text's `?`, `$1` and `$name` stand for, each a value and never SQL: `None` of a
+    /// program that takes none, for which they are refused. WCOL's packages set it.
+    #[doc(hidden)]
+    pub params: Option<Params>,
 }
 
 impl Query {
@@ -126,6 +130,7 @@ impl Query {
             tables,
             sql: sql.into(),
             limits,
+            params: None,
         }
     }
 }
@@ -370,6 +375,7 @@ impl Query {
     fn request(&self, job: Job, batch_rows: u32) -> PlanRequest {
         let job = Job {
             now: clock(),
+            params: self.params.clone(),
             ..job
         };
         PlanRequest {

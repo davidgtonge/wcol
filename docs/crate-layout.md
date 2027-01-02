@@ -19,6 +19,7 @@ wcol-cache            wcol-data (its errors)
 wcol-aggregate        wcol-data (the WCS1 envelope only)
 wcol-predicate        wcol-data
 wcol-parquet          wcol-data, wcol-predicate, wcol-snappy
+wcol-vortex           wcol-data
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg, wcol-delta
 wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data
@@ -49,6 +50,8 @@ wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 **[`wcol-snappy`](../rust/wcol-snappy/)** compresses and decompresses raw Snappy blocks, in buffers that its caller gives. It allocates nothing and knows nothing of Parquet. `wcol-parquet` decompresses pages with it. The Parquet writer's pages are still compressed by `compact-parquet-thrift`, whose own copy of the compressor goes once it is built on this crate.
 
 **[`wcol-parquet`](../rust/wcol-parquet/)** is the scanner and the Parquet writer. It decodes column chunks into batches within one memory budget, sized when the scanner is built. It does no I/O: the host performs the reads it asks for. It also holds the footer reader and the footer plan that the planner reads. Its own notes are in `rust/wcol-parquet/docs/`.
+
+**[`wcol-vortex`](../rust/wcol-vortex/)** reads Vortex files without the Vortex library: the footer, and a scanner that does no I/O and lends the batches Parquet's does. It reads what the default writer gives for ClickBench, of the frozen edition `core2026.08.1`, and refuses other layouts, arrays and types by their IDs. Nothing is built on it yet and it is not published, so no program and no Wasm build holds it ([design](diary/decisions/vortex-scanner.md)).
 
 **[`wcol-aggregate`](../rust/wcol-aggregate/)** is the reducer: the group table, the aggregates and sketches, the combiner a scan uses for partial aggregation, partial frames, and spill and merge. It is a step function from an event to an action, and the host does its I/O. Of `wcol-data` it uses only the WCS1 envelope. Its own notes are in `rust/wcol-aggregate/docs/`.
 

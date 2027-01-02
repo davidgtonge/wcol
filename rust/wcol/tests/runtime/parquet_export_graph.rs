@@ -53,6 +53,7 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         dialect: Dialect::default(),
         home: Vec::new(),
         now: None,
+        params: None,
         hints,
     };
     let host = PlanRequest {

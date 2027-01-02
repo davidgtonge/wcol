@@ -452,7 +452,8 @@ fn programs_the_reducer_cannot_run_are_rejected() {
         )),
         Unsupported::Invalid(_)
     ));
-    // Four sketches do not fit a frame, nor do four text values at their longest; three do.
+    // Four sketches do not fit a frame. Text values hold less the more there are of them, up to
+    // the most held states a row has.
     assert_eq!(
         reject(program(
             &[REGION],
@@ -462,10 +463,12 @@ fn programs_the_reducer_cannot_run_are_rejected() {
     );
     let texts = |n| program(&[REGION], vec![AggExpr::of(Kind::Min, URL); n]);
     assert_eq!(
-        reject(texts(4)),
+        reject(texts(33)),
         Unsupported::Config(ConfigError::Invalid(Invalid::RowTooLarge))
     );
-    assert!(config(&texts(3), 1, MAX_FRAME).is_ok());
+    for n in [3, 4, 8, 32] {
+        assert!(config(&texts(n), 1, MAX_FRAME).is_ok(), "{n}");
+    }
     assert_eq!(
         reject(program(&[], vec![AggExpr::of(Kind::Sum, URL)])),
         Unsupported::NotANumber(URL)

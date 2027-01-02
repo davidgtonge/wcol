@@ -432,7 +432,7 @@ fn a_held_state_in_a_column_of_another_kind_is_a_mismatch() {
         present: &[1],
     };
     let mismatch = Err(AggError::Mismatch);
-    let updated = c.update_held(&mut arena, runs_of(&[0]).runs(), &[(text, 0)]);
+    let updated = c.update_held(&mut arena, runs_of(&[0]).runs(), &[(text, 0)], 1);
     assert_eq!(updated, mismatch);
     assert_eq!(
         c.merge(&[0], 0, &[0, 0], &mut arena, &[]).map(drop),

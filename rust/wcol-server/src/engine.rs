@@ -242,6 +242,7 @@ impl Engine {
                 dialect: sql.dialect,
                 home: sql.home.to_vec(),
                 now: sql.now,
+                params: sql.params.cloned(),
                 hints: PlannerHints {
                     graph_rows,
                     threads: u32::try_from(limits.workers).ok(),

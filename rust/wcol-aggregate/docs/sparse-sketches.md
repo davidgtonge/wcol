@@ -424,8 +424,9 @@ aggregate's kind, so a sketch never reads as text or the reverse.
 
 A value is compared where it lies, borrowed from the scan's column or a frame, and copied
 only when it replaces the held one: into its slot when it fits, else into a new slot, the old
-one abandoned until the arena clears. A value past `text::MAX_TEXT` (16 KiB) is
-`AggError::TooLong`, never cut, so a row holds at most three, and `Schema::max_sketch_bytes`
-counts each at that length. The combiner's update (`Columns::update_held`) applies a row's
+one abandoned until the arena clears. A value past `Schema::max_text` is
+`AggError::TooLong`, never cut, and `Schema::max_sketch_bytes` counts each text at that
+length. It is `text::MAX_TEXT` (16 KiB) while a row of such values fits a frame, and otherwise
+an equal share of what the row has left, so that a row of up to 32 held states fits. The combiner's update (`Columns::update_held`) applies a row's
 held states all or none: a text value counts its own length against the arena's room, and is
 compared first only when that much may not fit.

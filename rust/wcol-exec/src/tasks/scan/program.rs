@@ -8,6 +8,7 @@ pub mod csv;
 pub mod held;
 pub mod ingest;
 pub mod scanner;
+pub mod told;
 mod wire;
 
 #[cfg(any(feature = "csv", feature = "native"))]
@@ -26,6 +27,7 @@ use crate::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, scan_budgets, Dictionaries, ScanFooter, ScannerSettings,
     Unscannable,
 };
+use crate::tasks::scan::program::told::Told;
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_parquet::Budgets;
@@ -230,6 +232,17 @@ impl ScanProgram {
     /// counts each once for all the scans it runs.
     pub fn sets(&self) -> Vec<&Bits> {
         sets(&self.filter)
+    }
+
+    /// What it tells other scans of the rows it sends.
+    pub fn tells(&self) -> Option<&Told> {
+        match &self.output {
+            ScanOutput::Rows(Rows {
+                send: RowSend::Hash { tells, .. },
+                ..
+            }) => tells.as_ref(),
+            _ => None,
+        }
     }
 }
 
@@ -541,7 +554,12 @@ pub enum RowSend {
     },
     /// Row frames to `partitions` tasks, one port each: a row goes to the partition its key of
     /// columns `keys` hashes to, as the aggregate's exchange sends that key's group.
-    Hash { keys: Vec<u32>, partitions: u32 },
+    Hash {
+        keys: Vec<u32>,
+        partitions: u32,
+        /// What a native host has the scan tell others of its rows, in no program it encodes.
+        tells: Option<Told>,
+    },
     /// Parquet written here, on port 0, its file's `columns` the output's, in order. Non-empty
     /// `partition_columns` writes a file per value.
     Parquet {

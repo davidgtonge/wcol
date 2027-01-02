@@ -1629,7 +1629,7 @@ fn a_table_may_be_named_with_as_much_of_its_home_as_a_query_likes() {
     let home = ["cat", "sales"].map(String::from);
     let parsed = |sql: &str| {
         let names = Names::default();
-        let mut query = parse_at(sql, &home, &names)?;
+        let mut query = parse_at(sql, &home, Bound::default(), &names)?;
         let mut read = Vec::new();
         unnest::names_read(&mut query, &mut read);
         let mut read: Vec<_> = read.iter().map(|name| name.0.to_owned()).collect();

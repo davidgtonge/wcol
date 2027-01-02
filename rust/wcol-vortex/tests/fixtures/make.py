@@ -1,0 +1,171 @@
+"""Writes the fixtures: `.vortex` files by the official library, and for each a `.digests` file of
+what DuckDB reads from the same rows in Parquet. The Vortex library is used only here.
+
+    python3 -m venv venv && venv/bin/pip install vortex-data==0.99.0 duckdb==2.0.1 pyarrow
+    venv/bin/python make.py                          # the fixtures, beside this script
+    venv/bin/python make.py digests file.parquet     # the digests of any Parquet file
+"""
+
+import pathlib
+import random
+import struct
+import sys
+import tempfile
+import zlib
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+EDITION = "core2026.08.1"
+ROWS = 10_000
+
+
+def text_of(value, kind):
+    """A value as `tests/support` writes it."""
+    if value is None:
+        return b"\\N\n"
+    if kind == "FLOAT":
+        return struct.pack("<f", value).hex().encode() + b"\n"
+    if kind == "DOUBLE":
+        return struct.pack("<d", value).hex().encode() + b"\n"
+    if kind == "VARCHAR":
+        return value.encode().hex().encode() + b"\n"
+    if kind == "BLOB":
+        return value.hex().encode() + b"\n"
+    return str(int(value)).encode() + b"\n"
+
+
+def digests(parquet):
+    """A line a column: its name, and a digest of its rows as DuckDB reads them."""
+    db = duckdb.connect()
+    described = db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(parquet)]).fetchall()
+    lines = []
+    for name, kind, *_ in described:
+        quoted = name.replace('"', '""')
+        rows = db.execute(f'SELECT "{quoted}" FROM read_parquet(?)', [str(parquet)])
+        digest, count = 0, 0
+        while batch := rows.fetchmany(100_000):
+            digest = zlib.crc32(b"".join(text_of(row[0], kind) for row in batch), digest)
+            count += len(batch)
+        lines.append(f"{name}\t{count}\t{digest:08x}\n")
+    return "".join(lines)
+
+
+def runs(rng, value, longest=300):
+    out = []
+    while len(out) < ROWS:
+        out += [value()] * rng.randrange(1, longest)
+    return out[:ROWS]
+
+
+def nulls(rng, values, share=0.2):
+    return [None if rng.random() < share else v for v in values]
+
+
+def numbers(rng):
+    columns = {}
+
+    def column(name, kind, values):
+        columns[name] = pa.array(values, kind)
+
+    for name, kind, low, high in [
+        ("i8", pa.int8(), -(2**7), 2**7),
+        ("i16", pa.int16(), -(2**15), 2**15),
+        ("i32", pa.int32(), -(2**31), 2**31),
+        ("i64", pa.int64(), -(2**63), 2**63),
+        ("u8", pa.uint8(), 0, 2**8),
+        ("u16", pa.uint16(), 0, 2**16),
+        ("u32", pa.uint32(), 0, 2**32),
+    ]:
+        column(name, kind, [rng.randrange(low, high) for _ in range(ROWS)])
+    bits = lambda form, size: struct.unpack(form, rng.randbytes(size))[0]
+    finite = lambda form, size: next(v for v in iter(lambda: bits(form, size), None) if v == v)
+    column("f32", pa.float32(), [finite("<f", 4) for _ in range(ROWS)])
+    column("f64", pa.float64(), [finite("<d", 8) for _ in range(ROWS)])
+    column("i32_nulls", pa.int32(), nulls(rng, [rng.randrange(-(2**31), 2**31) for _ in range(ROWS)]))
+    column("constant", pa.int32(), [42] * ROWS)
+    column("all_null", pa.int16(), [None] * ROWS)
+    column("narrow", pa.int32(), [rng.randrange(0, 13) for _ in range(ROWS)])
+    column(
+        "patched",
+        pa.int32(),
+        [rng.randrange(2**29, 2**31) if rng.random() < 0.01 else rng.randrange(0, 100) for _ in range(ROWS)],
+    )
+    column("narrow_nulls", pa.int64(), nulls(rng, [rng.randrange(0, 1000) for _ in range(ROWS)]))
+    column("framed", pa.int64(), [5_000_000_000 + rng.randrange(0, 5000) for _ in range(ROWS)])
+    column("framed_negative", pa.int16(), [rng.randrange(-30_000, -29_000) for _ in range(ROWS)])
+    column("zigzag", pa.int32(), [rng.randrange(-8, 8) for _ in range(ROWS)])
+    column("runs", pa.int64(), runs(rng, lambda: rng.randrange(-(2**40), 2**40)))
+    column("runs_nulls", pa.int32(), runs(rng, lambda: None if rng.random() < 0.3 else rng.randrange(1000)))
+    column("sparse", pa.int32(), [rng.randrange(1, 2**30) if rng.random() < 0.02 else 7 for _ in range(ROWS)])
+    column("mostly_null", pa.int64(), [rng.randrange(2**50) if rng.random() < 0.02 else None for _ in range(ROWS)])
+    wide = [rng.randrange(-(2**62), 2**62) for _ in range(9)]
+    column("few", pa.int64(), [rng.choice(wide) for _ in range(ROWS)])
+    column("few_nulls", pa.int64(), nulls(rng, [rng.choice(wide) for _ in range(ROWS)]))
+    column("few_floats", pa.float64(), [rng.choice([1.5, -2.25, 1e300, 0.0]) for _ in range(ROWS)])
+    column("sequence", pa.int64(), [1000 - 3 * i for i in range(ROWS)])
+    column("bools", pa.bool_(), [rng.random() < 0.5 for _ in range(ROWS)])
+    column("bool_runs", pa.bool_(), runs(rng, lambda: rng.random() < 0.5))
+    column("bools_nulls", pa.bool_(), nulls(rng, [rng.random() < 0.5 for _ in range(ROWS)]))
+    return pa.table(columns)
+
+
+def strings(rng):
+    words = ["http://", "https://", "www.", "example", ".ru/", ".com/", "search?q=", "page", "&id=", "ü"]
+    url = lambda: "".join(rng.choice(words) for _ in range(rng.randrange(0, 12))) + str(rng.randrange(10**6))
+    few = ["", "windows-1251;charset", "UTF-8", "a value that is longer than a view holds", "ж" * 20]
+    noise = lambda: "".join(chr(rng.randrange(33, 1000)) for _ in range(rng.randrange(0, 30)))
+    names = [url() for _ in range(3000)]
+    columns = {
+        "constant": ["the same in every row"] * ROWS,
+        "empty": [""] * ROWS,
+        "few": [rng.choice(few) for _ in range(ROWS)],
+        "few_nulls": nulls(rng, [rng.choice(few) for _ in range(ROWS)]),
+        "urls": [url() for _ in range(ROWS)],
+        "urls_nulls": nulls(rng, [url() for _ in range(ROWS)]),
+        "names": [rng.choice(names) for _ in range(ROWS)],
+        "noise": [noise() for _ in range(ROWS)],
+        "mostly_empty": [url() if rng.random() < 0.02 else "" for _ in range(ROWS)],
+        "mostly_null": [url() if rng.random() < 0.02 else None for _ in range(ROWS)],
+        "runs": runs(rng, lambda: rng.choice(few)),
+        "codes": [f"{rng.randrange(100):02}" for _ in range(ROWS)],
+    }
+    table = {name: pa.array(values, pa.string()) for name, values in columns.items()}
+    table["binary"] = pa.array([rng.randbytes(rng.randrange(0, 20)) for _ in range(ROWS)], pa.binary())
+    return pa.table(table)
+
+
+def write(here, name, table, edition=EDITION):
+    import vortex.io
+
+    with tempfile.TemporaryDirectory() as scratch:
+        parquet = pathlib.Path(scratch) / "rows.parquet"
+        pq.write_table(table, parquet)
+        (here / f"{name}.digests").write_text(digests(parquet))
+    reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+    options = vortex.io.VortexWriteOptions.default().with_edition(edition)
+    options.write(reader, str(here / f"{name}.vortex"))
+
+
+def main():
+    if sys.argv[1:2] == ["digests"]:
+        sys.stdout.write(digests(sys.argv[2]))
+        return
+    here = pathlib.Path(__file__).resolve().parent
+    write(here, "numbers", numbers(random.Random(1)))
+    write(here, "strings", strings(random.Random(2)))
+    # Before OnPair was frozen the writer gave FSST for the same text.
+    write(here, "fsst", strings(random.Random(2)), "core2026.08.0")
+    # Small, of every encoding, for the tests that damage it.
+    small = numbers(random.Random(5)).slice(0, 1100)
+    text = strings(random.Random(6)).slice(0, 1100)
+    for name in text.column_names:
+        small = small.append_column(f"text_{name}", text[name])
+    write(here, "small", small)
+    write(here, "empty", numbers(random.Random(3)).slice(0, 0))
+    write(here, "one_row", strings(random.Random(4)).slice(0, 1))
+
+
+if __name__ == "__main__":
+    main()

@@ -152,7 +152,7 @@ as long as DataFusion.
 - **What WCOL refuses as it runs, DataFusion does.** No plan can tell how long a text is, or how
   much memory is left. WCOL refuses a query if the keys of a group are together longer than 64 KiB,
   if a row of the first rows by an order is, with what it is ordered by, if a `MIN` or `MAX` of text
-  is longer than 16 KiB, or if it needs more memory than it is given. Then DataFusion's own plan of
+  is longer than 16 KiB (less in a query of more than three of them), or if it needs more memory than it is given. Then DataFusion's own plan of
   the part runs, from the start, and `EXPLAIN ANALYZE` says so with WCOL's reason, as
   `wcol_refused`. The query takes the time of both, so leave a `GROUP BY` of whole documents to a
   session without WCOL. Any other error of WCOL's is the query's, and so is any after its first

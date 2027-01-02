@@ -349,7 +349,8 @@ fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize
 }
 
 /// What the sets hold that `tasks`' scans and joins test for, and the tables they look rows up in: each once,
-/// as those that share one share its words, or the table.
+/// as those that share one share its words, or the table. So the integers that scans tell others of,
+/// a graph's the same ones.
 fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
     let tested = tasks.iter().flat_map(|task| match &task.program {
         TaskProgram::Scan(scan) => scan.sets(),
@@ -369,10 +370,13 @@ fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
     let mut lookups: Vec<_> = computed.filter_map(|column| column.expr.lookup()).collect();
     lookups.sort_unstable_by_key(|lookup| std::ptr::from_ref::<Lookup>(lookup));
     lookups.dedup_by_key(|lookup| std::ptr::from_ref::<Lookup>(lookup));
-    sets + lookups
-        .iter()
-        .map(|lookup| lookup.bytes() as u64)
-        .sum::<u64>()
+    let told = tasks.iter().find_map(|task| match &task.program {
+        TaskProgram::Scan(scan) => scan.tells(),
+        _ => None,
+    });
+    let told = told.map_or(0, |told| told.integers.bytes() as u64);
+    let lookups = lookups.iter().map(|lookup| lookup.bytes() as u64);
+    sets + told + lookups.sum::<u64>()
 }
 
 /// A task's floor, the part of it in its output slots, and a scan's own part, its graph's
@@ -436,6 +440,11 @@ fn floor(program: &TaskProgram, sizes: Sizes) -> Result<usize, WcolError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use wcol_exec::program::native::NativeHost;
+    use wcol_exec::tasks::scan::program::told::{Integers, Told};
+    use wcol_exec::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
     use wcol_exec::transport::port_budget::Slots;
     use wcol_plan::plan::execution_graph::SlotId;
     use wcol_predicate::{Bits, Literal, Predicate};
@@ -449,6 +458,17 @@ mod tests {
             input,
             tail: Default::default(),
         })
+    }
+
+    fn task(id: u32, program: TaskProgram) -> ExecutionTask {
+        ExecutionTask {
+            id,
+            slot: SlotId::Node(id),
+            program,
+            request_count: 0,
+            fetched_bytes: 0,
+            work: None,
+        }
     }
 
     /// A set is held once however many scans test for it, and another is another though it has the
@@ -466,18 +486,40 @@ mod tests {
                 values: vec![Literal::Ints(set.clone())],
                 negated: false,
             }];
-            ExecutionTask {
-                id,
-                slot: SlotId::Node(id),
-                program,
-                request_count: 0,
-                fetched_bytes: 0,
-                work: None,
-            }
+            task(id, program)
         };
         let tasks = [scan(0, &shared), scan(1, &own), scan(2, &shared)];
         assert_eq!(set_bytes(&tasks[..1]), 120);
         assert_eq!(set_bytes(&tasks), 240);
+    }
+
+    /// The integers that scans tell others of are counted once, as they are added to and as they are
+    /// tested for, however many scans do either.
+    #[test]
+    fn the_integers_that_scans_tell_of_are_counted_once() {
+        let integers = Arc::new(Integers::within(0, 640));
+        let tells = |id| {
+            let mut program = scan_of_a_chunk(4);
+            let TaskProgram::Scan(scan) = &mut program else {
+                panic!("a scan");
+            };
+            scan.output = ScanOutput::Rows(Rows {
+                columns: vec![0],
+                keep: Keep::All,
+                send: RowSend::Hash {
+                    keys: vec![0],
+                    partitions: 2,
+                    tells: Some(Told {
+                        column: 0,
+                        integers: Arc::clone(&integers),
+                        host: NativeHost::HERE.unwrap(),
+                    }),
+                },
+            });
+            task(id, program)
+        };
+        let tasks = [0, 1].map(tells);
+        assert_eq!(set_bytes(&tasks), 2 * 80);
     }
 
     /// A task whose floor cannot be summed fails the run with the class its kind gives the

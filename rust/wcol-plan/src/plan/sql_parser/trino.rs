@@ -361,7 +361,8 @@ impl<'c, 'a> Names<'c, 'a> {
             | Expr::ColumnOr { .. }
             | Expr::Resolved { .. }
             | Expr::Ints(_)
-            | Expr::Found { .. } => return Err("a rewritten query"),
+            | Expr::Found { .. }
+            | Expr::Param(_) => return Err("a rewritten query"),
             Expr::StarOf { .. } => return Err("a * of one table, or with EXCLUDE"),
             Expr::Int(_)
             | Expr::Number(_)

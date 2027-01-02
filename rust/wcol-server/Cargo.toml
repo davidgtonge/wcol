@@ -19,7 +19,7 @@ wcol-http = { path = "../wcol-http" }
 wcol-lake = { path = "../wcol-lake" }
 wcol-remote = { path = "../wcol-remote" }
 wcol-request = { path = "../wcol-request" }
-wcol-tables = { path = "../wcol-tables" }
+wcol-tables = { path = "../wcol-tables", features = ["iceberg"] }
 wcol-plan = { path = "../wcol-plan", features = ["trino", "iceberg"] }
 mimalloc = "3.7.3"
 serde_json = { version = "1", features = ["raw_value"] }

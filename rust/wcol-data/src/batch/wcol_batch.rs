@@ -1,6 +1,6 @@
 //! Source-agnostic WCOL batch views (Parquet decode, `.wcol` file, WCS decode).
 
-use super::dictionary::{DictRef, DictionaryId, Entries, Entry};
+use super::dictionary::{DictRef, DictionaryId, Entries, Entry, EntryKind};
 use super::values::{FloatValues, IntValues};
 use crate::error::{ErrorClass, WcolError, WcolResult};
 use crate::mask::{each_row, for_each_set};
@@ -60,6 +60,11 @@ pub fn holds_null(present: &[u8]) -> bool {
 #[inline]
 pub fn text_end(len: impl TryInto<u32>, what: &'static str) -> WcolResult<u32> {
     (len.try_into()).map_err(|_| WcolError::new(ErrorClass::Refused, what))
+}
+
+/// Why [`WcolColumn::each_int`] has nothing of column `column`: a bug of what asks.
+fn no_integers(column: u32) -> WcolError {
+    format!("column {column} is read as integers, and holds none").into()
 }
 
 /// Row `row`'s bytes in a [`WcolColumn::Utf8`] column.
@@ -186,9 +191,15 @@ impl<'a> WcolColumn<'a> {
                 IntValues::Bools(v) => each_row(rows, selected, |row| give(row, v[row].into())),
             },
             Self::DictId {
-                ids, dictionary, ..
+                column,
+                ids,
+                dictionary,
+                ..
             } => {
                 let entries = dictionary.as_entries();
+                if entries.kind() != EntryKind::Int {
+                    return Err(no_integers(column));
+                }
                 // A NULL row's id may be any.
                 each_row(rows, selected, |row| {
                     let value = (present[row] != 0).then(|| entries.int(ids[row] as usize));
@@ -196,7 +207,7 @@ impl<'a> WcolColumn<'a> {
                 })
             }
             Self::F64 { column, .. } | Self::Utf8 { column, .. } => {
-                return Err(format!("column {column} is read as integers, and holds none").into())
+                return Err(no_integers(column))
             }
         }
         Ok(())

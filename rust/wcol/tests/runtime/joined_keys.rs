@@ -21,28 +21,45 @@ const KEYS: i64 = 160_000;
 const BATCH: usize = 8_192;
 const THREADS: usize = 2;
 
-/// `key` and a value of each row.
+/// `key` and a value of each row, which [`write`] gives a text too: whether the value is odd.
 type Rows = Vec<(Option<i64>, i64)>;
 
 fn write(path: &Path, rows: &Rows) {
-    let column = |name: &str, optional| ParquetSinkColumn {
+    let column = |name: &str, optional, physical, logical| ParquetSinkColumn {
         name: name.into(),
         optional,
-        physical: PhysicalType::Int64,
+        physical,
         type_length: 0,
-        logical: Logical::None,
+        logical,
         field_id: None,
     };
-    let schema = vec![column("k", true), column("v", false)];
+    let schema = vec![
+        column("k", true, PhysicalType::Int64, Logical::None),
+        column("v", false, PhysicalType::Int64, Logical::None),
+        column("t", false, PhysicalType::ByteArray, Logical::String),
+    ];
     let mut encode = ParquetEncode::open_typed(schema, ParquetEncodeConfig::default()).unwrap();
     let mut file = Vec::new();
     for rows in rows.chunks(BATCH) {
         let keys = rows.iter().map(|(key, _)| key.unwrap_or(0)).collect();
         let present = rows.iter().map(|(key, _)| u8::from(key.is_some()));
         let values = rows.iter().map(|(_, value)| *value).collect();
+        let texts = rows
+            .iter()
+            .map(|(_, value)| ["even", "odd"][(value & 1) as usize]);
+        let ends = [0].into_iter().chain(texts.clone().scan(0, |end, text| {
+            *end += text.len() as u32;
+            Some(*end)
+        }));
         let columns = vec![
             OwnedColumn::i64(0, keys, present.collect()),
             OwnedColumn::i64(1, values, vec![1; rows.len()]),
+            OwnedColumn::utf8(
+                2,
+                ends.collect(),
+                texts.collect::<String>().into(),
+                vec![1; rows.len()],
+            ),
         ];
         encode
             .push_rows(&OwnedWcolBatch::of_columns(columns).unwrap())
@@ -197,6 +214,26 @@ fn answers_are_the_joins(at: usize, least: i64, step: i64, repeated: bool) {
             }
         }
     }
+}
+
+/// A side of which no row is kept has columns of its own types still, for the query to ask of them
+/// what it would of any row's.
+#[test]
+fn a_side_of_no_rows_has_columns_of_their_own_types() {
+    let (big, small) = tables(1, 1, false);
+    let [big_path, small_path] =
+        ["big", "small"].map(|name| TempPath::new(&format!("unkept-{name}.parquet")));
+    write(&big_path, &big);
+    write(&small_path, &small);
+    let named = |name, path: &TempPath| Table::new(name, vec![path.to_path_buf()]);
+    let tables = vec![named("big", &big_path), named("small", &small_path)];
+    let tables = Arc::new(Tables::open(tables).unwrap());
+    let sql = "SELECT COUNT(*), SUM(CASE WHEN small.t = 'even' THEN 1 ELSE 0 END), MAX(small.t) \
+               FROM big JOIN small ON big.k = small.k WHERE small.v < 0";
+    let query = Query::new(tables, sql, Limits::new(THREADS as u32, 1 << 30));
+    let ran = query.json(0, Executor::Threads(Threads::new(THREADS)));
+    let answer: serde_json::Value = serde_json::from_str(&ran.unwrap().json).unwrap();
+    assert_eq!(answer["rows"], serde_json::json!([[0, null, null]]));
 }
 
 /// Each of `big`'s keys comes eight times, so a grouped join's rows are grouped by it first

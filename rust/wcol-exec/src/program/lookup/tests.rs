@@ -18,7 +18,7 @@ fn batch(columns: Vec<OwnedColumn>) -> OwnedWcolBatch {
 fn by_key(columns: &[u32]) -> LookupOf {
     LookupOf {
         key: 0,
-        columns: columns.to_vec(),
+        columns: columns.iter().map(|&id| (id, EntryKind::Int)).collect(),
         room: ROOM,
         most_rows: 100,
     }
@@ -88,9 +88,19 @@ fn rows_that_no_key_tells_apart_are_not_looked_up() {
     assert_eq!(made(&keys, &LookupOf { room: 8, ..of }), None);
 }
 
-/// No rows is a lookup that finds none, as a join to none has none.
+/// No rows is a lookup that finds none, as a join to none has none, and its columns hold what they
+/// would of any.
 #[test]
 fn no_rows_are_found_in_none() {
-    let lookup = Lookup::of(&[], &by_key(&[])).unwrap().unwrap();
+    let kinds = [EntryKind::Int, EntryKind::Float, EntryKind::Bytes];
+    let of = LookupOf {
+        columns: (1..).zip(kinds).collect(),
+        ..by_key(&[])
+    };
+    let lookup = Lookup::of(&[], &of).unwrap().unwrap();
     assert_eq!((lookup.rows(), lookup.place(0)), (0, None));
+    let values = |at| &lookup.column(at).unwrap().values;
+    assert!(matches!(values(0), FoundValues::Ints(_)));
+    assert!(matches!(values(1), FoundValues::Floats(_)));
+    assert!(matches!(values(2), FoundValues::Words { .. }));
 }

@@ -332,7 +332,7 @@ fn codeviation(rows: &[Option<[f64; 2]>], cut: usize, order: &mut Rng) -> Codevi
             let runs = Runs {
                 groups: &[0],
                 heads: &[0],
-                kept: None,
+                kept: Kept::All,
                 start: 0,
                 end: end - at,
             };
@@ -1108,6 +1108,111 @@ fn runs_cut_and_chunked_keep_their_rows() {
     assert_eq!(runs.upto(6).kept_count(0..6), 3);
     let chunked: Vec<_> = runs.chunks(3).flat_map(rows).collect();
     assert_eq!(chunked, all);
+}
+
+/// Few groups' short runs list as a run a group, of the kept rows in their order: an empty one
+/// for a group without rows. Long runs, or more groups than a listing has room for, stay runs.
+#[test]
+fn few_groups_short_runs_list_by_group() {
+    const X: u32 = NO_GROUP;
+    let grouped = Grouped::at(&[X, 3, 1, X, 1, 3, 0, 3, X], 30, |_| false);
+    let mut listing = Listing::new();
+    let listed = listing.of(grouped.runs()).unwrap();
+    let rows: Vec<(usize, Vec<usize>)> = listed
+        .each()
+        .map(|(g, rows)| (g, listed.kept_rows(rows).collect()))
+        .collect();
+    let by_group = [vec![6], vec![2, 4], vec![], vec![1, 5, 7]];
+    assert_eq!(rows, by_group.into_iter().enumerate().collect::<Vec<_>>());
+    // A run is short at 8 rows on average, and a group few at the 64th.
+    for (run, groups, lists) in [(8, 2, true), (9, 2, false), (1, 64, true), (1, 65, false)] {
+        let ids: Vec<u32> = (0..256).flat_map(|r| vec![r % groups; run]).collect();
+        let listed = listing.of(runs_of(&ids).runs()).is_some();
+        assert_eq!(listed, lists, "runs of {run}, {groups} groups");
+    }
+}
+
+/// Aggregates of two columns, whose rows an update lists by group, hold what each holds updated
+/// alone, its rows never listed: batch after batch, with NULLs in some, rows dropped, and one
+/// group or several that come and go.
+#[test]
+fn listed_rows_update_as_their_runs_do() {
+    let mut rng = Rng::new(31);
+    let aggs = EVERY.map(|agg| match agg {
+        Agg::Sketch => Agg::Count,
+        agg => agg,
+    });
+    let rw = row_words(&aggs);
+    let (mut together, mut alone) = (vec![0; 64 * rw], vec![0; 64 * rw]);
+    let mut listed = 0;
+    for batch in 0..40 {
+        let n = 1 + rng.below(900) as usize;
+        let mut columns = [raw(&mut rng, n), raw(&mut rng, n)];
+        if batch % 3 == 0 {
+            columns.iter_mut().for_each(|raw| raw.present.fill(1));
+        }
+        let inputs: [(Input, i8); 8] =
+            core::array::from_fn(|a| (input(aggs[a], &columns[a % 2], a as u64 / 2), a as i8));
+        let (first, groups) = (rng.below(56) as u32, 1 + rng.below(8));
+        let ids: Vec<u32> = (0..n)
+            .map(|_| match rng.below(4) {
+                0 => NO_GROUP,
+                _ => first + rng.below(groups) as u32,
+            })
+            .collect();
+        let grouped = runs_of(&ids);
+        let mut chunks = grouped.runs().chunks(CHUNK);
+        listed += usize::from(chunks.any(|runs| Listing::new().of(runs).is_some()));
+        update(&aggs, &mut together, rw, &ids, &inputs).unwrap();
+        for ((agg, span), input) in spans(&aggs).zip(inputs) {
+            let states = alone.chunks(rw).map(|row| &row[span.clone()]);
+            let mut own = states.collect::<Vec<_>>().concat();
+            update(&[agg], &mut own, span.len(), &ids, &[input]).unwrap();
+            for (row, own) in alone.chunks_mut(rw).zip(own.chunks(span.len())) {
+                row[span.clone()].copy_from_slice(own);
+            }
+        }
+        with_one_nan(&aggs, &mut together);
+        with_one_nan(&aggs, &mut alone);
+        assert_eq!(together, alone, "batch {batch}");
+    }
+    assert!((20..40).contains(&listed), "{listed} batches listed");
+}
+
+/// A listed group's sum or count that would overflow does so, whatever run of its rows it is in,
+/// and leaves the state as it was.
+#[test]
+fn a_listed_group_that_overflows_is_an_error() {
+    let ids = [0, 1, 0, 1, 0];
+    let (columns, present) = ([[2; 5], [1; 5]], [1; 5]);
+    let inputs = columns.each_ref().map(|values| {
+        let values = IntRows::I64(values);
+        let present = &present;
+        (Input::Int { values, present }, 0)
+    });
+    let aggs = [Agg::SumInt, Agg::SumInt];
+    let rw = row_words(&aggs);
+    let sum = |count, value| State::Int { count, value };
+    // Group 1 has two rows.
+    for (full, fits) in [
+        (sum(1, i128::MAX - 2), true),
+        (sum(1, i128::MAX - 1), false),
+        (sum(MAX_COUNT - 2, 0), true),
+        (sum(MAX_COUNT - 1, 0), false),
+    ] {
+        let mut rows = [[sum(0, 0); 2], [sum(0, 0), full]]
+            .map(|states| row(&aggs, &states))
+            .concat();
+        assert!(Listing::new().of(runs_of(&ids).runs()).is_some());
+        let result = update(&aggs, &mut rows, rw, &ids, &inputs);
+        let expect = if fits {
+            Ok(())
+        } else {
+            Err(AggError::Overflow)
+        };
+        assert_eq!(result, expect, "{full:?}");
+        assert_eq!(states(&aggs, &rows[rw..])[1] != full, fits, "{full:?}");
+    }
 }
 
 #[test]

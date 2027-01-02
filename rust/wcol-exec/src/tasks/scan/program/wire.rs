@@ -7,7 +7,8 @@ use super::csv;
 #[cfg(feature = "native")]
 use super::held;
 use super::{
-    Combine, Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource, TopK,
+    BitsOf, Combine, Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram,
+    ScanSource, TopK,
 };
 use crate::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, decode_window, encode_agg,
@@ -17,6 +18,7 @@ use crate::program::codec::{
 use crate::program::compute::{decode_computed, encode_computed};
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
+use crate::program::native::NativeHost;
 use crate::program::stream_program::{decode_catalog, encode_catalog, plan_header, OP_SCAN};
 use crate::program::types::{ClaimUnit, SortKey};
 use crate::tasks::finalise::coordinator::{
@@ -279,6 +281,12 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     out.push(3);
                     encode_window(window, out);
                 }
+                Keep::Bits(of) => {
+                    out.push(4);
+                    push_u64(out, of.least as u64);
+                    push_u64(out, of.span);
+                    push_u64(out, of.most);
+                }
             }
             match &rows.send {
                 RowSend::Coordinator => out.push(0),
@@ -338,6 +346,15 @@ pub(crate) fn decode_output(cur: &mut Cursor<'_>) -> Result<ScanOutput, Malforme
                 }),
                 2 => Keep::Any(cur.u64()?),
                 3 => Keep::First(decode_window(cur)?),
+                4 => Keep::Bits(BitsOf {
+                    least: cur.u64()? as i64,
+                    span: cur.u64()?,
+                    most: cur.u64()?,
+                    host: NativeHost::HERE.ok_or(Malformed::UnknownTag {
+                        what: "choice of the rows to keep in Wasm",
+                        tag: 4,
+                    })?,
+                }),
                 tag => return unknown("choice of the rows to keep", tag),
             };
             let send = match cur.u8()? {

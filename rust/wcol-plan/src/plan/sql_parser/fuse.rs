@@ -371,8 +371,8 @@ pub(super) fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: 
     });
 }
 
-/// `expr`'s names qualified by `name` unqualified; false where it names another or nests a query
-/// or a window.
+/// `expr`'s names qualified by `name` unqualified; false where it names another or nests a window or
+/// a query, but for a set that a join implies, which reads no row of the query around it.
 fn unqualify<'a>(expr: &mut Expr<'a>, name: Ident<'a>) -> bool {
     let mut plain = true;
     visit_mut(expr, &mut |expr| match *expr {
@@ -380,6 +380,7 @@ fn unqualify<'a>(expr: &mut Expr<'a>, name: Ident<'a>) -> bool {
             *expr = Expr::Ident(column);
             false
         }
+        Expr::InQuery { ref query, .. } if query.most.is_some() => true,
         Expr::Qualified { .. }
         | Expr::Subquery(_)
         | Expr::InQuery { .. }

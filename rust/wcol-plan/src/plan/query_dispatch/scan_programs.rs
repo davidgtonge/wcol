@@ -107,7 +107,7 @@ fn batch_kept(plan: &ScanPlan, most: u32) -> u32 {
     };
     match keep {
         Keep::Any(n) => u32::try_from(n.max(FEWEST)).map_or(most, |rows| rows.min(most)),
-        Keep::All | Keep::Top(_) | Keep::First(_) => most,
+        Keep::All | Keep::Top(_) | Keep::First(_) | Keep::Bits(_) => most,
     }
 }
 

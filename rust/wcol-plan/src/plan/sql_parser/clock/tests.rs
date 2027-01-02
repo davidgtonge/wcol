@@ -1,5 +1,6 @@
 use super::*;
 use crate::plan::sql_parser::parse_query;
+use wcol_data::catalog::PhysicalType;
 
 /// 2026-12-28 17:13:42.194122.
 const NOW: i64 = 1_798_478_022_194_122;
@@ -11,7 +12,7 @@ fn table() -> TableShape<'static> {
         #[cfg(feature = "trino")]
         alike: Vec::new(),
         key: Box::new(|_| None),
-        is_bytes: vec![false; 3],
+        stored: vec![PhysicalType::Int64; 3],
         rows: 0,
         values: Box::new(|_| None),
     }

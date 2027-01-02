@@ -12,7 +12,7 @@ use crate::schema::{group_hash, Schema};
 use crate::state::{FoldScratch, Folded, Group, Resident, Sent, Setup};
 use crate::stream::HEADER_BYTES;
 use crate::table::{
-    self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, FoldError, GroupTable,
+    self, clear, retain_ids, retain_within, upsert, Batch, Consumed, Find, FoldError, GroupTable,
     Part, Short,
 };
 use crate::{Error, ReduceStats};
@@ -30,7 +30,7 @@ pub(crate) fn cut_groups(
     let (table, order) = resident.parts();
     if let Some(having) = config.limit.having {
         let word = agg::row_words(&config.schema.aggs()[..having.aggregate]);
-        retain_counts(table, word, having.min..=having.max, order);
+        retain_within(table, word, having, order);
     }
     if let Some(owed) = owed {
         if *owed < table.len() as u64 {

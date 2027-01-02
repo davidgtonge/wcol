@@ -191,7 +191,7 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
         #[cfg(feature = "trino")]
         alike: footer.leaves.iter().map(alike).collect(),
         key: Box::new(|at| key_kind(&footer.leaves[at])),
-        is_bytes: (footer.leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
+        stored: footer.leaves.iter().map(|leaf| leaf.physical).collect(),
         rows: 0,
         values: Box::new(|_| None),
     };
@@ -213,7 +213,9 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
                 match nested.nesting {
                     Nesting::Table | Nesting::Operand { .. } => Answer::Table(format!("#{id}")),
                     // It has no answer yet, so what tests its values stays, and does not plan.
-                    Nesting::Listed | Nesting::Value | Nesting::Merged => Answer::Merged,
+                    Nesting::Listed | Nesting::Value | Nesting::Lookup { .. } | Nesting::Merged => {
+                        Answer::Merged
+                    }
                 }
             }
         };

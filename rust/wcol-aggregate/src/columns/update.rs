@@ -4,14 +4,10 @@
 use super::layout::{Layout, Place};
 use super::values::{Store, Values};
 use super::Columns;
-use crate::agg::{self, Agg, AggError, Input, Runs, MAX_COUNT};
+use crate::agg::{self, Agg, AggError, Input, Runs, CHUNK, MAX_COUNT};
 use crate::arena::{self, Arena, Kind, HEAD};
 use crate::sketch;
 use crate::text::MAX_TEXT;
-
-/// Runs an update takes at once, which every input then folds before applying them: each
-/// column's loop then runs over a chunk, and the folds stay on the stack.
-const CHUNK: usize = 256;
 
 impl Columns {
     /// Insert each kept row's value of `inputs[a]` into its run's group's held state, for each
@@ -125,7 +121,8 @@ impl Columns {
     /// scan's combiner's columns are at their widest, which hold every count up to
     /// [`MAX_COUNT`] and every `i128`.
     ///
-    /// The runs go a chunk at a time, and every input folds each chunk's runs in registers.
+    /// The runs go a chunk at a time, few groups' short ones listed by group
+    /// ([`agg::Listing`]), and every input folds each chunk's runs in registers.
     /// COUNTs and integer SUMs, MINs and MAXes of the same input fold it once between them, and
     /// each column then applies the chunk's folds in a loop of its own; an input only COUNTs
     /// read adds each run's count to theirs in one pass ([`agg::count`]). A float SUM adds in
@@ -147,7 +144,15 @@ impl Columns {
         check_present(layout, runs, inputs)?;
         let shares = |b: usize, input| aggs[b].integer() && agg::same(inputs[b].0, input);
         let mut folds = [(0, agg::NO_INTS); CHUNK];
+        // Listing rows costs what one input's folds save, so it takes two.
+        let reads = |a: usize| aggs[a] != Agg::Count && aggs[a].held().is_none();
+        let reads_first =
+            |&a: &usize| reads(a) && !(0..a).any(|b| reads(b) && shares(b, inputs[a].0));
+        let inputs_read = (0..aggs.len()).filter(reads_first).count();
+        let mut listing = (inputs_read > 1).then(agg::Listing::new);
         for runs in runs.chunks(CHUNK) {
+            let listed = listing.as_mut().and_then(|listing| listing.of(runs));
+            let runs = listed.unwrap_or(runs);
             let folds = &mut folds[..runs.groups.len()];
             for (a, (&agg, &(input, offset))) in aggs.iter().zip(inputs).enumerate() {
                 let floats = |rows: &mut [u64], value: &dyn Fn(usize) -> f64, present| {
@@ -223,7 +228,8 @@ fn check_present(layout: &Layout, runs: Runs, inputs: &[(Input, i8)]) -> Result<
     let rows = 0..runs.len();
     let proven = layout.shared.iter().all(|&a| {
         inputs[a].0.present().is_none_or(|present| {
-            agg::present_count(runs, rows.clone(), present) == runs.kept_count(rows.clone())
+            agg::all_present(present)
+                || agg::present_count(runs, rows.clone(), present) == runs.kept_count(rows.clone())
         })
     });
     proven.then_some(()).ok_or(AggError::Unproven)

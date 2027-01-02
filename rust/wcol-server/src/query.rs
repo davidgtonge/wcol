@@ -9,7 +9,7 @@ use wcol_data::error::{TooLarge, WcolResult};
 use wcol_data::stop::Until;
 use wcol_plan::plan::job::Sql;
 use wcol_plan::plan::ResultType;
-use wcol_tables::engine::Engine;
+use wcol_tables::engine::{Engine, Took};
 use wcol_tables::scanned;
 use wcol_tables::tables::Version;
 
@@ -53,8 +53,7 @@ pub struct Answer {
 pub struct Opened {
     query: Query,
     limits: Limits,
-    metadata: Duration,
-    footers: Duration,
+    took: Took,
 }
 
 /// A query that is ready to run.
@@ -73,10 +72,10 @@ impl Opened {
         limits: Limits,
         until: &Until,
     ) -> WcolResult<Self> {
-        let opened = engine.open(tables, sql, limits.ahead, until)?;
-        let scans = opened.tables.scans(limits.workers, limits.memory);
+        let (tables, took) = engine.open(tables, sql, limits.ahead, until)?;
+        let scans = tables.scans(limits.workers, limits.memory);
         let within = query::Limits::new(scans, limits.memory);
-        let mut query = Query::new(Arc::new(opened.tables), sql.text, within);
+        let mut query = Query::new(Arc::new(tables), sql.text, within);
         query.params = sql.params.cloned();
         query.reading = Reading {
             dialect: sql.dialect,
@@ -86,8 +85,7 @@ impl Opened {
         Ok(Self {
             query,
             limits,
-            metadata: opened.metadata,
-            footers: opened.footers,
+            took,
         })
     }
 
@@ -118,7 +116,11 @@ impl Planned<'_> {
     /// Run it on `workers`, `until` then.
     pub fn run(&self, workers: usize, until: &Until) -> WcolResult<Result<Answer, TooLarge>> {
         let began = Instant::now();
-        let Opened { query, limits, .. } = self.opened;
+        let Opened {
+            query,
+            limits,
+            took,
+        } = self.opened;
         let threads = query.tables.threads(workers);
         let ran = (self.json).run(limits.answer, threads.into(), until.flag());
         let ran = ran.map_err(|why| match why.source_index() {
@@ -136,8 +138,8 @@ impl Planned<'_> {
             json: trino::named_in(query.reading.dialect, ran.json)?,
             files: self.opened.files(),
             times: Times {
-                metadata: self.opened.metadata,
-                footers: self.opened.footers,
+                metadata: took.metadata,
+                footers: took.footers,
                 plan: self.plan,
                 run,
             },

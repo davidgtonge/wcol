@@ -69,7 +69,7 @@ rust/
   wcol-athena/     Athena beside wcol-server: its client, and its API for its own clients
   wcol-request/    how long a server's request is wanted, and the memory its answer holds
   wcol-lake/       which files an Iceberg table of a catalog is of, for wcol-tables and wcol-server
-  wcol-tables/     tables held open between queries, and the queries over them, for wcol-server
+  wcol-tables/     tables held open between queries, and opened for each one, for wcol-server
   wcol-cache/      blocks of files elsewhere kept on local disk, under S3-FIFO, for wcol-tables and wcol-server
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP

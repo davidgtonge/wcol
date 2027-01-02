@@ -6,15 +6,15 @@
 //! were last looked at for one query, which [`wcol::query::Query`] plans and runs. When a table is
 //! looked at, and which queries run at once, is for the program that has it to say.
 //!
-//! Of a catalog's Iceberg tables, a [`Lake`](wcol_lake::Lake) says which files they are of. Their
-//! footers are kept in memory between queries ([`footers`]). All files elsewhere are
-//! read by byte ranges (`wcol-remote`) through one cache of blocks on local disk (`wcol-cache`,
-//! [`remote`]).
+//! A catalog's Iceberg tables are a [`Lake`](lake::Lake)'s, with the feature `iceberg`. All files
+//! elsewhere are read by byte ranges (`wcol-remote`) through one cache of blocks on local disk
+//! (`wcol-cache`, [`remote`]).
 
 #![warn(clippy::unwrap_used)]
 
 pub mod engine;
-pub mod footers;
+#[cfg_attr(not(feature = "iceberg"), path = "no_lake.rs")]
+pub mod lake;
 mod prefetch;
 pub mod remote;
 pub mod tables;

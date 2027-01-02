@@ -1,4 +1,4 @@
-//! The data files of a lake's tables as a run opens them: each with its footer, kept in memory
+//! The data files of a lake's tables as a query opens them: each with its footer, kept in memory
 //! between queries.
 
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use wcol_remote::s3::{Object, S3};
 
 use crate::remote::REQUESTS;
 
-/// Memory for footers.
+/// Memory for them.
 pub const FOOTER_BYTES: u64 = 256 << 20;
 
 /// A data file as it was when its footer was read.

@@ -177,7 +177,7 @@ impl Server {
                     let why = "Athena answers Trino's SQL: the queries must be of it";
                     return Err(wrong(why));
                 }
-                let s3 = Arc::clone(&engine.lake()?.s3);
+                let s3 = Arc::clone(engine.lake()?.s3());
                 let versions = match tables {
                     Tables::Named(tables) => {
                         check_names(&tables, &athena.database)?;
@@ -456,8 +456,8 @@ fn check_names(tables: &[Table], database: &str) -> WcolResult<()> {
 /// Open the connections to the store ahead of the queries, and say when, if there is one and it is
 /// known where to.
 fn connect(engine: &Engine, versions: &Versions) -> Option<Instant> {
-    let remote = engine.remote.as_ref()?;
-    versions.connect(remote).then(Instant::now)
+    let lake = engine.lake().ok()?;
+    versions.connect(lake).then(Instant::now)
 }
 
 /// A request's body, or the status and the reason that it is not read.

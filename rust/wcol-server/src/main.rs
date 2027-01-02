@@ -70,7 +70,7 @@ use wcol_host::alloc_track;
 use wcol_host::file_at::temp_file_in;
 use wcol_host::usable_memory::{budget_of, usable_memory};
 use wcol_lake::catalog::{self, Catalog, Glue, Rest};
-use wcol_lake::{Lake, KEPT_BYTES};
+use wcol_lake::Lake;
 use wcol_plan::plan::job::{Dialect, IcebergName, Sql};
 use wcol_remote::config::Config;
 use wcol_remote::s3::S3;
@@ -82,7 +82,7 @@ use wcol_server::open_files;
 use wcol_server::query::{Limits, Opened};
 use wcol_server::server::{Mode, Server, Settings, Tables};
 use wcol_tables::engine::Engine;
-use wcol_tables::footers::FOOTER_BYTES;
+use wcol_tables::lake::{self, KEPT_BYTES};
 use wcol_tables::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_tables::tables::Table;
 
@@ -211,7 +211,7 @@ impl Run {
                 of: Of::Tables(tables),
                 ..
             } if !any_iceberg(tables) => 0,
-            Self::One { .. } | Self::Serve { .. } => KEPT_BYTES + FOOTER_BYTES,
+            Self::One { .. } | Self::Serve { .. } => KEPT_BYTES,
         }
     }
 
@@ -598,7 +598,7 @@ fn engine_of(lake: Option<Lake>, cache: &Cache) -> Result<Engine, String> {
     }
     let file = temp_file_in(&cache.dir).map_err(|err| failed(&err))?;
     let blocks = Blocks::new(CacheFile(file), cache.bytes).map_err(|why| why.to_string())?;
-    let remote = Some(Remote::new(lake, blocks));
+    let remote = Some(Remote::new(lake.map(lake::Lake::new), blocks));
     Ok(Engine { remote })
 }
 
@@ -672,10 +672,9 @@ mod tests {
         assert_eq!(part(&one, machine), (15 * GIB, u64::MAX));
         // Four answers of 64 MiB, as many again for Athena's clients, and what a lake has kept.
         let beside = |bytes: u64| (budget_of(16 * GIB - bytes, AT_ONCE), 64 * MIB);
-        let kept = KEPT_BYTES + FOOTER_BYTES;
         assert_eq!(part(&files, machine), beside(256 * MIB));
-        assert_eq!(part(&lake, machine), beside(256 * MIB + kept));
-        assert_eq!(part(&athena, machine), beside(512 * MIB + kept));
+        assert_eq!(part(&lake, machine), beside(256 * MIB + KEPT_BYTES));
+        assert_eq!(part(&athena, machine), beside(512 * MIB + KEPT_BYTES));
 
         // Less than is kept leaves none.
         assert_eq!(part(&athena, Memory::Machine(MIB)).0, 0);

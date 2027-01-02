@@ -2,17 +2,17 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wcol::native_job::Ahead;
 use wcol::query::{self, RemoteVersion, Through};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_host::run_native::RangeRead;
-use wcol_lake::{Lake, Snapshot};
 use wcol_plan::plan::job::Sql;
 use wcol_plan::plan::ExecutionPlan;
 
+use crate::lake::{Lake, Snapshot};
 use crate::prefetch::{self, Fetching};
 use crate::remote::{CachedFile, Remote};
 use crate::tables::{Table, Version};
@@ -59,9 +59,9 @@ impl Ahead for Cached {
     }
 }
 
-/// A query's tables, open, and how long it took to find their files and to read those's footers.
-pub struct Opened {
-    pub tables: query::Tables,
+/// How long it took to find the files of a query's tables, and to read the footers of those.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Took {
     pub metadata: Duration,
     pub footers: Duration,
 }
@@ -102,11 +102,9 @@ impl Engine {
                 };
                 Ok(Version::Files(Arc::new(files)))
             }
-            (Table::Iceberg { name, of }, _) => Ok(Version::Snapshot(Snapshot {
-                name: name.clone(),
-                of: of.clone(),
-                location: self.lake()?.metadata_location(of, until)?,
-            })),
+            (Table::Iceberg { name, of }, _) => {
+                Ok(Version::Snapshot(self.lake()?.locate(name, of, until)?))
+            }
         }
     }
 
@@ -120,7 +118,7 @@ impl Engine {
         let version = self.locate(table, held, until)?;
         if let Version::Snapshot(now) = &version {
             if !matches!(held, Some(Version::Snapshot(held)) if held == now) {
-                self.remote()?.warm(now, until)?;
+                self.lake()?.warm(now, until)?;
             }
         }
         Ok(version)
@@ -135,38 +133,22 @@ impl Engine {
         sql: Sql<'_>,
         ahead: u64,
         until: &Until,
-    ) -> WcolResult<Opened> {
-        let mut clock = Clock(Instant::now());
-        // One at a time: each may take the planner's whole room for metadata.
+    ) -> WcolResult<(query::Tables, Took)> {
         let snapshots = tables.iter().filter_map(|version| match version {
             Version::Snapshot(snapshot) => Some(snapshot),
             Version::Files(_) => None,
         });
-        let found = snapshots
-            .map(|snapshot| self.lake()?.find(snapshot, Some(sql), until))
-            .collect::<WcolResult<Vec<_>>>()?;
-        let metadata = clock.lap();
-        let objects: Vec<_> = found.iter().map(|found| found.files.as_slice()).collect();
-        let files = match objects.is_empty() {
-            true => Vec::new(),
-            false => {
-                let remote = self.remote()?;
-                (remote.footers).of(&remote.lake()?.s3, &objects, until)?
-            }
+        let snapshots: Vec<&Snapshot> = snapshots.collect();
+        let (lakes, took) = match snapshots.is_empty() {
+            true => (Vec::new(), Took::default()),
+            false => self.lake()?.open(&snapshots, sql, until)?,
         };
-        let footers = clock.lap();
-
-        let mut lakes = found.into_iter().zip(files);
+        let mut lakes = lakes.into_iter();
         let parts = tables.iter().map(|version| match version {
             Version::Files(files) => Ok(Arc::clone(files)),
-            Version::Snapshot(Snapshot { name, of, .. }) => {
-                let none = || WcolError::new(ErrorClass::Bug, "an Iceberg table was not read");
-                let (found, files) = lakes.next().ok_or_else(none)?;
-                let files =
-                    (files.iter()).map(|read| (Arc::clone(&read.file), Arc::clone(&read.plan)));
-                let (name, of) = (name.clone(), of.clone());
-                let table = query::Tables::of_iceberg(name, of, found.table, files);
-                Ok(Arc::new(table))
+            Version::Snapshot(_) => {
+                let none = || WcolError::new(ErrorClass::Bug, "an Iceberg table was not opened");
+                lakes.next().map(Arc::new).ok_or_else(none)
             }
         });
         let tables = query::Tables::joined(&parts.collect::<WcolResult<Vec<_>>>()?)?;
@@ -174,20 +156,7 @@ impl Engine {
         let cached = |file: &Arc<dyn RemoteVersion>| Ok(self.remote()?.cached(file, query, until));
         let files = tables.elsewhere().map(|file| file.map(cached).transpose());
         let files = files.collect::<WcolResult<_>>()?;
-        Ok(Opened {
-            tables: tables.read_through(Arc::new(Cached { files, ahead })),
-            metadata,
-            footers,
-        })
-    }
-}
-
-struct Clock(Instant);
-
-impl Clock {
-    /// The time since the last lap.
-    fn lap(&mut self) -> Duration {
-        let now = Instant::now();
-        now - std::mem::replace(&mut self.0, now)
+        let tables = tables.read_through(Arc::new(Cached { files, ahead }));
+        Ok((tables, took))
     }
 }

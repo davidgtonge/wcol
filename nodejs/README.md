@@ -54,6 +54,42 @@ for await (const { rows, columns } of query(tables, sql).columns()) {
 
 Leave the loop early, with `break` or an error, and the query stops.
 
+## Parameters
+
+Give the values of a query beside its SQL. Never write into the SQL what came from a user.
+
+```js
+const sql = 'SELECT * FROM hits WHERE Title = ? AND CounterID > ? LIMIT 10';
+const rows = await query(tables, sql, { params: [title, 60] }).all();
+```
+
+A value takes the place of a literal once the SQL has been read, so no text in it is ever SQL. The
+same works with `db.query`. You can write parameters in three ways, one for each query:
+
+- `?`, in order, with an array;
+- `$1`, `$2` and on, with an array, where one may be used many times;
+- `$title`, with an object: `{ params: { title } }`.
+
+| Value | In SQL |
+| --- | --- |
+| a `number` that is a safe integer, a `bigint` of 64 bits | INTEGER, or BIGINT where it needs to be |
+| any other finite `number` | DOUBLE |
+| `string` | text |
+| `boolean` | BOOLEAN |
+| `Date`, of the years 1 to 9999 | TIMESTAMP, in UTC |
+| `null` | NULL |
+
+- **Anything else throws** a `TypeError` at once: `undefined`, `NaN`, an array, an object.
+- **Every parameter needs a value, and every value a parameter.** Otherwise the query fails with
+  `WCOL_BAD_INPUT`.
+- **Lists.** Write one parameter for each value: `` `id IN (${ids.map(() => '?')})` ``.
+- **Dates.** `DATE ?` is not SQL. Write `CAST(? AS DATE)`, or compare the column with text:
+  `EventDate = ?` with `'2013-07-15'`.
+- **NULL.** `x = ?` with `null` finds no rows, as `x = NULL` does. `x IS NOT DISTINCT FROM ?` finds
+  those where `x` is NULL.
+- **A parameter is not a name.** It cannot stand for a table or a column, nor be a whole key of
+  `GROUP BY` or `ORDER BY`. If a user picks the column, look it up in a list of your own.
+
 ## A connection
 
 `connect` keeps the files open for many queries, which run one at a time:

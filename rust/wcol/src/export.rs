@@ -126,6 +126,7 @@ pub fn parquet_job(
         dialect: Dialect::default(),
         home: Vec::new(),
         now: None,
+        params: None,
         hints,
     }
 }

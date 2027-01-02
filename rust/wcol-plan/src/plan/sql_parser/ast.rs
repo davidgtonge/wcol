@@ -4,6 +4,7 @@ use super::lexer::number;
 use super::looked_up::FoundColumn;
 use super::Function;
 use super::NumberKind;
+use super::Param;
 use super::Series;
 use std::borrow::Cow;
 use wcol_exec::program::lookup::Shared;
@@ -441,6 +442,8 @@ pub enum Expr<'a> {
     Number(Number<'a>),
     /// A string literal's value: the SQL text's, unless a `''` in it is unescaped.
     Str(Cow<'a, str>),
+    /// A parameter, which [`super::set_params`] makes the literal of its value.
+    Param(Param<'a>),
     /// The integers of a set a join implies ([`super::implied`]), all that its IN lists.
     Ints(Bits),
 
@@ -966,6 +969,11 @@ pub struct ParseError {
 impl ParseError {
     pub(super) fn unsupported(msg: &'static str, at: usize) -> Self {
         let kind = ParseErrorKind::Unsupported;
+        Self { kind, msg, at }
+    }
+
+    pub(super) fn invalid(msg: &'static str, at: usize) -> Self {
+        let kind = ParseErrorKind::Invalid;
         Self { kind, msg, at }
     }
 }

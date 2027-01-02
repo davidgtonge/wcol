@@ -201,6 +201,8 @@ class Rows {
 
   async #take() {
     while (this.#at >= this.#rows.length) {
+      // These are all read: let them go now, not once the next batch is here.
+      this.#rows = [];
       const { value, done } = await this.#batches.next();
       if (done) return { value: undefined, done };
       this.#rows = value;

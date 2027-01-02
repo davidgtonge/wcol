@@ -31,6 +31,18 @@ The 5 layouts and 12 array encodings of that survey, `vortex.bool` and `vortex.v
 - Column names together may be no longer than the schema that holds them.
 - A segment belongs to one layout, so there are no more chunks and dictionaries than entries in the segment map, which holds them in place. A count of layout nodes by their bytes would not do: the writer itself shares the nodes of columns of no rows.
 
+**Nor does time go with them.** What is read again for each batch or each step of a search is bounded whatever the file says:
+
+- A protobuf message may have 32 fields (Vortex's have 7 at most; the sample's files 6). Byte fields are stepped over whole, so this bounds a walk of any message, a long string constant's included.
+- An FSST symbol table has 255 symbols at most, as its codes can name no more.
+- A run end or a patch index may not be in a dictionary, which each step of its search would decode whole. A search may be within one other.
+
+What a file claims of its rows is believed, as Parquet's runs are: a column of one constant costs little to hold and as long to scan as it claims.
+
+**A dictionary within codes, lengths or offsets is decoded for each batch,** and not kept. On the 1,000,000-row sample, 92 of 154 such decodes were repeats, and they took under 1 ms of 8.2 s, so nothing was built for it.
+
+**Text is lent as it is stored.** Like `wcol-parquet`, the scanner does not check that it is UTF-8: what only counts, groups or matches it does so by its bytes, and what needs text (a text function, Arrow) checks it.
+
 **FlatBuffers are read by about 150 lines of our own.** Five tables are read and none written. The `flatbuffers` crate would bring generated code for Vortex's schemas, to be kept in step, and its readers reach the bytes with `unsafe` behind a verifier. The protobuf metadata is read the same way.
 
 **Dependencies:** `fastlanes` 0.8 (Apache-2.0, Rust 1.91, about 450 KB of source, with `const_for`, `num-traits`, `pastey` and `seq-macro`) for unpacking blocks of 1,024 integers, whose layout is its authors'. FSST and OnPair decoding are each a table lookup per code, written here, so neither of their crates is needed.

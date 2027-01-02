@@ -8,7 +8,7 @@ A Vortex file may hold any of about forty wire formats, nested in each other. A 
 
 ## What was tried & results
 
-The sample is 1,000,000 rows of ClickBench's `hits.parquet`: 100,000 rows from the start of every 22nd row group, ten in all, so that values keep their locality. It was written by the Python wheel `vortex-data` 0.99.0, once with its default options and once with its "compact" ones, and each file's layout tree and every array in it were read by a script of our own. The sample has no NULL and no column of floats, dates or timestamps (its dates and times are integers), so nothing here says how those are written.
+The sample is 1,000,000 rows of ClickBench's `hits.parquet`: 100,000 rows from the start of every 22nd row group, ten in all, so that values keep their locality. It was written by the Python wheel `vortex-data` 0.99.0, once with its default options and once with its "compact" ones, and each file's layout tree and every array in it were read by a script of our own. The sample has no NULL and no column of floats, dates or timestamps (its dates and times are integers), so those were written apart, below.
 
 The edition is no part of a file: a reader knows only the IDs of what is in it. The footer lists every ID the writer was allowed to use, used or not.
 
@@ -69,6 +69,33 @@ Not used at all: `alp` and `alprd` (there are no floats), `bool`, `varbin`, `rle
 **Chunks** differ between columns: from 576 rows to 1,000,000 (a constant), most of them multiples of 8,192. No segment is much over 1 MiB, and one of each column's largest together is 24 MB.
 
 **The compact writer** is another matter: `vortex.pco` is in 92 columns and `vortex.zstd` in 24, and `fastlanes.rle` appears. Both codecs would be dependencies, and neither is needed for the default files.
+
+### Floats, dates, times and decimals
+
+The sample has none of these, so files of one column each were written by the same default writer, of 70,000 rows, with NULLs and without, and their trees read by the same script. A name in brackets is a child. Most shapes below were also seen with a `dict`, `runend`, `sparse` or `constant` where the values have few kinds, and `bitpacked(bool)` is one with NULLs.
+
+| Values | Encoding |
+| --- | --- |
+| `f64` of 2 decimals, whole numbers | `alp(bitpacked)`, or `alp(zigzag(bitpacked))` where some are negative |
+| The same with a NaN, an infinity, -0.0 or a number of many digits among them | `alp(bitpacked, primitive, primitive, primitive)`: the last three are the patches' rows, values and chunk offsets |
+| `f64` of few kinds | `alp(dict(bitpacked, primitive))` |
+| `f64` of many digits | `alprd(bitpacked, bitpacked, primitive, primitive, primitive)`: the left and right parts, and the patches |
+| `f32` of 2 decimals or of many digits | `alprd(...)` of the same children, and seldom `alp(...)` |
+| `f32` of whole numbers and quarters | `alp(...)` |
+
+An extension type names an integer type it is stored as, and has metadata of its own:
+
+| Type | Stored as | Metadata | Encoding |
+| --- | --- | --- | --- |
+| `vortex.date`, days | `i32` | the unit, 4 | `ext(for(bitpacked))` |
+| `vortex.date`, milliseconds | `i64` | the unit, 2 | `ext(dict(bitpacked, for(bitpacked)))` |
+| `vortex.time` | `i32` for seconds and milliseconds, `i64` for the finer | the unit: 0 is nanoseconds, 1 micro, 2 milli, 3 seconds | `ext(bitpacked)` |
+| `vortex.timestamp` | `i64` | the unit, and the time zone's name after its length in 2 bytes, 0 for none | `ext(for(bitpacked))` |
+| `vortex.timestamp` finer than a second, of whole seconds | `i64` | the same | `datetimeparts(for(bitpacked), bitpacked, constant)`: days, seconds and the rest |
+
+A decimal is a type of its own, with a precision and a scale. It comes as `decimal_byte_parts` of one child, an integer array such as `bitpacked` or `zigzag(bitpacked)`, or a `dict` of one. Where its values do not pack it is a plain `vortex.decimal`: a buffer of integers of 1 to 32 bytes each. Those of 4 and 9 digits came so, and those of 19, 38 and 50. Arrow's `decimal32` and `decimal64` gave the same as its `decimal128`.
+
+`u64` came as `primitive` and `f16` in a dictionary layout. The zone maps of all these types have bounds of the column's own type and encodings.
 
 ## Decision
 

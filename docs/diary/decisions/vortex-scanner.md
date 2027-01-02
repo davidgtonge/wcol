@@ -10,7 +10,7 @@ Which encodings to read was measured: [vortex-clickbench-encodings.md](../experi
 
 ## What runs
 
-The 5 layouts and 12 array encodings of that survey, `vortex.bool` and `vortex.varbin` (which the writer uses for booleans and binary values), and NULLs. Every column of the survey's sample of 1,000,000 rows reads as DuckDB reads it from Parquet, and so does every column of `hits`' first 500,000 rows written with columns that may be NULL. Of the compact writer's file, 13 columns read and 92 are refused, by `vortex.pco` or `vortex.zstd`. ClickBench's 43 queries answer over the sample as over its rows in Parquet, on 1 and on 4 threads.
+The 5 layouts and 12 array encodings of that survey, `vortex.bool` and `vortex.varbin` (which the writer uses for booleans and binary values), `vortex.alp` and `vortex.alprd` (in which it puts nearly all floating-point numbers), and NULLs. Every column of the survey's sample of 1,000,000 rows reads as DuckDB reads it from Parquet, and so does every column of `hits`' first 500,000 rows written with columns that may be NULL. Of the compact writer's file, 13 columns read and 92 are refused, by `vortex.pco` or `vortex.zstd`. ClickBench's 43 queries answer over the sample as over its rows in Parquet, on 1 and on 4 threads.
 
 ## Design
 
@@ -51,6 +51,8 @@ What a file claims of its rows is believed, as Parquet's runs are: a column of o
 
 **What is not read is refused column by column.** `open` lists every column, each read or with why it is not, and a scan is made of columns that are read. Planning refuses a query that uses another, by its name, as it does one of a Parquet file or of a table in memory. An encoding is known only once a segment is read, so it is refused then.
 
+**A float is the one written, to the bit.** `vortex.alp` holds an integer and two exponents, and the value is the integer times one power of ten and then times another, rounded after each, in that order. One power of both would give other last bits. A NaN, an infinity, -0.0 and any number that does not come back exactly are patches over the rest. Whether a row is NULL is said by the integers, or the left parts of `vortex.alprd`, and a patch does not change it.
+
 ## In a query
 
 Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file is a third source of the scan task, beside Parquet and CSV ([vortex.md](../../vortex.md)). There is one graph, one scan task and one budget, and the reducers do not know which it was. The program carries what the footer says of the columns it reads, so a scan reads no footer.
@@ -75,4 +77,4 @@ Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file
 
 The values themselves are lent where the dictionary takes over 2 MiB, which is what a scan's computed columns are given room for, and where the output keeps rows, as each batch kept would copy the whole dictionary. They are made after the filter, for the rows that pass.
 
-Not built: numbers lent as places in a dictionary, and a filter over a run's value. Dates, decimals and the compact writer's encodings are refused. So are `vortex.alp` and `vortex.alprd`, in which the default writer put each of six kinds of `f64` column tried, and of `f32`: prices, whole numbers, coordinates and random ones. The survey's sample has no such column, so it did not show this.
+Not built: numbers lent as places in a dictionary, and a filter over a run's value. Dates, decimals and the compact writer's encodings are refused.

@@ -5,8 +5,12 @@ mod support;
 use support::{footer, scan, Rng, Run};
 
 fn small() -> Vec<u8> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small.vortex");
-    std::fs::read(path).expect("the fixture")
+    fixture("small")
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    std::fs::read(format!("{dir}/{name}.vortex")).expect("the fixture")
 }
 
 /// What DuckDB reads of the same rows.
@@ -87,7 +91,13 @@ fn a_file_short_of_bytes_anywhere_is_an_error_or_rows() {
 
 #[test]
 fn a_flipped_byte_is_an_error_or_rows() {
-    let file = small();
+    for name in ["small", "floats"] {
+        flip_bytes(name);
+    }
+}
+
+fn flip_bytes(name: &str) {
+    let file = fixture(name);
     let mut rng = Rng(7);
     // Anywhere, and then every eighth byte of the last 6 KiB, where the footer lies.
     let anywhere = std::iter::repeat_with(|| rng.below(file.len() as u64) as usize).take(300);
@@ -105,7 +115,7 @@ fn a_flipped_byte_is_an_error_or_rows() {
         }
         errors
     });
-    assert!(errors > 50, "damage found only {errors} times");
+    assert!(errors > 50, "{name}: damage found only {errors} times");
 }
 
 #[test]

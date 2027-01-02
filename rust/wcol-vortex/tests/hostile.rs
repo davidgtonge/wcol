@@ -7,7 +7,7 @@ mod support;
 
 use make::{Fb, File};
 use support::{batches, footer, text, Run};
-use wcol_data::WcolColumn;
+use wcol_data::{FloatValues, WcolColumn};
 
 const ROWS: usize = 4;
 
@@ -344,4 +344,294 @@ fn a_column_not_read_is_refused_alone() {
     // Both columns' rows in one segment.
     let why = "column d: damaged Vortex file: a segment in two layouts";
     assert_eq!(read(&beside(make::utf8(), flat()), 0), Err(why.into()));
+}
+
+/// The bits of the floats, `None` for NULL, of a file of `ROWS` of `width` bits that `root` holds.
+fn read_floats(width: usize, root: Fb, buffers: &[&[u8]]) -> Result<Vec<Option<u64>>, String> {
+    let segment = make::segment(root, buffers);
+    let column = make::flat(ROWS as u64, 0);
+    let file = File::of(make::float_type(width), ROWS as u64, column, vec![segment]).bytes();
+    let mut rows = Vec::new();
+    batches(&file, &[0], &Run::default(), |batch| {
+        let WcolColumn::F64 {
+            values, present, ..
+        } = batch.column(0)
+        else {
+            panic!("no floats");
+        };
+        rows.extend((0..batch.rows).map(|row| {
+            let bits = match values {
+                FloatValues::F32(values) => u64::from(values[row].to_bits()),
+                FloatValues::F64(values) => values[row].to_bits(),
+            };
+            (present[row] != 0).then_some(bits)
+        }));
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+/// What a test makes of an array of floats, and what it breaks: the integers or the left parts of
+/// `vortex.alp` and `vortex.alprd`, whose third row is NULL, and the patches over them.
+struct Floats {
+    width: usize,
+    metadata: Vec<u8>,
+    /// The patches there are said to be, and the rows they say they are of.
+    patches: u64,
+    rows: Vec<u8>,
+    values: Vec<u8>,
+    children: usize,
+}
+
+fn le<const N: usize>(numbers: &[u64]) -> Vec<u8> {
+    let bytes = numbers.iter().flat_map(|n| n.to_le_bytes()[..N].to_vec());
+    bytes.collect()
+}
+
+impl Floats {
+    /// The children after the first `before`: the patches' rows and values.
+    fn patched(&self, before: Vec<Fb>, first: u16) -> Vec<Fb> {
+        let mut children = before;
+        children.extend([numbers(first), numbers(first + 1)]);
+        children.truncate(self.children);
+        children
+    }
+
+    /// The metadata's own fields, and the patches' as field `number`.
+    fn metadata(&self, number: u8) -> Vec<u8> {
+        let patches = make::message(&[(1, self.patches)]);
+        [self.metadata.clone(), make::string(number, &patches)].concat()
+    }
+
+    /// 125, 250, NULL and 500, by the exponents 2 and 0, as `vortex.alp`.
+    fn alp(&self) -> Result<Vec<Option<u64>>, String> {
+        let valid = make::node(make::BOOL, Vec::new(), Vec::new(), &[1]);
+        let whole = make::node(make::PRIMITIVE, Vec::new(), vec![valid], &[0]);
+        let children = self.patched(vec![whole], 2);
+        let root = make::node(make::ALP, self.metadata(3), children, &[]);
+        let whole = match self.width {
+            32 => le::<4>(&[125, 250, 9, 500]),
+            _ => le::<8>(&[125, 250, 9, 500]),
+        };
+        let buffers = [&whole[..], &[0b1011], &self.rows, &self.values];
+        read_floats(self.width, root, &buffers)
+    }
+
+    /// Of `right` bits on the right and the codes 0, 1, NULL and 0 on the left, as `vortex.alprd`.
+    fn alprd(&self) -> Result<Vec<Option<u64>>, String> {
+        let valid = make::node(make::BOOL, Vec::new(), Vec::new(), &[1]);
+        let left = make::node(make::PRIMITIVE, Vec::new(), vec![valid], &[0]);
+        let children = self.patched(vec![left, numbers(2)], 3);
+        let root = make::node(make::ALPRD, self.metadata(5), children, &[]);
+        let right = match self.width {
+            32 => le::<4>(&[1, 2, 3, 4]),
+            _ => le::<8>(&[1, 2, 3, 4]),
+        };
+        let codes = le::<2>(&[0, 1, 99, 0]);
+        let buffers = [&codes[..], &[0b1011], &right, &self.rows, &self.values];
+        read_floats(self.width, root, &buffers)
+    }
+}
+
+/// An `alp` array of two patches: over its second row, and over its third, which stays NULL.
+fn alp(width: usize) -> Floats {
+    let (bits, nan) = (f64::to_bits, f32::to_bits(f32::NAN));
+    Floats {
+        width,
+        metadata: make::message(&[(1, 2)]),
+        patches: 2,
+        rows: vec![1, 2],
+        values: match width {
+            32 => le::<4>(&[u64::from(nan), 7]),
+            _ => le::<8>(&[bits(-0.0), 7]),
+        },
+        children: 3,
+    }
+}
+
+/// An `alprd` one of the same, whose left parts take 12 bits.
+fn alprd(width: usize) -> Floats {
+    Floats {
+        width,
+        metadata: alprd_metadata(width as u64 - 12, 2, &[0x3ff, 0x400], 1),
+        patches: 2,
+        rows: vec![1, 2],
+        values: le::<2>(&[0xabc, 7]),
+        children: 4,
+    }
+}
+
+fn alprd_metadata(right: u64, len: u64, left: &[u64], ptype: u64) -> Vec<u8> {
+    let entries: Vec<u8> = left
+        .iter()
+        .flat_map(|&entry| make::message(&[(0, entry)])[1..].to_vec())
+        .collect();
+    let (before, after) = (
+        make::message(&[(1, right), (2, len)]),
+        make::message(&[(4, ptype)]),
+    );
+    [before, make::string(3, &entries), after].concat()
+}
+
+#[test]
+fn floats_held_as_integers_read_to_the_bit() {
+    let of = |values: [f64; 2]| values.map(|value| Some(value.to_bits()));
+    let [first, last] = of([1.25, 5.0]);
+    let read = alp(64).alp();
+    assert_eq!(
+        read,
+        Ok(vec![first, Some((-0.0_f64).to_bits()), None, last])
+    );
+    let [first, nan, last] = [1.25, f32::NAN, 5.0].map(|value| Some(u64::from(value.to_bits())));
+    assert_eq!(alp(32).alp(), Ok(vec![first, nan, None, last]));
+}
+
+#[test]
+fn floats_held_in_two_parts_read_to_the_bit() {
+    for width in [32, 64] {
+        let of = |left: u64, right: u64| Some(left << (width - 12) | right);
+        let read = alprd(width).alprd();
+        let want = vec![of(0x3ff, 1), of(0xabc, 2), None, of(0x3ff, 4)];
+        assert_eq!(read, Ok(want), "{width}");
+        // The writer's own patches have a code of the dictionary under them, and a file's may not.
+        let whole = Floats {
+            metadata: alprd_metadata(width as u64 - 12, 1, &[0x3ff], 1),
+            ..alprd(width)
+        };
+        assert_refused(whole.alprd(), "a code past its dictionary");
+    }
+}
+
+/// What is wrong of either encoding's patches, and of the number of its children.
+#[test]
+fn damaged_patches_of_floats_are_errors() {
+    type Breaks = fn(Floats) -> Floats;
+    let broken: [(Breaks, &str); 9] = [
+        (
+            |of| Floats {
+                rows: vec![1, 1],
+                ..of
+            },
+            "patches out of order",
+        ),
+        (
+            |of| Floats {
+                rows: vec![1, 4],
+                ..of
+            },
+            "patches out of order",
+        ),
+        (
+            |of| Floats {
+                rows: vec![2, 1],
+                ..of
+            },
+            "patches out of order",
+        ),
+        (
+            |of| Floats { patches: 3, ..of },
+            "a buffer of another length than its array",
+        ),
+        (
+            |of| Floats {
+                patches: u64::MAX,
+                ..of
+            },
+            "a buffer of another length than its array",
+        ),
+        (
+            |of| Floats {
+                rows: vec![1],
+                ..of
+            },
+            "a buffer of another length than its array",
+        ),
+        (
+            |of| Floats {
+                values: vec![0; 3],
+                ..of
+            },
+            "a buffer of another length than its array",
+        ),
+        (
+            |of| Floats {
+                children: of.children - 1,
+                ..of
+            },
+            "an array lacks a child",
+        ),
+        (|of| Floats { children: 0, ..of }, "an array lacks a child"),
+    ];
+    for width in [32, 64] {
+        for (breaks, why) in &broken {
+            assert_refused(breaks(alp(width)).alp(), why);
+            assert_refused(breaks(alprd(width)).alprd(), why);
+        }
+    }
+}
+
+#[test]
+fn exponents_past_a_floats_are_errors() {
+    for (width, most) in [(32, 10), (64, 18)] {
+        for number in [1, 2] {
+            let of = |exponent| Floats {
+                metadata: make::message(&[(number, exponent)]),
+                ..alp(width)
+            };
+            assert!(of(most).alp().is_ok());
+            for past in [most + 1, 256, u64::MAX] {
+                assert_refused(of(past).alp(), "an exponent past its type's");
+            }
+        }
+    }
+}
+
+#[test]
+fn parts_of_floats_that_do_not_fit_are_errors() {
+    for width in [32, 64] {
+        let of = |right, len, left: &[u64], ptype| {
+            let metadata = alprd_metadata(right, len, left, ptype);
+            Floats {
+                metadata,
+                ..alprd(width)
+            }
+            .alprd()
+        };
+        let bits = width as u64;
+        let two = [0x3ff, 0x400];
+        assert!(of(bits - 12, 2, &two, 1).is_ok());
+        for right in [0, bits - 17, bits, 256 + bits - 12, u64::MAX] {
+            assert_refused(of(right, 2, &two, 1), "parts of an impossible width");
+        }
+        assert_refused(of(bits - 12, 2, &two, 2), "parts of an impossible width");
+        // More entries than the writer gives, fewer than it says, and one too wide.
+        assert_refused(
+            of(bits - 12, 9, &[1; 9], 1),
+            "parts of a dictionary of the wrong size",
+        );
+        assert_refused(
+            of(bits - 12, 3, &two, 1),
+            "parts of a dictionary of the wrong size",
+        );
+        assert_refused(
+            of(bits - 12, 2, &[1, 1 << 12], 1),
+            "a part wider than its bits",
+        );
+        let patch = Floats {
+            values: le::<2>(&[1 << 12, 7]),
+            ..alprd(width)
+        };
+        assert_refused(patch.alprd(), "a part wider than its bits");
+    }
+}
+
+#[test]
+fn integers_are_not_held_as_floats_are() {
+    for encoding in [make::ALP, make::ALPRD] {
+        let root = make::node(encoding, Vec::new(), vec![numbers(0), numbers(0)], &[]);
+        assert_refused(
+            read_numbers(make::u8_type(), root, &[&[0; ROWS]]),
+            "integers held as floats",
+        );
+    }
 }

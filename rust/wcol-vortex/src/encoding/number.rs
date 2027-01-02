@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use wcol_data::error::WcolResult;
 
-use super::{bitpacked, usize_of, Cache, Decoder, Shape};
+use super::{bitpacked, float, usize_of, Cache, Decoder, Shape};
 use crate::proto::{Message, Scalar};
 use crate::segment::{Encoding, Node};
 use crate::types::PType;
@@ -212,6 +212,8 @@ pub(crate) fn numbers<'a, T: Value>(
             }
         }
         Encoding::BitPacked => bitpacked::numbers(decoder, node, ptype, shape, range, out, cache)?,
+        Encoding::Alp => float::alp(decoder, node, ptype, shape, range, out, cache)?,
+        Encoding::AlpRd => float::alprd(decoder, node, ptype, shape, range, out, cache)?,
         Encoding::RunEnd => {
             let (runs, lengths) = decoder.runs(node, range)?;
             let count = usize_of(Message(node.metadata).uint(2)?)?;
@@ -281,7 +283,7 @@ pub(crate) fn numbers<'a, T: Value>(
                 Scalar::Null if shape.nullable => None,
                 _ => return Err(damaged("a fill of another type than its array")),
             };
-            let patches = decoder.patches(node, metadata, range)?;
+            let patches = decoder.patches(node, 0, metadata, shape, range)?;
             out.fill(fill, rows);
             patch(
                 decoder,
@@ -306,7 +308,7 @@ pub(super) fn out_from<T>(out: &mut Out<T>, start: usize) -> (&mut [T], &mut [u8
     (&mut out.values[start..], &mut out.present[start..])
 }
 
-/// Writes the patches of `node`, whose values are its second child, over a range's rows.
+/// Writes the patches of `node` over a range's rows.
 pub(super) fn patch<'a, T: Value>(
     decoder: Decoder<'a>,
     node: Node<'a>,
@@ -316,12 +318,29 @@ pub(super) fn patch<'a, T: Value>(
     into: &mut (&mut [T], &mut [u8]),
     cache: &mut Cache<Out<T>>,
 ) -> WcolResult<()> {
+    let values = patch_values(decoder, node, ptype, shape, patches, cache)?;
+    for (i, &row) in patches.rows.iter().enumerate() {
+        into.0[row] = values.values[i];
+        into.1[row] = values.present[i];
+    }
+    Ok(())
+}
+
+/// The values of `patches`, which are `node`'s.
+pub(super) fn patch_values<'a, T: Value>(
+    decoder: Decoder<'a>,
+    node: Node<'a>,
+    ptype: PType,
+    shape: Shape,
+    patches: &super::Patches,
+    cache: &mut Cache<Out<T>>,
+) -> WcolResult<Out<T>> {
     let mut values = Out::default();
     let of = Shape {
         len: patches.len,
         ..shape
     };
-    let child = decoder.child(node, 1)?;
+    let child = decoder.child(node, patches.values)?;
     numbers(
         decoder,
         child,
@@ -331,11 +350,7 @@ pub(super) fn patch<'a, T: Value>(
         &mut values,
         cache,
     )?;
-    for (i, &row) in patches.rows.iter().enumerate() {
-        into.0[row] = values.values[i];
-        into.1[row] = values.present[i];
-    }
-    Ok(())
+    Ok(values)
 }
 
 /// Marks NULL the rows of `range` that `node`'s validity child, if at `i`, says are.

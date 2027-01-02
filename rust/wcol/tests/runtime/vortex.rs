@@ -187,6 +187,26 @@ fn every_column_reads_as_over_parquet() {
     }
 }
 
+/// Most floats are held as integers or in two parts, with NaNs, infinities and zeros patched in.
+#[test]
+fn floats_answer_as_over_parquet() {
+    for sql in [
+        "SELECT SUM(f64_price), AVG(f32_price), MIN(f64_gauss), MAX(f32_random) FROM t",
+        "SELECT COUNT(f64_price_nulls), SUM(f64_price_nulls), SUM(f32_gauss_odd) FROM t WHERE f64_few > 1",
+        "SELECT COUNT(*) FROM t WHERE f64_odd > 500",
+        "SELECT COUNT(*), SUM(f64_whole) FROM t WHERE f32_odd_nulls <= 250.5 AND f64_price < 900",
+        "SELECT COUNT(*) FROM t WHERE f64_odd_nulls IS NULL AND f32_quarter_nulls IS NOT NULL",
+        "SELECT f64_quarter, COUNT(*) FROM t GROUP BY f64_quarter ORDER BY 2 DESC, 1 LIMIT 20",
+        "SELECT f32_few, f64_few, COUNT(*) FROM t GROUP BY f32_few, f64_few ORDER BY 3, 1, 2",
+        "SELECT f64_degrees, f32_degrees, f64_small, f32_large FROM t ORDER BY f64_degrees DESC LIMIT 9",
+        "SELECT COUNT(DISTINCT f64_odd), COUNT(DISTINCT f32_odd), COUNT(DISTINCT f64_gauss_odd) FROM t",
+    ] {
+        for threads in [1, 4] {
+            assert_same("floats", sql, &untyped(threads));
+        }
+    }
+}
+
 #[test]
 fn a_vortex_table_joins_a_parquet_one() {
     let tables = |left: &str, right: &str| {

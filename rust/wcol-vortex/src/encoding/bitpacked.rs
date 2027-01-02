@@ -133,7 +133,7 @@ pub(super) fn numbers<'a, T: Value>(
         } else {
             2
         };
-        let patches = decoder.patches(node, metadata, range.clone())?;
+        let patches = decoder.patches(node, 0, metadata, shape, range.clone())?;
         patch(
             decoder,
             node,

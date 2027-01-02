@@ -5,6 +5,7 @@
 //! [`Shape`].
 
 mod bitpacked;
+mod float;
 mod number;
 mod text;
 
@@ -268,35 +269,43 @@ impl<'a> Decoder<'a> {
         Ok((first..last + 1, rows))
     }
 
-    /// The patches, described by `metadata`, that fall in `range`: which of them, and each
-    /// one's row counted from the range's start. Their indices are `node`'s first child.
+    /// The patches of an array of `shape`, described by `metadata`, that fall in `range`: which of them, and each
+    /// one's row counted from the range's start. Their indices are `node`'s child `at`, and
+    /// their values the next.
     fn patches(
         self,
         node: Node<'a>,
+        at: usize,
         metadata: Message<'_>,
+        shape: Shape,
         range: Range<usize>,
     ) -> WcolResult<Patches> {
         let len = usize_of(metadata.uint(1)?)?;
         let offset = metadata.uint(2)?;
         let ptype = PType::from_code(metadata.uint(3)?)?;
-        let indices = self.child(node, 0)?;
+        let indices = self.child(node, at)?;
         let (from, to) = (
             offset.saturating_add(range.start as u64),
             offset.saturating_add(range.end as u64),
         );
         let first = self.partition(indices, ptype, len, |index| index < from)?;
         let end = self.partition(indices, ptype, len, |index| index < to)?;
-        if end < first || end - first > range.len() {
+        // None lies past the array's rows.
+        let past = range.end == shape.len && end < len;
+        if past || end < first || end - first > range.len() {
             return Err(damaged("patches out of order"));
         }
         let mut rows = Vec::with_capacity(end - first);
+        let mut next = from;
         for index in self.indices(indices, ptype, len, first..end)? {
-            if index < from || index >= to {
+            if index < next || index >= to {
                 return Err(damaged("patches out of order"));
             }
             rows.push((index - from) as usize);
+            next = index + 1;
         }
         Ok(Patches {
+            values: at + 1,
             len,
             which: first..end,
             rows,
@@ -309,6 +318,8 @@ impl<'a> Decoder<'a> {
 }
 
 struct Patches {
+    /// The child that holds their values.
+    values: usize,
     /// All the patches, of which [`Patches::which`] are in the range.
     len: usize,
     which: Range<usize>,

@@ -19,9 +19,7 @@ use wcol_remote::s3::{Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
-#[cfg(not(feature = "vortex"))]
-use crate::footer::vortex_not_built;
-use crate::footer::{footer_range, is_csv, is_vortex, not_parquet};
+use crate::footer::{footer_range, is_csv, not_parquet, starts_as_vortex};
 use crate::open_file::{elsewhere, Elsewhere, OpenFile, Place, RemoteVersion, ToOpen};
 use crate::query::{Table, Tables, REMOTE_READS};
 use wcol_host::run_native::RangeRead;
@@ -156,8 +154,7 @@ impl Stores {
     }
 }
 
-/// Refuse a `path` that names many files, by any of `wild`, or one that is read as CSV or
-/// Vortex.
+/// Refuse a `path` that names many files, by any of `wild`, or one that is read as CSV.
 fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
     let refused = |why| Err(WcolError::new(ErrorClass::Refused, why));
     if path.contains(wild) {
@@ -166,16 +163,6 @@ fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
     if is_csv(Path::new(path)) {
         return refused(
             "a CSV file is read only from this machine, not from S3 or a URL: copy it here first",
-        );
-    }
-    #[cfg(not(feature = "vortex"))]
-    if is_vortex(Path::new(path)) {
-        return Err(vortex_not_built());
-    }
-    #[cfg(feature = "vortex")]
-    if is_vortex(Path::new(path)) {
-        return refused(
-            "a Vortex file is read only from this machine, not from S3 or a URL: copy it here first",
         );
     }
     Ok(())
@@ -226,7 +213,13 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8], until: &Until) -> WcolRes
     let size = file.size();
     let at = (tail.last_chunk().ok_or_else(not_parquet))
         .and_then(|trailer| footer_range(trailer, size))
-        .map_err(named)?;
+        .map_err(|why| {
+            if starts_as_vortex(|first| file.read_exact_at(first, 0, until)) {
+                let why = "a Vortex file, which is not read from S3 or a URL";
+                return named(WcolError::new(ErrorClass::Refused, why));
+            }
+            named(why)
+        })?;
     let tail_from = size - tail.len() as u64;
     let held = &tail[at.start.saturating_sub(tail_from) as usize..(at.end - tail_from) as usize];
     let footer = match tail_from.checked_sub(at.start) {

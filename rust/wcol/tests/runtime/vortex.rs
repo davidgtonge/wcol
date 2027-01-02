@@ -167,6 +167,19 @@ fn a_file_of_no_row_answers() {
 }
 
 #[test]
+fn a_file_is_known_by_its_first_bytes_whatever_its_name() {
+    for (fixture, name) in [
+        ("small.vortex", "vortex.parquet"),
+        ("small.parquet", "parquet.vortex"),
+    ] {
+        let path = TempPath::new(name);
+        std::fs::copy(self::fixture(fixture), &path).unwrap();
+        let answer = table_answer(&path, "SELECT COUNT(*) FROM t", &untyped(1)).unwrap();
+        assert!(answer.ends_with("\"rows\":[[1100]]}"), "{answer}");
+    }
+}
+
+#[test]
 fn what_is_not_read_is_refused_by_name() {
     let (file, run) = (fixture("long.vortex"), run(1, FILE_BUDGET));
     let two = [("t", vec![file.clone(), file.clone()])];

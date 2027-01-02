@@ -258,8 +258,8 @@ pub fn lower_to_physical(
     Ok(WcolPhysicalPlan::Scans(plan))
 }
 
-/// `logical` over a file of CSV or Vortex or a table in memory of `splits`, each one's bytes and about its rows:
-/// a split is placed as a row group is, and none is left out, as nothing says what it holds.
+/// `logical` over a CSV or Vortex file or a table in memory of `splits`, each one's bytes and about
+/// its rows: a split is placed as a row group is, and none is left out, as nothing says what it holds.
 #[cfg(any(feature = "csv", feature = "native", feature = "vortex"))]
 pub fn lower_splits(
     logical: &WcolLogicalPlan,

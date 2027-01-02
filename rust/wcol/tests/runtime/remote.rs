@@ -259,6 +259,19 @@ fn a_file_elsewhere_that_is_not_parquet_is_named() {
 }
 
 #[test]
+fn a_vortex_file_elsewhere_is_refused_as_one() {
+    let small = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../wcol-vortex/tests/fixtures/small.vortex");
+    let server = serve_file(&small, |_| "\"1\"".into());
+    let ran = wcol(&[&format!("{server}/small"), "SELECT COUNT(*) FROM hits"]);
+    assert!(!ran.ok);
+    assert_eq!(
+        ran.err.trim_end(),
+        format!("{server}/small: a Vortex file, which is not read from S3 or a URL")
+    );
+}
+
+#[test]
 fn a_file_that_changes_under_a_query_fails_it() {
     let asked = AtomicU32::new(0);
     let server = serve_file(&hits(), move |_| {

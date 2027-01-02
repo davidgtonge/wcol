@@ -14,7 +14,8 @@ use wcol_predicate::Predicate;
 use wcol_vortex::{Action, Column, Config, Event, Filter, Scanner};
 
 use super::claims::{Claims, More};
-use super::program::vortex::{VortexInput, TEXT_BYTES};
+use super::program::scanner::Dictionaries;
+use super::program::vortex::{VortexInput, BUDGETS, TEXT_BYTES};
 use super::program::ScanProgram;
 use super::source::{Lent, Next};
 use crate::program::types::{ticket_after, READ_TICKETS};
@@ -24,8 +25,6 @@ pub struct VortexScan {
     splits: Vec<Range<u64>>,
     /// The splits it reads.
     claims: Claims,
-    /// The split being read.
-    split: usize,
     scanner: Scanner,
     /// Reads in flight, and the scanner's numbers of those that have landed, told to it one a step.
     reads: Vec<Read>,
@@ -55,6 +54,11 @@ impl VortexScan {
             batch_rows: program.batch_rows as usize,
             memory_bytes: usize::try_from(input.memory_bytes).unwrap_or(usize::MAX),
             text_bytes: TEXT_BYTES,
+            // Rows that are kept would each time copy the whole of a dictionary lent.
+            dictionary_bytes: match program.output.dictionaries() {
+                Dictionaries::Lent => BUDGETS.dictionary_bytes,
+                Dictionaries::Copied => 0,
+            },
         };
         let filter = Filter {
             predicates: fusion.specs,
@@ -66,7 +70,6 @@ impl VortexScan {
             source: input.source,
             splits: input.splits.clone(),
             claims: Claims::open(&program.source.claim_units, input.splits.len())?,
-            split: 0,
             scanner: Scanner::new(Arc::clone(&input.file), config, &filter)?,
             reads: Vec::new(),
             landed: VecDeque::new(),
@@ -132,7 +135,6 @@ impl VortexScan {
 
     fn next_split(&mut self) -> WcolResult<Next<'static>> {
         if let Some(split) = self.claims.ready.pop_front() {
-            self.split = split;
             self.scanner.start(self.splits[split].clone())?;
             return Ok(Next::Stepped);
         }
@@ -156,7 +158,7 @@ impl VortexScan {
         views.reserve_exact(columns.size_hint().1.unwrap_or(0));
         views.extend(columns);
         let selection = batch.selection;
-        let batch = WcolBatch::new(batch.rows, self.split as u32, views)?;
+        let batch = WcolBatch::new(batch.rows, batch.scope, views)?;
         Ok(Some((batch, selection)))
     }
 

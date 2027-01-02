@@ -5,13 +5,13 @@
 mod make;
 mod support;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use support::{batches, filtered, footer, Run};
 use wcol_data::mask::{each_row, is_set};
-use wcol_data::WcolColumn;
+use wcol_data::{DictEntries, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
-use wcol_vortex::{Batch, Counters, Filter};
+use wcol_vortex::{Batch, Counters, Filter, Type};
 
 fn fixture(name: &str) -> Vec<u8> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -25,8 +25,9 @@ fn value(column: &WcolColumn<'_>, row: usize) -> Option<String> {
     (column.present()[row] != 0).then(|| match column {
         WcolColumn::I64 { values, .. } => values.get(row).to_string(),
         WcolColumn::F64 { values, .. } => values.get(row).to_string(),
-        WcolColumn::Utf8 { .. } => String::from_utf8_lossy(column.text(row)).into_owned(),
-        WcolColumn::DictId { .. } => unreachable!("the scanner lends no dictionary ids"),
+        WcolColumn::Utf8 { .. } | WcolColumn::DictId { .. } => {
+            String::from_utf8_lossy(column.text(row)).into_owned()
+        }
     })
 }
 
@@ -192,7 +193,7 @@ fn rows_of_every_encoding_are_decoded_alone() {
                 continue;
             };
             let literal = match (held.parse::<i64>(), held.parse::<f64>()) {
-                _ if matches!(typed.ty, wcol_vortex::Type::Utf8) => Literal::Text(held.clone()),
+                _ if matches!(typed.ty, Type::Utf8) => Literal::Text(held.clone()),
                 (Ok(held), _) => Literal::Int(held),
                 (_, Ok(held)) => Literal::float(held),
                 _ => panic!("{held}: no value"),
@@ -558,4 +559,263 @@ fn a_predicate_that_no_kernel_tests_is_an_error() {
         ..Run::default()
     };
     assert!(batches(&file, &LONG, &run, |_| {}).is_err());
+}
+
+/// Rows that the file holds as places in a dictionary are lent so, and a dictionary keeps its scope
+/// for as long as batches have it: whoever remembers what it found of an entry finds it again.
+#[test]
+fn dictionaries_are_lent_once() {
+    let file = fixture("long");
+    let run = Run {
+        batch_rows: 1000,
+        ..Run::default()
+    };
+    let (mut scopes, mut lent, mut of) = (HashMap::new(), 0, 0);
+    batches(&file, &[WORD, PAGE], &run, |batch| {
+        of += 2;
+        for place in 0..2 {
+            let WcolColumn::DictId { dictionary, .. } = batch.column(place) else {
+                continue;
+            };
+            lent += 1;
+            let entries = DictEntries::copy(dictionary.as_entries());
+            let held = scopes
+                .entry((place, batch.scope))
+                .or_insert(entries.clone());
+            assert!(*held == entries, "a scope has one dictionary");
+        }
+    })
+    .expect("a scan");
+    assert!(
+        lent > 0 && scopes.len() * 8 < lent,
+        "{} scopes of {lent} in {of}",
+        scopes.len()
+    );
+}
+
+/// A dictionary past the most that is lent gives the same rows as their values, filtered or not.
+#[test]
+fn a_large_dictionary_is_not_lent() {
+    for name in ["long", "strings", "zones"] {
+        let file = fixture(name);
+        let columns = footer(&file, 1 << 16).expect("a footer").columns;
+        let text = |at: &usize| matches!(columns[*at].ty, Type::Utf8 | Type::Binary);
+        for at in (0..columns.len()).filter(text) {
+            for filter in [
+                Filter::default(),
+                by(vec![like(0, "%1%", true)]),
+                by(vec![is_null(0, true), like(0, "%2%", false)]),
+            ] {
+                let of = |dictionary_bytes| {
+                    let run = Run {
+                        dictionary_bytes,
+                        filter: filter.clone(),
+                        ..Run::default()
+                    };
+                    let mut lent = 0;
+                    let mut rows = Vec::new();
+                    batches(&file, &[at], &run, |batch| {
+                        lent += usize::from(matches!(batch.column(0), WcolColumn::DictId { .. }));
+                        rows_of(batch, &mut rows);
+                    })
+                    .expect("a scan");
+                    (rows, lent)
+                };
+                let (lent, values) = (of(1 << 30), of(0));
+                assert_eq!(values.1, 0);
+                assert!(lent.0 == values.0, "{name}, {}", columns[at].name);
+            }
+        }
+    }
+}
+
+/// Rows `codes` of a dictionary `a`, NULL and `c`, as an array and as a layout.
+fn coded(codes: &[u8]) -> [Vec<u8>; 2] {
+    let ends: Vec<u8> = [0_u32, 1, 1, 2]
+        .iter()
+        .flat_map(|n| n.to_le_bytes())
+        .collect();
+    let values = |from: u16| {
+        let ends = make::node(make::PRIMITIVE, Vec::new(), Vec::new(), &[from]);
+        let valid = make::node(make::BOOL, Vec::new(), Vec::new(), &[from + 2]);
+        make::node(
+            make::VARBIN,
+            make::message(&[(1, 2)]),
+            vec![ends, valid],
+            &[from + 1],
+        )
+    };
+    let places = || make::node(make::PRIMITIVE, Vec::new(), Vec::new(), &[0]);
+    let rows = codes.len() as u64;
+    let array = make::node(
+        make::DICT,
+        make::message(&[(1, 3)]),
+        vec![places(), values(1)],
+        &[],
+    );
+    let array = make::segment(array, &[codes, &ends, b"ac", &[0b101]]);
+    let of =
+        |column, segments| make::File::of(make::nullable_utf8(), rows, column, segments).bytes();
+    let children = make::Fb::Vector(vec![make::flat(3, 0), make::flat(rows, 1)]);
+    let layout = make::layout(make::DICTIONARY, rows, Vec::new(), children);
+    let segments = vec![
+        make::segment(values(0), &[&ends, b"ac", &[0b101]]),
+        make::segment(places(), &[codes]),
+    ];
+    [of(make::flat(rows, 0), vec![array]), of(layout, segments)]
+}
+
+/// A NULL of a dictionary's is a NULL row, which passes no test but that for NULL.
+#[test]
+fn a_rows_entry_may_be_null() {
+    for file in coded(&[0, 1, 2, 1]) {
+        let kept = |filter, dictionary_bytes| {
+            let run = Run {
+                filter: by(filter),
+                dictionary_bytes,
+                ..Run::default()
+            };
+            let (rows, ..) = read(&file, &[0], &run);
+            rows.into_iter()
+                .map(|mut row| row.remove(0))
+                .collect::<Vec<_>>()
+        };
+        let (a, c) = (Some("a".to_owned()), Some("c".to_owned()));
+        for most in [0, 1 << 20] {
+            assert_eq!(kept(vec![], most), [a.clone(), None, c.clone(), None]);
+            assert_eq!(kept(vec![like(0, "%a%", true)], most), vec![c.clone()]);
+            assert_eq!(
+                kept(vec![like(0, "%", false)], most),
+                [a.clone(), c.clone()]
+            );
+            assert_eq!(kept(vec![is_null(0, false)], most), [None, None]);
+        }
+    }
+}
+
+#[test]
+fn a_code_past_its_dictionary_is_an_error() {
+    for file in coded(&[0, 2, 3]) {
+        for dictionary_bytes in [0, 1 << 20] {
+            let run = Run {
+                dictionary_bytes,
+                ..Run::default()
+            };
+            assert!(batches(&file, &[0], &run, |_| {}).is_err());
+        }
+    }
+}
+
+/// What a filter finds of each entry, a byte for each test and one for a bound, is counted.
+#[test]
+fn what_a_filter_finds_of_a_dictionary_is_counted() {
+    let file = &coded(&[0, 2])[0];
+    let segment = footer(file, 1 << 16).expect("a footer").columns[0].chunks[0].segment;
+    let reads = |tests: usize, spare: usize| {
+        let run = Run {
+            batch_rows: 2,
+            memory_bytes: segment.len as usize + 2 * 5 + spare,
+            filter: by(vec![like(0, "%a%", false); tests]),
+            ..Run::default()
+        };
+        batches(file, &[0], &run, |_| {}).is_ok()
+    };
+    // Three entries of an end and a presence each, and two bytes of text.
+    let dictionary = 3 * 5 + 2;
+    for tests in [0, 1, 2] {
+        let least = dictionary + 3 * (tests + 1);
+        assert!(
+            reads(tests, least) && !reads(tests, least - 1),
+            "{tests} tests"
+        );
+    }
+}
+
+/// One dictionary that two segments of places share keeps its scope from the one to the other.
+#[test]
+fn a_dictionary_of_many_segments_has_one_scope() {
+    let ends: Vec<u8> = [0_u32, 1, 2].iter().flat_map(|n| n.to_le_bytes()).collect();
+    let places = || make::node(make::PRIMITIVE, Vec::new(), Vec::new(), &[0]);
+    let values = make::node(make::VARBIN, make::message(&[(1, 2)]), vec![places()], &[1]);
+    let segments = vec![
+        make::segment(values, &[&ends, b"ab"]),
+        make::segment(places(), &[&[0, 1]]),
+        make::segment(places(), &[&[1, 0]]),
+    ];
+    let chunks = make::Fb::Vector(vec![make::flat(2, 1), make::flat(2, 2)]);
+    let places = make::layout(make::CHUNKED, 4, Vec::new(), chunks);
+    let of = make::Fb::Vector(vec![make::flat(2, 0), places]);
+    let column = make::layout(make::DICTIONARY, 4, Vec::new(), of);
+    let file = make::File::of(make::utf8(), 4, column, segments).bytes();
+    let mut scopes = Vec::new();
+    batches(&file, &[0], &Run::default(), |batch| {
+        scopes.push(batch.scope)
+    })
+    .expect("a scan");
+    assert!(scopes.len() == 2 && scopes[0] == scopes[1], "{scopes:?}");
+}
+
+/// Dictionaries of as many entries one after another, of which a filter must remember nothing from
+/// one to the next: a column of four rows for each of `texts`, two entries of a byte in turn.
+fn dictionaries(texts: &[&[u8; 2]], layouts: bool) -> Vec<u8> {
+    let ends: Vec<u8> = [0_u32, 1, 2].iter().flat_map(|n| n.to_le_bytes()).collect();
+    let values = |from: u16| {
+        let ends = make::node(make::PRIMITIVE, Vec::new(), Vec::new(), &[from]);
+        make::node(
+            make::VARBIN,
+            make::message(&[(1, 2)]),
+            vec![ends],
+            &[from + 1],
+        )
+    };
+    let places = || make::node(make::PRIMITIVE, Vec::new(), Vec::new(), &[0]);
+    let (codes, mut segments, mut chunks) = ([0, 1, 0, 1], Vec::new(), Vec::new());
+    for &text in texts {
+        let first = segments.len() as u32;
+        if layouts {
+            segments.push(make::segment(values(0), &[&ends, text]));
+            segments.push(make::segment(places(), &[&codes]));
+            let of = make::Fb::Vector(vec![make::flat(2, first), make::flat(4, first + 1)]);
+            chunks.push(make::layout(make::DICTIONARY, 4, Vec::new(), of));
+        } else {
+            let children = vec![places(), values(1)];
+            let array = make::node(make::DICT, make::message(&[(1, 2)]), children, &[]);
+            segments.push(make::segment(array, &[&codes, &ends, text]));
+            chunks.push(make::flat(4, first));
+        }
+    }
+    let rows = 4 * texts.len() as u64;
+    let column = make::layout(make::CHUNKED, rows, Vec::new(), make::Fb::Vector(chunks));
+    make::File::of(make::utf8(), rows, column, segments).bytes()
+}
+
+#[test]
+fn what_is_found_of_one_dictionary_is_not_held_of_the_next() {
+    for layouts in [false, true] {
+        let file = dictionaries(&[b"ab", b"ba", b"cd", b"ac"], layouts);
+        for rows in [vec![], vec![0..2, 2..7, 7..16, 0..16]] {
+            let of = |filter| Run {
+                rows: rows.clone(),
+                filter,
+                ..Run::default()
+            };
+            let (all, ..) = read(&file, &[0], &of(Filter::default()));
+            let (kept, ..) = read(&file, &[0], &of(by(vec![like(0, "a", false)])));
+            let a = all.iter().filter(|row| text(row, 0) == Some("a"));
+            assert!(kept.iter().eq(a), "layouts: {layouts}, {kept:?}");
+
+            // Whoever reads the batches remembers by their scope, too.
+            let mut scopes = HashMap::new();
+            batches(&file, &[0], &of(Filter::default()), |batch| {
+                let WcolColumn::DictId { dictionary, .. } = batch.column(0) else {
+                    panic!("no dictionary");
+                };
+                let entries = DictEntries::copy(dictionary.as_entries());
+                let held = scopes.entry(batch.scope).or_insert(entries.clone());
+                assert!(*held == entries, "two dictionaries of one scope");
+            })
+            .expect("a scan");
+            assert!(scopes.len() >= 4);
+        }
+    }
 }

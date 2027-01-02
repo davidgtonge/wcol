@@ -75,10 +75,10 @@ impl Text {
     }
 
     /// Appends `source`'s rows that `rows` names, NULL where `valid` says so or `keep` drops them.
-    pub fn gather(
+    pub fn gather<T: Copy + Into<u64>>(
         &mut self,
         source: &Text,
-        rows: &[u64],
+        rows: &[T],
         valid: Option<&[u8]>,
         keep: Keep<'_>,
         room: &Room,
@@ -88,13 +88,66 @@ impl Text {
                 self.push(None, room)?;
                 continue;
             }
-            let row = usize_of(row)?;
+            let row = usize_of(row.into())?;
             if row >= source.present.len() {
                 return Err(damaged("a code past its dictionary"));
             }
             self.push(source.row(row), room)?;
         }
         Ok(())
+    }
+}
+
+/// The codes of a `vortex.dict` of text.
+pub(crate) struct Coded<'a> {
+    pub codes: Node<'a>,
+    pub ptype: PType,
+    pub shape: Shape,
+    /// The dictionary's entries.
+    len: usize,
+}
+
+impl<'a> Coded<'a> {
+    pub fn of(decoder: Decoder<'a>, node: Node<'a>, shape: Shape) -> WcolResult<Self> {
+        let metadata = Message(node.metadata);
+        let ptype = PType::from_code(metadata.uint(2)?)?;
+        if !ptype.is_unsigned() {
+            return Err(refused("a dictionary of signed codes"));
+        }
+        let nullable = metadata.field(3)?.map_or(Ok(shape.nullable), |_| {
+            metadata.uint(3).map(|flag| flag != 0)
+        })?;
+        Ok(Self {
+            codes: decoder.child(node, 0)?,
+            ptype,
+            shape: Shape {
+                len: shape.len,
+                nullable,
+            },
+            len: usize_of(metadata.uint(1)?)?,
+        })
+    }
+
+    /// The entries of `node`, whose codes these are, decoded once into `cache`.
+    pub fn entries<'c>(
+        &self,
+        decoder: Decoder<'a>,
+        node: Node<'a>,
+        shape: Shape,
+        cache: &'c mut Cache<Text>,
+    ) -> WcolResult<&'c Text> {
+        if !cache.contains_key(&node.key()) {
+            // An offset and a presence for each entry, before its bytes.
+            let len = self.len;
+            let fixed = len.saturating_mul(5);
+            decoder.room.take(fixed, "a dictionary")?;
+            let mut values = Text::default();
+            let of = Shape { len, ..shape };
+            let child = decoder.child(node, 1)?;
+            text(decoder, child, of, 0..len, Keep::ALL, &mut values, cache)?;
+            cache.insert(node.key(), values);
+        }
+        Ok(&cache[&node.key()])
     }
 }
 
@@ -132,41 +185,18 @@ pub(crate) fn text<'a>(
             (0..range.len()).try_for_each(|i| out.push(value.filter(|_| keep.has(i)), decoder.room))
         }
         Encoding::Dict => {
-            let metadata = Message(node.metadata);
-            let len = usize_of(metadata.uint(1)?)?;
-            let ptype = PType::from_code(metadata.uint(2)?)?;
-            if !ptype.is_unsigned() {
-                return Err(refused("a dictionary of signed codes"));
-            }
-            let nullable = metadata.field(3)?.map_or(Ok(shape.nullable), |_| {
-                metadata.uint(3).map(|flag| flag != 0)
-            })?;
+            let coded = Coded::of(decoder, node, shape)?;
             let mut codes = super::Out::<u64>::default();
-            let codes_shape = Shape {
-                len: shape.len,
-                nullable,
-            };
-            let child = decoder.child(node, 0)?;
             super::numbers(
                 decoder,
-                child,
-                ptype,
-                codes_shape,
+                coded.codes,
+                coded.ptype,
+                coded.shape,
                 range,
                 &mut codes,
                 &mut Cache::new(),
             )?;
-            if !cache.contains_key(&node.key()) {
-                // An offset and a presence for each entry, before its bytes.
-                let fixed = len.saturating_mul(5);
-                decoder.room.take(fixed, "a dictionary")?;
-                let mut values = Text::default();
-                let of = Shape { len, ..shape };
-                let child = decoder.child(node, 1)?;
-                text(decoder, child, of, 0..len, Keep::ALL, &mut values, cache)?;
-                cache.insert(node.key(), values);
-            }
-            let entries = &cache[&node.key()];
+            let entries = coded.entries(decoder, node, shape, cache)?;
             out.gather(
                 entries,
                 &codes.values,

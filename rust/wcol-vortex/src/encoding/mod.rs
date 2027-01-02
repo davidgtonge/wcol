@@ -21,7 +21,7 @@ use crate::segment::{ArrayId, Node, Segment};
 use crate::types::PType;
 
 pub(crate) use number::{numbers, Out, Value};
-pub(crate) use text::{text, Text};
+pub(crate) use text::{text, Coded, Text};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shape {

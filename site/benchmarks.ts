@@ -286,7 +286,7 @@ ${publishedTable}
       body: `${table(["CPU", "WCOL", "DuckDB", "WCOL / DuckDB", "WCOL faster on"], [ofRun("x86-64", x86), ofRun("arm64", arm)])}
 <p>The ratio is the geometric mean over the queries, with 10 ms added to each time, as ClickBench does. Each engine had 4 threads and 12 GiB of memory on a 4-vCPU GitHub machine. Times are the fastest of five runs, with the file's footer already read.</p>
 <p>WCOL's answers matched DuckDB's on ${matched(x86).length} queries. Q17 has a <code>LIMIT</code> without an <code>ORDER BY</code>, so it has many right answers and was only timed. It is also WCOL's largest lead: without it the ratios are ${meanText(matched(x86))} and ${meanText(matched(arm))}.</p>
-<p>Joins are another matter, and DuckDB is still faster at them. Over the 22 queries of TPC-H, most of which join tables, WCOL took 1.5 to 1.7 times as long as DuckDB in ${runLink("53154772016", "our own run")}. Its answers were all right.</p>
+<p>Joins are about level. Over the 22 queries of TPC-H, most of which join tables, WCOL took 0.91 to 0.93 times as long as DuckDB in ${runLink("53307916145", "our own run")}. DuckDB was faster on 7 or 8 of them. WCOL's answers were all right.</p>
 <p>From ${runLink(x86.run, "this CI run")} on ${dayText(x86.date)}, of commit ${commitLink(x86.commit)}. The numbers are in <a href="${MAIN}/docs/results/${x86.file}">one CSV file</a>.</p>`,
       parts: [
         {

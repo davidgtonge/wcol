@@ -65,4 +65,4 @@ Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file
 
 **A column's segment is asked for when a batch first needs it,** so one whose rows all fail is never read. Columns that are tested are read one after another and not at once, which is more waits for a source whose reads are slow. That was not measured.
 
-Not built: filters over encoded data (a dictionary's entries, a run's value), dictionary ids lent to the reducers as the Parquet scanner lends them, and zone maps to skip chunks. Dates, decimals and the compact writer's encodings are refused.
+Not built: filters over encoded data (a dictionary's entries, a run's value), dictionary ids lent to the reducers as the Parquet scanner lends them, and zone maps to skip chunks. Dates, decimals and the compact writer's encodings are refused. So are `vortex.alp` and `vortex.alprd`, in which the default writer put each of six kinds of `f64` column tried, and of `f32`: prices, whole numbers, coordinates and random ones. The survey's sample has no such column, so it did not show this.

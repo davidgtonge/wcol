@@ -10,7 +10,7 @@ It is [on crates.io](https://crates.io/crates/wcol-datafusion), for DataFusion 5
 
 ```toml
 [dependencies]
-wcol-datafusion = "0.3"
+wcol-datafusion = "0.4"
 ```
 
 To a program that has DataFusion already it adds WCOL's own crates and three small ones. WCOL itself

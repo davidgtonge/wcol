@@ -72,7 +72,7 @@ impl<'a> Runner<'a> {
         if self.memory == u64::MAX {
             return None;
         }
-        let memory = self.memory - held;
+        let memory = self.memory.saturating_sub(held);
         let floors = match check_budget(job.exec(), self.executor, memory) {
             Ok(floors) | Err(NativeError::OverBudget { floors, .. }) => floors,
             Err(_) => return None,
@@ -98,7 +98,7 @@ impl<'a> Runner<'a> {
             .collect();
         let memory = match self.memory {
             u64::MAX => u64::MAX,
-            memory => memory - tables.held(),
+            memory => memory.saturating_sub(tables.held()),
         };
         run_until_stopped(exec, &sources, self.executor, memory, self.stop, sink)
     }
@@ -375,8 +375,8 @@ pub(crate) struct Steps {
 
 /// Run `job`'s steps, which `request` planned, each through `run_graph`, and `plan` after each the
 /// job's next graph from the rows they printed and the tables they wrote, until the job's last is
-/// planned. Each graph, the last too, is one that `check` finds room for beside the bytes the steps'
-/// tables hold, if one of fewer tasks has it ([`fewer`]).
+/// planned. Each graph, the last too, is one that `check` finds room for beside the bytes the steps
+/// hold, if one of fewer tasks has it ([`fewer`]).
 ///
 /// The sets that joins imply take memory, and spare only time: a job refused with them runs again
 /// from its start without.
@@ -449,7 +449,9 @@ fn run_each(
         steps.push(if table_graph(exec).is_some() {
             tables.footers(before)?
         } else {
-            graph.take_root()?
+            let rows = graph.take_root()?;
+            tables.print(rows.len());
+            rows
         });
         graphs.push(graph);
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
@@ -716,7 +718,7 @@ mod tests {
             groups("WatchID", "decimals.parquet", "id", "<> 3"),
             Some(false)
         );
-        // A set may have 99, half as many as `SearchEngineID` can by its footer.
+        // A set may have 138, seven in ten of what `SearchEngineID` can by its footer.
         let few = groups(
             "SearchEngineID",
             "decimals.parquet",
@@ -728,7 +730,7 @@ mod tests {
             "SearchEngineID",
             "decimals.parquet",
             "id",
-            "BETWEEN 1 AND 120",
+            "BETWEEN 1 AND 160",
         );
         assert_eq!(many, None);
         // 22 counters in 200 rows, and ids drawn at random, which many rows may share.
@@ -778,6 +780,20 @@ mod tests {
         let given = ran.unwrap().ok().unwrap().take_root().unwrap();
         let steps = [given.as_slice()];
         let tested = plan_next(&request, &steps).unwrap();
+
+        // The scans that test for the set share one of it.
+        let ExecutionPlan::Graph(graph) = tested.exec() else {
+            panic!("one node runs it");
+        };
+        let sets: Vec<_> = (graph.tasks.iter())
+            .filter_map(|task| match &task.program {
+                TaskProgram::Scan(scan) => Some(scan.sets()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(sets.len() > 1, "{} sets", sets.len());
+        assert!((sets.iter()).all(|set| Arc::ptr_eq(&set.words, &sets[0].words)));
 
         let no_sets = Savings {
             sets: Sets::LeftOut,

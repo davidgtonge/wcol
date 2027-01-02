@@ -12,11 +12,11 @@ use crate::plan::column_types::{key_kind, typed_step};
 use crate::plan::job_plan::take_footers;
 use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::query_dispatch::Table;
-use crate::plan::sql_parser::{NumberKind, OutputItem, TableShape};
+use crate::plan::sql_parser::{KeyKind, NumberKind, OutputItem, TableShape};
 use crate::plan::table_files::{TableFile, TableFiles};
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::ResultColumn;
-use wcol_parquet::Plan;
+use wcol_parquet::{Leaf, Plan};
 
 /// The tables a job's graphs read: its own, in its request's order, then each table step's, in
 /// the order the steps ran.
@@ -81,11 +81,25 @@ impl SourceTable {
     /// footers: it has room for as many integers as there are rows, and not for many times more,
     /// as ids drawn at random do, which many rows may share.
     pub(crate) fn looks_like_key(&self, name: &str) -> bool {
-        let leaves = (self.files.first()).map_or(&[][..], |(_, file)| file.leaves());
-        let at = (leaves.iter()).position(|leaf| leaf.name.eq_ignore_ascii_case(name));
-        let integers = at.and_then(|at| integers_between(&self.files, at));
+        let integers = self.integers_between(name);
         let rows = self.files().rows();
         integers.is_some_and(|integers| (rows..=rows.saturating_mul(8)).contains(&integers))
+    }
+
+    /// [`integers_between`] of column `name`.
+    pub(crate) fn integers_between(&self, name: &str) -> Option<u64> {
+        integers_between(&self.files, self.leaf(name)?.0)
+    }
+
+    /// What column `name` is as a join's key ([`key_kind`]).
+    pub(crate) fn key_kind(&self, name: &str) -> Option<KeyKind> {
+        key_kind(self.leaf(name)?.1)
+    }
+
+    /// Column `name`, and its place.
+    fn leaf(&self, name: &str) -> Option<(usize, &Leaf)> {
+        let mut leaves = self.files.first()?.1.leaves().iter().enumerate();
+        leaves.find(|(_, leaf)| leaf.name.eq_ignore_ascii_case(name))
     }
 
     /// Whether it is one of the job's own, not one a step wrote.

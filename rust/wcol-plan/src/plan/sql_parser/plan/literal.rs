@@ -14,6 +14,7 @@ use wcol_predicate::Literal;
 pub(in crate::plan::sql_parser) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
         Expr::Int(value) => Some(Literal::Int(*value)),
+        Expr::Ints(bits) => Some(Literal::Ints(bits.clone())),
         Expr::Number(number) => number.double().map(Literal::float),
         Expr::Str(value) => Some(Literal::Text(value.to_string())),
         Expr::Binary {

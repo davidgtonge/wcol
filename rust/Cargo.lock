@@ -1323,6 +1323,7 @@ dependencies = [
  "wcol-exec",
  "wcol-host",
  "wcol-plan",
+ "wcol-predicate",
 ]
 
 [[package]]

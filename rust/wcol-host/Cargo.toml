@@ -26,6 +26,8 @@ libmimalloc-sys = { version = "3.7.3", optional = true }
 [dev-dependencies]
 # The floors' tests build a reducer.
 wcol-aggregate = { path = "../wcol-aggregate" }
+# And those of a scan, its filter.
+wcol-predicate = { path = "../wcol-predicate" }
 # The crate's own tests, with the fakes they use (`test-support`).
 wcol-host = { path = ".", features = ["test-support"] }
 

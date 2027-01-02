@@ -233,7 +233,7 @@ fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
                 column,
                 values,
                 negated: false,
-            }] => (*column, values.as_slice()),
+            }] if !matches!(values[..], [Literal::Ints(_)]) => (*column, values.as_slice()),
             _ => return None,
         };
         let (listed, all) = list.get_or_insert_with(|| (column, Vec::new()));

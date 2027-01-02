@@ -74,6 +74,7 @@ impl<'a> Names<'_, 'a> {
     fn answer(self, subquery: &Subquery<'a>) -> Option<Vec<Expr<'a>>> {
         match self.answers.get(subquery.id)? {
             Answer::Values(values) => Some(values.iter().map(|value| value.expr()).collect()),
+            Answer::Ints(bits) => Some(vec![Expr::Ints(bits.clone())]),
             Answer::Table(_) | Answer::Merged => None,
         }
     }
@@ -487,6 +488,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         Expr::Star
         | Expr::StarBut(_)
         | Expr::Int(_)
+        | Expr::Ints(_)
         | Expr::Number(_)
         | Expr::Str(_)
         | Expr::Null

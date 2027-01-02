@@ -5,14 +5,16 @@ use std::error::Error;
 use std::fmt;
 use std::iter::successors;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::SchemaRef;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{internal_err, DataFusionError, Result};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_common::{internal_err, DataFusionError, Result, Statistics};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion_physical_plan::execution_plan::{
@@ -21,6 +23,7 @@ use datafusion_physical_plan::execution_plan::{
 use datafusion_physical_plan::metrics::{
     CustomMetricValue, ExecutionPlanMetricsSet, MetricBuilder, MetricValue, MetricsSet,
 };
+use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -138,6 +141,22 @@ impl ExecutionPlan for WcolExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    /// Of a part, those of DataFusion's own plan for the same rows: it orders a join of them as it
+    /// would without WCOL.
+    fn statistics_from_inputs(
+        &self,
+        _: &[Arc<Statistics>],
+        _: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        match &self.asked_for {
+            For::Itself => Ok(Arc::new(Statistics::new_unknown(&self.schema))),
+            // All of its partitions, which are one here.
+            For::Part { instead, .. } => {
+                StatisticsContext::new().compute_arc(instead, &StatisticsArgs::new())
+            }
+        }
     }
 
     fn execute(&self, _: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
@@ -269,10 +288,17 @@ impl CustomMetricValue for Why {
     }
 }
 
-/// As much of `most` bytes as the pool of `context` gives, by halves, and how much that is.
+/// Held to look at a pool and take of it: two queries that looked at once would take all of it.
+static TAKING: Mutex<()> = Mutex::new(());
+
+/// As much of `most` bytes as the pool of `context` gives, by halves, and how much that is. At least
+/// as much stays free: what is above WCOL's part, and other queries, fail where nothing is left.
 fn reserved(most: u64, context: &TaskContext) -> Result<(MemoryReservation, u64)> {
-    let consumer = MemoryConsumer::new("WcolExec").with_can_spill(true);
-    let held = consumer.register(context.memory_pool());
+    let pool = context.memory_pool();
+    // Not as one that can spill: it does, but to stay within this, and never to give some back.
+    let held = MemoryConsumer::new("WcolExec").register(pool);
+    let _taking = TAKING.lock().unwrap_or_else(PoisonError::into_inner);
+    let most = half_free(pool.as_ref()).map_or(most, |half| half.min(most));
     let mut halves = successors(Some(most), |bytes| Some(bytes / 2));
     let given = halves
         .by_ref()
@@ -282,8 +308,16 @@ fn reserved(most: u64, context: &TaskContext) -> Result<(MemoryReservation, u64)
         Some(bytes) => Ok((held, bytes)),
         None => Err(failed(WcolError::new(
             ErrorClass::Refused,
-            format!("the memory pool has less than {LEAST_MEMORY} bytes left for WCOL"),
+            format!("half of what the memory pool has left is under {LEAST_MEMORY} bytes"),
         ))),
+    }
+}
+
+/// Half of what `pool` has left, if it has a limit.
+fn half_free(pool: &dyn MemoryPool) -> Option<u64> {
+    match pool.memory_limit() {
+        MemoryLimit::Finite(bytes) => Some(bytes.saturating_sub(pool.reserved()) as u64 / 2),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => None,
     }
 }
 
@@ -321,6 +355,8 @@ fn as_table(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
 mod tests {
     use super::*;
     use arrow_schema::ArrowError;
+    use datafusion_execution::memory_pool::GreedyMemoryPool;
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
     #[test]
     fn only_a_refusal_has_another_plan_run() {
@@ -337,5 +373,33 @@ mod tests {
             assert_eq!(refusal(&within).is_some(), is_one, "{class:?}");
         }
         assert!(refusal(&DataFusionError::Internal("why".into())).is_none());
+    }
+
+    #[test]
+    fn what_a_query_takes_leaves_as_much_for_others() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+        let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool));
+        let context = TaskContext::default().with_runtime(Arc::new(runtime.build().unwrap()));
+        let taken = |most: u64| reserved(most, &context).map(|(held, bytes)| (bytes >> 20, held));
+
+        let (few, held) = taken(100 << 20).unwrap();
+        assert_eq!((few, pool.reserved()), (100, 100 << 20));
+        drop(held);
+        let one_by_one: Vec<_> = (0..5).map_while(|_| taken(512 << 20).ok()).collect();
+        let sizes: Vec<u64> = one_by_one.iter().map(|(mib, _)| *mib).collect();
+        assert_eq!(sizes, [512, 256, 128, 64]);
+        drop(one_by_one);
+
+        let at_once: Vec<_> = std::thread::scope(|threads| {
+            let of_each = [(); 16].map(|()| threads.spawn(|| taken(512 << 20).ok()));
+            of_each
+                .into_iter()
+                .filter_map(|one| one.join().unwrap())
+                .collect()
+        });
+        assert_eq!(at_once.len(), 4);
+        assert_eq!(pool.reserved(), 960 << 20);
+        drop(at_once);
+        assert_eq!(pool.reserved(), 0);
     }
 }

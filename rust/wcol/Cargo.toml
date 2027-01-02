@@ -195,6 +195,11 @@ path = "tests/runtime/changed_files.rs"
 required-features = ["native"]
 
 [[test]]
+name = "joined_keys"
+path = "tests/runtime/joined_keys.rs"
+required-features = ["native"]
+
+[[test]]
 name = "query_rows"
 path = "tests/runtime/query_rows.rs"
 required-features = ["native"]

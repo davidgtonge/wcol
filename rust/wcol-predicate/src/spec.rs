@@ -3,6 +3,8 @@
 
 use wcol_data::float_key::float_key;
 
+use crate::list::Bits;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
     Eq,
@@ -61,6 +63,9 @@ pub enum Literal {
     Int(i64),
     Float(u64),
     Text(String),
+    /// Many integers at once, the one value of an `IN`'s list: a set of a join's keys, which every
+    /// scan that tests for it shares.
+    Ints(Bits),
 }
 
 impl Literal {
@@ -180,9 +185,11 @@ impl Predicate {
                 values,
                 negated: false,
                 ..
-            } => values
-                .iter()
-                .any(|value| !matches!(value, Literal::Int(value) if !(min..=max).contains(value))),
+            } => values.iter().any(|value| match value {
+                Literal::Int(value) => (min..=max).contains(value),
+                Literal::Ints(bits) => bits.any_within(min, max),
+                Literal::Float(_) | Literal::Text(_) => true,
+            }),
             Self::Compare { .. }
             | Self::In { .. }
             | Self::Like { .. }

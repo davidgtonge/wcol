@@ -132,6 +132,7 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         | Expr::Ident(_)
         | Expr::Qualified { .. }
         | Expr::Int(_)
+        | Expr::Ints(_)
         | Expr::Number(_)
         | Expr::Str(_)
         | Expr::Subquery(_)
@@ -198,6 +199,7 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
         | Expr::Ident(_)
         | Expr::Qualified { .. }
         | Expr::Int(_)
+        | Expr::Ints(_)
         | Expr::Number(_)
         | Expr::Str(_)
         | Expr::Subquery(_)

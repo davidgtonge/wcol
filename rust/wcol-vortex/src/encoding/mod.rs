@@ -6,6 +6,7 @@
 
 mod bitpacked;
 mod float;
+mod logical;
 mod number;
 mod text;
 
@@ -13,6 +14,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
+use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 
@@ -127,6 +129,8 @@ pub(crate) struct Decoder<'a> {
     pub room: &'a Room,
     /// The searches of run ends or patch indices this decoding is within.
     searches: u8,
+    /// In a column of timestamps, how many of its units a second has.
+    second: Option<i64>,
 }
 
 /// A searched array may itself be patched, and no more: each level multiplies the work.
@@ -139,7 +143,17 @@ impl<'a> Decoder<'a> {
             ids,
             room,
             searches: 0,
+            second: None,
         }
+    }
+
+    /// The same of an array of a column of `logical`.
+    pub fn of(self, logical: Logical) -> Self {
+        let second = match logical {
+            Logical::Timestamp { unit, .. } => Some(10_i64.pow(u32::from(unit.digits()))),
+            _ => None,
+        };
+        Self { second, ..self }
     }
 
     /// Whether this decoding is a step of a search.
@@ -300,9 +314,9 @@ impl<'a> Decoder<'a> {
         Ok((first..first + rows.len(), rows))
     }
 
-    /// The patches of an array of `shape`, described by `metadata`, that fall in `range`: which of them, and each
-    /// one's row counted from the range's start. Their indices are `node`'s child `at`, and
-    /// their values the next.
+    /// The patches of an array of `shape`, described by `metadata`, that fall in `range`: which of
+    /// them, and each one's row counted from the range's start. Their indices are `node`'s child
+    /// `at`, and their values the next.
     fn patches(
         self,
         node: Node<'a>,

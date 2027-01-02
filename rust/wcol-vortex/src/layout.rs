@@ -3,6 +3,7 @@
 
 use std::mem;
 
+use wcol_data::catalog::Logical;
 use wcol_data::error::WcolResult;
 
 use crate::encoding::check_codes;
@@ -21,6 +22,8 @@ pub struct Column {
     pub id: u32,
     pub name: String,
     pub ty: Type,
+    /// What they mean beyond that, as Parquet has it of the same values.
+    pub logical: Logical,
     pub nullable: bool,
     /// All of its rows, in order.
     pub chunks: Vec<Chunk>,

@@ -10,8 +10,8 @@
 //!
 //! [`Config::memory_bytes`] bounds the segments held, the dictionaries decoded, the batch and
 //! the text on the way to it. Not counted: the numbers a decoder holds on its way (run ends,
-//! offsets, patches), which are eight bytes for each row of the batch, or entry of a dictionary,
-//! and each level of an array; and what a vector holds past its length.
+//! offsets, patches, the parts of a time), which are eight bytes for each row of the batch, or
+//! entry of a dictionary, and each level of an array; and what a vector holds past its length.
 
 use std::mem;
 use std::ops::Range;
@@ -1122,7 +1122,7 @@ fn decode_column(
         len,
         nullable: column.nullable,
     };
-    let decoder = Decoder::new(parsed(&mut planned.slot)?, ids, room);
+    let decoder = Decoder::new(parsed(&mut planned.slot)?, ids, room).of(column.logical);
     let root = decoder.root()?;
     let array = Array {
         decoder,
@@ -1249,7 +1249,7 @@ fn decode_dictionary(
         len,
         nullable: column.nullable,
     };
-    let decoder = Decoder::new(parsed(&mut planned.dictionary_slot)?, ids, room);
+    let decoder = Decoder::new(parsed(&mut planned.dictionary_slot)?, ids, room).of(column.logical);
     let root = decoder.root()?;
     fn values<'a, T: Value>(
         decoder: Decoder<'a>,

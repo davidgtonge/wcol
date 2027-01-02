@@ -228,6 +228,87 @@ def floats(rng):
     return pa.table(columns)
 
 
+def dates(rng):
+    """Dates, times, timestamps of each unit and decimals, from before 1970 and after."""
+    rows = 3000
+    columns = {}
+
+    def column(name, kind, values, some_null=True):
+        columns[name] = pa.array(values, kind)
+        if some_null:
+            columns[f"{name}_nulls"] = pa.array(nulls(rng, values), kind)
+
+    def each(value):
+        return [value() for _ in range(rows)]
+
+    day = lambda: rng.randrange(-9000, 20_000)
+    column("date", pa.date32(), each(day))
+    column("date_runs", pa.date32(), runs(rng, day, 40)[:rows], False)
+    column("date_constant", pa.date32(), [-1] * rows, False)
+    for unit, second in [("s", 1), ("ms", 10**3), ("us", 10**6), ("ns", 10**9)]:
+        # Until 2033, and from 1938.
+        seconds = lambda: rng.randrange(-(10**9), 2 * 10**9)
+        kind = pa.timestamp(unit)
+        column(f"at_{unit}", kind, each(lambda: seconds() * second + rng.randrange(second)))
+        column(f"at_{unit}_whole", kind, each(lambda: seconds() * second))
+        column(f"at_{unit}_days", kind, each(lambda: day() * 86_400 * second), False)
+        if unit != "s":
+            kind = pa.time32(unit) if unit == "ms" else pa.time64(unit)
+            column(f"time_{unit}", kind, each(lambda: rng.randrange(86_400 * second)))
+            column(f"time_{unit}_whole", kind, each(lambda: rng.randrange(86_400) * second), False)
+    zoned = pa.timestamp("us", "America/New_York")
+    column("zoned", zoned, each(lambda: rng.randrange(2 * 10**15)))
+    column("zoned_whole", zoned, each(lambda: rng.randrange(2 * 10**9) * 10**6), False)
+    micros = pa.timestamp("us")
+    column("at_each_second", micros, [(1_300_000_000 + i) * 10**6 for i in range(rows)], False)
+    column("at_constant", micros, [-1] * rows, False)
+    column("at_null", micros, [None] * rows, False)
+    column("at_few", micros, each(lambda: rng.choice([-1, 10**15, 1_234_567_890_123_456])))
+    column("at_mostly_null", micros, each(lambda: day() * 10**9 if rng.random() < 0.02 else None), False)
+    for precision, scale in [(4, 2), (9, 2), (12, 0), (18, 4)]:
+        kind = pa.decimal128(precision, scale)
+        digits = lambda value: [decimal.Decimal(v).scaleb(-scale, WIDE) for v in value]
+        most = 10**precision
+        name = f"decimal_{precision}_{scale}"
+        column(name, kind, digits(each(lambda: rng.randrange(1 - most, most))))
+        column(f"{name}_small", kind, digits(each(lambda: rng.randrange(-900, 1000))))
+        column(f"{name}_constant", kind, digits([7 - most] * rows), False)
+        few = [rng.randrange(most) for _ in range(4)]
+        column(f"{name}_few", kind, digits(each(lambda: rng.choice(few))))
+        column(f"{name}_mostly", kind, digits(each(lambda: rng.randrange(1, most) if rng.random() < 0.02 else 5)), False)
+        column(f"{name}_runs", kind, digits(runs(rng, lambda: rng.randrange(most), 40)[:rows]), False)
+    return pa.table(columns)
+
+
+def spans(rng):
+    """Three zones of 8,192 rows, and 1,000 more, of the types that are stored as numbers."""
+    zone = 8192
+    at = [i // zone for i in range(3 * zone + 1000)]
+    second = lambda z: (z - 1) * 10**8 + rng.randrange(8)
+    return pa.table(
+        {
+            "id": pa.array(range(len(at)), pa.int64()),
+            "day": pa.array([1000 * z + rng.randrange(8) - 1500 for z in at], pa.date32()),
+            "time": pa.array([z * 10**10 + rng.randrange(8) for z in at], pa.time64("us")),
+            "at": pa.array([second(z) * 10**6 + rng.randrange(8) for z in at], pa.timestamp("us")),
+            "whole": pa.array([None if z == 1 else second(z) * 10**9 for z in at], pa.timestamp("ns")),
+            "price": pa.array([decimal.Decimal(1000 * z + rng.randrange(8) - 1500) / 100 for z in at], pa.decimal128(9, 2)),
+            "amount": pa.array([decimal.Decimal((z - 1) * 10**14 + rng.randrange(8)) / 100 for z in at], pa.decimal128(18, 2)),
+        }
+    )
+
+
+def stored(column):
+    """`column` as the integers it is stored as, if it is of a type that is."""
+    kind = column.type
+    if pa.types.is_decimal(kind):
+        digits = [None if v is None else int(v.scaleb(kind.scale, WIDE)) for v in column.to_pylist()]
+        return pa.array(digits, pa.int64())
+    if pa.types.is_temporal(kind):
+        return column.cast(pa.int32() if kind.bit_width == 32 else pa.int64()).cast(pa.int64())
+    return column
+
+
 def mixed(rng):
     """Columns that are read among some of types that are not."""
     rows = 500
@@ -251,11 +332,12 @@ def write(here, name, table, edition=EDITION, keep=False, digest=True):
 
     with tempfile.TemporaryDirectory() as scratch:
         parquet = pathlib.Path(scratch) / "rows.parquet"
-        pq.write_table(table, parquet)
+        integers = pa.table([stored(column) for column in table.columns], table.column_names)
+        pq.write_table(integers, parquet)
         if digest:
             (here / f"{name}.digests").write_text(digests(parquet))
         if keep:
-            pq.write_table(table, here / f"{name}.parquet", compression="zstd")
+            pq.write_table(table, here / f"{name}.parquet", compression="zstd", store_decimal_as_integer=True)
     reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
     options = vortex.io.VortexWriteOptions.default().with_edition(edition)
     options.write(reader, str(here / f"{name}.vortex"))
@@ -279,6 +361,8 @@ def main():
     write(here, "long", long(random.Random(7)), keep=True)
     write(here, "zones", zones(random.Random(8)), keep=True)
     write(here, "floats", floats(random.Random(10)), keep=True)
+    write(here, "dates", dates(random.Random(11)), keep=True)
+    write(here, "spans", spans(random.Random(12)), keep=True)
     write(here, "mixed", mixed(random.Random(9)), keep=True, digest=False)
     write(here, "empty", numbers(random.Random(3)).slice(0, 0))
     write(here, "one_row", strings(random.Random(4)).slice(0, 1))

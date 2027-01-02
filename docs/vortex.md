@@ -55,8 +55,9 @@ more for each scan.
 
 ## What is read
 
-Files as the default writer of Vortex gives them for numbers, booleans and text, NULLs included, of
-the frozen edition `core2026.08.1`. Tested with files of `vortex-data` 0.99.0.
+Files as the default writer of Vortex gives them for numbers, booleans, text, dates, times and
+decimals, NULLs included, of the frozen edition `core2026.08.1`. Tested with files of `vortex-data`
+0.99.0.
 
 | The file's type | In a query |
 |---|---|
@@ -66,6 +67,13 @@ the frozen edition `core2026.08.1`. Tested with files of `vortex-data` 0.99.0.
 | `f32`, `f64` | FLOAT, DOUBLE |
 | `utf8` | VARCHAR |
 | `binary` | BLOB |
+| `vortex.date` in days | DATE |
+| `vortex.time` in milliseconds, microseconds or nanoseconds | TIME |
+| `vortex.timestamp` in any unit | TIMESTAMP, and in UTC if it has a time zone |
+| `decimal` of up to 18 digits | DECIMAL |
+
+A query reads each as it reads the same values of a Parquet file. Zones are passed over by dates,
+times and decimals as by whole numbers.
 
 `--types COLUMN=DATE` or `TIMESTAMP_S` reads whole numbers as dates or times, as it does in a
 Parquet file.
@@ -74,7 +82,8 @@ Parquet file.
 
 Each with a message that names it:
 
-- A column of another type, such as a date, a time, a decimal, `u64`, a list or a struct. The file
+- A column of another type: `u64`, `f16`, a list, a struct, another extension type, a decimal of
+  over 18 digits or with a scale below 0, a date in milliseconds, or a time in seconds. The file
   opens, and a query is refused when it uses the column, as `SELECT *` does.
 - A column in a layout or an encoding that is not read, such as the `vortex.pco` and `vortex.zstd` of
   the compact writer. The query is refused when it reads that column.

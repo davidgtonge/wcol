@@ -97,6 +97,8 @@ A decimal is a type of its own, with a precision and a scale. It comes as `decim
 
 `u64` came as `primitive` and `f16` in a dictionary layout. The zone maps of all these types have bounds of the column's own type and encodings.
 
+**An array sliced before it is written** is encoded again, so no file by this writer has one that starts within a block or has patches of rows outside it. That was seen of bit-packed, ALP, ALP-RD and sparse arrays of 5,000 rows, cut to 3,700. The format has an offset for each, which is read.
+
 ## Decision
 
 Read the default writer's files, and pin to `core2026.08.1`, the oldest frozen edition that has `vortex.onpair`. Every ID outside it, and every ID of it that is not read yet, is refused by name. The compact writer's `pco` and `zstd` are left out. The design is in [vortex-scanner.md](../decisions/vortex-scanner.md).

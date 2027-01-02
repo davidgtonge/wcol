@@ -5,7 +5,7 @@ use std::ops::Range;
 use wcol_data::error::WcolResult;
 use wcol_data::holds_null;
 
-use super::{bitpacked, float, usize_of, Cache, Decoder, Shape};
+use super::{bitpacked, float, logical, usize_of, Cache, Decoder, Shape};
 use crate::proto::{Message, Scalar};
 use crate::segment::{Encoding, Node};
 use crate::types::PType;
@@ -148,20 +148,7 @@ pub(crate) fn numbers<'a, T: Value>(
     let value = |bits| T::from_bits(ptype.extend(bits));
     match node.encoding {
         Encoding::Primitive => {
-            let buffer = decoder.buffer(node, 0)?;
-            let width = ptype.width();
-            if shape.len.checked_mul(width) != Some(buffer.len()) {
-                return Err(damaged("a buffer of another length than its array"));
-            }
-            let bytes = &buffer[range.start * width..range.end * width];
-            match width {
-                1 => append(ptype, words::<1>(bytes), &mut out.values),
-                2 => append(ptype, words::<2>(bytes), &mut out.values),
-                4 => append(ptype, words::<4>(bytes), &mut out.values),
-                _ => append(ptype, words::<8>(bytes), &mut out.values),
-            }
-            out.present.resize(start + rows, 1);
-            set_validity(decoder, node, 0, shape, range, &mut out.present[start..])?;
+            primitive(decoder, node, ptype, shape, range, out)?;
         }
         Encoding::Bool => {
             let buffer = decoder.buffer(node, 0)?;
@@ -180,11 +167,7 @@ pub(crate) fn numbers<'a, T: Value>(
             set_validity(decoder, node, 0, shape, range, &mut out.present[start..])?;
         }
         Encoding::Constant => {
-            let held = match decoder.scalar(decoder.buffer(node, 0)?)? {
-                Scalar::Bits(bits) => Some(value(bits)),
-                Scalar::Null if shape.nullable => None,
-                _ => return Err(damaged("a constant of another type than its array")),
-            };
+            let held = fill(decoder.scalar(decoder.buffer(node, 0)?)?, ptype, shape)?;
             out.fill(held, rows);
         }
         Encoding::Sequence => {
@@ -238,6 +221,17 @@ pub(crate) fn numbers<'a, T: Value>(
         Encoding::BitPacked => bitpacked::numbers(decoder, node, ptype, shape, range, out, cache)?,
         Encoding::Alp => float::alp(decoder, node, ptype, shape, range, out, cache)?,
         Encoding::AlpRd => float::alprd(decoder, node, ptype, shape, range, out, cache)?,
+        Encoding::Extension => {
+            let child = decoder.child(node, 0)?;
+            numbers(decoder, child, ptype, shape, range, out, cache)?;
+        }
+        Encoding::DateTimeParts => {
+            logical::time_parts(decoder, node, ptype, shape, range, out, cache)?
+        }
+        Encoding::Decimal => logical::decimal(decoder, node, ptype, shape, range, out)?,
+        Encoding::DecimalParts => {
+            logical::decimal_parts(decoder, node, ptype, shape, range, out, cache)?
+        }
         Encoding::RunEnd => {
             let (runs, lengths) = decoder.runs(node, range)?;
             let count = usize_of(Message(node.metadata).uint(2)?)?;
@@ -300,11 +294,7 @@ pub(crate) fn numbers<'a, T: Value>(
             let metadata = Message(node.metadata)
                 .message(1)?
                 .ok_or_else(|| damaged("a sparse array without patches"))?;
-            let fill = match decoder.scalar(decoder.buffer(node, 0)?)? {
-                Scalar::Bits(bits) => Some(value(bits)),
-                Scalar::Null if shape.nullable => None,
-                _ => return Err(damaged("a fill of another type than its array")),
-            };
+            let fill = fill(decoder.scalar(decoder.buffer(node, 0)?)?, ptype, shape)?;
             let patches = decoder.patches(node, 0, metadata, shape, range)?;
             out.fill(fill, rows);
             patch(
@@ -330,6 +320,47 @@ pub(crate) fn check_codes(ptype: PType) -> WcolResult<()> {
     match ptype {
         PType::U8 | PType::U16 | PType::U32 => Ok(()),
         _ => Err(refused("a dictionary of signed or 64-bit codes")),
+    }
+}
+
+/// Appends the rows `range` of `node`, a buffer of numbers of `ptype` with a validity.
+pub(super) fn primitive<T: Value>(
+    decoder: Decoder<'_>,
+    node: Node<'_>,
+    ptype: PType,
+    shape: Shape,
+    range: Range<usize>,
+    out: &mut Out<T>,
+) -> WcolResult<()> {
+    let buffer = decoder.buffer(node, 0)?;
+    let width = ptype.width();
+    if shape.len.checked_mul(width) != Some(buffer.len()) {
+        return Err(damaged("a buffer of another length than its array"));
+    }
+    let bytes = &buffer[range.start * width..range.end * width];
+    match width {
+        1 => append(ptype, words::<1>(bytes), &mut out.values),
+        2 => append(ptype, words::<2>(bytes), &mut out.values),
+        4 => append(ptype, words::<4>(bytes), &mut out.values),
+        _ => append(ptype, words::<8>(bytes), &mut out.values),
+    }
+    let start = out.present.len();
+    out.present.resize(start + range.len(), 1);
+    set_validity(decoder, node, 0, shape, range, &mut out.present[start..])
+}
+
+/// The value of a constant, or of the rows of a sparse array that are not patched.
+fn fill<T: Value>(scalar: Scalar<'_>, ptype: PType, shape: Shape) -> WcolResult<Option<T>> {
+    match scalar {
+        Scalar::Bits(bits) => Ok(Some(T::from_bits(ptype.extend(bits)))),
+        Scalar::Null if shape.nullable => Ok(None),
+        // Only decimals are written as bytes among numbers.
+        Scalar::Bytes(bytes) if !ptype.is_unsigned() && !ptype.is_float() => {
+            let bits = logical::decimal_bits(bytes, ptype);
+            let bits = bits.ok_or_else(|| damaged("a decimal past its digits"))?;
+            Ok(Some(T::from_bits(bits)))
+        }
+        _ => Err(damaged("a constant of another type than its array")),
     }
 }
 

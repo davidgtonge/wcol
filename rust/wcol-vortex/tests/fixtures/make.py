@@ -194,6 +194,40 @@ def zones(rng):
     )
 
 
+def floats(rng):
+    """Numbers of few decimals and of many, of both widths, which the writer encodes in two ways."""
+    rows = 3000
+    bits = lambda form, *parts: struct.unpack("<d" if form == "<Q" else "<f", struct.pack(form, *parts))[0]
+    # Two NaNs of other bits than the usual one's.
+    nans = {"f64": bits("<Q", 0xFFF8_0000_0000_1234), "f32": bits("<I", 0xFFC0_1234)}
+    columns = {}
+    for name, kind in [("f64", pa.float64()), ("f32", pa.float32())]:
+        special = [float("nan"), nans[name], float("inf"), float("-inf"), -0.0, 0.0, 1e-38, 3e38, rng.random()]
+        price = lambda: rng.randrange(100_000) / 100
+        odd = lambda value: [rng.choice(special) if rng.random() < 0.03 else value() for _ in range(rows)]
+        gauss = lambda: rng.gauss(50, 10)
+        for column, values in {
+            "price": [price() for _ in range(rows)],
+            "price_nulls": nulls(rng, [price() for _ in range(rows)]),
+            "odd": odd(price),
+            "odd_nulls": nulls(rng, odd(price)),
+            "whole": [float(rng.randrange(-500, 500)) for _ in range(rows)],
+            "quarter": odd(lambda: rng.randrange(4000) / 4),
+            "quarter_nulls": nulls(rng, odd(lambda: rng.randrange(4000) / 4)),
+            "large": [rng.randrange(10**6) * 1e9 for _ in range(rows)],
+            "small": [rng.randrange(10**6) / 1e12 for _ in range(rows)],
+            "degrees": [rng.randrange(-180_000_000, 180_000_000) / 1e6 for _ in range(rows)],
+            "gauss": [gauss() for _ in range(rows)],
+            "gauss_odd": nulls(rng, odd(gauss)),
+            "random": [rng.random() for _ in range(rows)],
+            "few": [rng.choice([1.25, 99.99, -3.5, None]) for _ in range(rows)],
+            "runs": runs(rng, price, 40)[:rows],
+            "mostly_null": [price() if rng.random() < 0.02 else None for _ in range(rows)],
+        }.items():
+            columns[f"{name}_{column}"] = pa.array(values, kind)
+    return pa.table(columns)
+
+
 def mixed(rng):
     """Columns that are read among some of types that are not."""
     rows = 500
@@ -244,6 +278,7 @@ def main():
     write(here, "small", small, keep=True)
     write(here, "long", long(random.Random(7)), keep=True)
     write(here, "zones", zones(random.Random(8)), keep=True)
+    write(here, "floats", floats(random.Random(10)), keep=True)
     write(here, "mixed", mixed(random.Random(9)), keep=True, digest=False)
     write(here, "empty", numbers(random.Random(3)).slice(0, 0))
     write(here, "one_row", strings(random.Random(4)).slice(0, 1))

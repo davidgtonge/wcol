@@ -21,6 +21,22 @@ pub enum Field<'a> {
     Fixed64(u64),
 }
 
+impl Field<'_> {
+    /// Gives `take_value` the numbers of a repeated field: one, or several packed in its bytes.
+    pub fn varints(self, mut take_value: impl FnMut(u64) -> WcolResult<()>) -> WcolResult<()> {
+        match self {
+            Self::Varint(value) => take_value(value),
+            Self::Bytes(mut packed) => {
+                while !packed.is_empty() {
+                    take_value(varint(&mut packed)?)?;
+                }
+                Ok(())
+            }
+            Self::Fixed32(_) | Self::Fixed64(_) => Err(damaged("metadata of the wrong wire type")),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Message<'a>(pub &'a [u8]);
 

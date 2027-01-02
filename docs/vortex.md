@@ -74,8 +74,7 @@ Each with a message that names it:
 - A column of another type, such as a date, a time, a decimal, `u64`, a list or a struct. The file
   opens, and a query is refused when it uses the column, as `SELECT *` does.
 - A column in a layout or an encoding that is not read, such as the `vortex.pco` and `vortex.zstd` of
-  the compact writer, and the `vortex.alp` of floating-point numbers with few decimals, such as
-  prices. The query is refused when it reads that column.
+  the compact writer. The query is refused when it reads that column.
 - Several files as one table, and a file in S3 or at a URL.
 - A text value longer than 2 MiB.
 

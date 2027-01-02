@@ -22,7 +22,8 @@ const BLOCK_ROWS: u64 = 8192;
 /// What planning reads of a Vortex file. It has no statistics.
 #[derive(Clone, Debug)]
 pub struct VortexFile {
-    /// Its columns, those not read among them, as the footer of a Parquet file of no row groups, which is what `--types` types.
+    /// Its columns, those not read among them, as the footer of a Parquet file of no row groups,
+    /// which is what `--types` types.
     pub(crate) columns: Arc<Plan>,
     pub(crate) file: Arc<File>,
 }

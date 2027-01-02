@@ -50,6 +50,13 @@ fn numbers_and_booleans_read_as_duckdb_reads_them() {
     together("numbers");
 }
 
+/// Floats as the writer encodes most of them, the odd ones patched over.
+#[test]
+fn floats_read_as_duckdb_reads_them() {
+    alone("floats");
+    together("floats");
+}
+
 #[test]
 fn text_and_binary_read_as_duckdb_reads_them() {
     alone("strings");
@@ -101,7 +108,7 @@ fn a_column_may_be_left_out() {
 /// Scans share a file by its rows, which may be cut within any column's chunks.
 #[test]
 fn rows_read_in_parts_are_those_read_at_once() {
-    for name in ["small", "long", "numbers", "strings", "fsst"] {
+    for name in ["small", "long", "numbers", "strings", "fsst", "floats"] {
         let (file, expected) = fixture(name);
         let rows = footer(&file, 1 << 16).expect("a footer").rows;
         let columns: Vec<usize> = (0..expected.len()).collect();

@@ -236,13 +236,13 @@ pub(crate) fn text<'a>(
                 _ => return Err(damaged("a fill of another type than its array")),
             };
             let rows = range.len();
-            let patches = decoder.patches(node, metadata, range)?;
+            let patches = decoder.patches(node, 0, metadata, shape, range)?;
             let mut values = Text::default();
             let of = Shape {
                 len: patches.len,
                 ..shape
             };
-            let child = decoder.child(node, 1)?;
+            let child = decoder.child(node, patches.values)?;
             text(
                 decoder,
                 child,

@@ -149,7 +149,9 @@ pub const ONPAIR: u16 = 6;
 pub const FIELDS: u16 = 7;
 pub const BOOL: u16 = 8;
 pub const FRAME: u16 = 9;
-const ARRAYS: [&str; 10] = [
+pub const ALP: u16 = 10;
+pub const ALPRD: u16 = 11;
+const ARRAYS: [&str; 12] = [
     "vortex.primitive",
     "vortex.varbin",
     "vortex.dict",
@@ -160,6 +162,8 @@ const ARRAYS: [&str; 10] = [
     "vortex.struct",
     "vortex.bool",
     "fastlanes.for",
+    "vortex.alp",
+    "vortex.alprd",
 ];
 /// And the layouts'.
 pub const STRUCT: u16 = 0;
@@ -249,6 +253,12 @@ pub fn extension(id: &[u8]) -> Fb {
 
 pub fn i8_type() -> Fb {
     number_type(4)
+}
+
+/// Floats of 32 or 64 bits, which may be NULL.
+pub fn float_type(bits: usize) -> Fb {
+    let of = Fb::Table(vec![(0, Fb::U8(8 + (bits / 32) as u8)), (1, Fb::U8(1))]);
+    Fb::Table(vec![(0, Fb::U8(3)), (1, of)])
 }
 
 fn number_type(of: u8) -> Fb {

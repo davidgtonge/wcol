@@ -1,9 +1,9 @@
 //! Source-agnostic WCOL batch views (Parquet decode, `.wcol` file, WCS decode).
 
-use super::dictionary::{DictRef, DictionaryId, Entries, Entry};
+use super::dictionary::{DictRef, DictionaryId, Entries, Entry, EntryKind};
 use super::values::{FloatValues, IntValues};
 use crate::error::{ErrorClass, WcolError, WcolResult};
-use crate::mask::for_each_set;
+use crate::mask::{each_row, for_each_set};
 
 /// Borrowed column in a batch. No expansion: dict ids index their dictionary.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +60,11 @@ pub fn holds_null(present: &[u8]) -> bool {
 #[inline]
 pub fn text_end(len: impl TryInto<u32>, what: &'static str) -> WcolResult<u32> {
     (len.try_into()).map_err(|_| WcolError::new(ErrorClass::Refused, what))
+}
+
+/// Why [`WcolColumn::each_int`] has nothing of column `column`: a bug of what asks.
+fn no_integers(column: u32) -> WcolError {
+    format!("column {column} is read as integers, and holds none").into()
 }
 
 /// Row `row`'s bytes in a [`WcolColumn::Utf8`] column.
@@ -166,6 +171,46 @@ impl<'a> WcolColumn<'a> {
                 ..
             } => Entry::Bytes(utf8_span(offsets, lengths, bytes, row)),
         }))
+    }
+
+    /// `f` of each of its first `rows` rows that `selected` keeps (mask words; all without), and its
+    /// integer, `None` of a NULL: how the column holds them is asked once, not once a row.
+    #[inline]
+    pub fn each_int(
+        self,
+        rows: usize,
+        selected: Option<&[u32]>,
+        mut f: impl FnMut(usize, Option<i64>),
+    ) -> WcolResult<()> {
+        let present = self.present();
+        let mut give = |row: usize, value: i64| f(row, (present[row] != 0).then_some(value));
+        match self {
+            Self::I64 { values, .. } => match values {
+                IntValues::I64(v) => each_row(rows, selected, |row| give(row, v[row])),
+                IntValues::I32(v) => each_row(rows, selected, |row| give(row, v[row].into())),
+                IntValues::Bools(v) => each_row(rows, selected, |row| give(row, v[row].into())),
+            },
+            Self::DictId {
+                column,
+                ids,
+                dictionary,
+                ..
+            } => {
+                let entries = dictionary.as_entries();
+                if entries.kind() != EntryKind::Int {
+                    return Err(no_integers(column));
+                }
+                // A NULL row's id may be any.
+                each_row(rows, selected, |row| {
+                    let value = (present[row] != 0).then(|| entries.int(ids[row] as usize));
+                    f(row, value.flatten())
+                })
+            }
+            Self::F64 { column, .. } | Self::Utf8 { column, .. } => {
+                return Err(no_integers(column))
+            }
+        }
+        Ok(())
     }
 
     /// Row `row`'s text: a string's bytes, or its byte dictionary entry's. Empty for a number, a

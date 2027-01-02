@@ -6,6 +6,7 @@ use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::WcolColumn;
 
 use super::combine::{self, ROW_HASH_BYTES};
+use super::seen::Seen;
 use super::topk::TopKOp;
 use super::{top_k_room, OpenError};
 use crate::kernels::sort::SORT_ROW_BYTES;
@@ -114,9 +115,14 @@ fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Opti
     // A batch is ranked, and that let go, before the rows it keeps are copied.
     let ranked = match &rows.keep {
         Keep::First(window) => ranked_bytes(window, batch_rows)?.checked_add(string_bytes)?,
-        Keep::All | Keep::Any(_) | Keep::Top(_) => 0,
+        Keep::All | Keep::Any(_) | Keep::Top(_) | Keep::Bits(_) => 0,
+    };
+    let seen = match &rows.keep {
+        Keep::Bits(of) => Seen::bytes_for(of)?,
+        _ => 0,
     };
     held.checked_add(send)?
+        .checked_add(seen)?
         .max(ranked)
         .checked_add(SINK_BYTES)?
         .checked_add(views_bytes(columns))

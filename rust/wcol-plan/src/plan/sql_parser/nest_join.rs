@@ -1,6 +1,7 @@
 //! A JOIN of a JOIN as a JOIN of a query: the JOIN that is a side of another becomes a query
 //! nested there, and so on inward, so a JOIN joins two tables or queries, and a job runs an inner
-//! one as a step before; and a JOIN whose rows a subquery reads, as a query nested there.
+//! one as a step before; so does the side that a JOIN looks up, of the columns read of it alone; and
+//! a JOIN whose rows a subquery reads, as a query nested there.
 
 use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
@@ -44,10 +45,16 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
         on,
         using: _,
         swapped: _,
+        looked_up,
     } = &mut **join;
     let sides = [left, right];
-    let is_join = |side: &&mut Joined<'a>| matches!(side.source, Source::Join(_));
-    let Some(at) = sides.iter().position(is_join) else {
+    let is_apart = [false, *looked_up];
+    let nests = |at: &usize| match sides[*at].source {
+        Source::Join(_) => true,
+        Source::Nested { .. } => false,
+        _ => is_apart[*at],
+    };
+    let Some(at) = (0..2).find(nests) else {
         return Ok(());
     };
     let inner = tables(&*sides[at]);
@@ -81,10 +88,27 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
     let source = std::mem::replace(&mut side.source, Source::OneRow);
     let mut apart = Written::plain(Vec::new(), source);
     (apart.select, apart.where_) = (columns, conjunction(own));
+    apart.alias = side.alias;
     nest_join(&mut apart, names)?;
     (side.source, side.alias) = (derived(apart), Some(nested));
     // The other side may be a JOIN too.
     nest_join(query, names)
+}
+
+/// Whether [`nest_join`] has every name in `query`, a JOIN's, that it needs to nest a side of it.
+pub(super) fn names_tables(query: &Written<'_>) -> bool {
+    let aliases: Vec<_> = (query.select.iter())
+        .filter_map(|item| item.alias)
+        .collect();
+    let is_bare = |expr: &Expr<'_>| reads(expr, &|expr| matches!(expr, Expr::Ident(_)));
+    let keys = (query.order_by.iter().map(|item| &item.expr))
+        .filter(|expr| !matches!(expr, Expr::Ident(name) if named(*name, &aliases)));
+    !(query.select.iter().map(|item| &item.expr))
+        .chain(&query.where_)
+        .chain(&query.group_by)
+        .chain(&query.having)
+        .chain(keys)
+        .any(is_bare)
 }
 
 /// Refuses a JOIN of a JOIN's rows, in `query` or a query in it, on no equality of its two sides:

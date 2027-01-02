@@ -5,20 +5,21 @@
 
 use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
-use super::nest_join::{named, tables_of};
-use super::unnest::reads;
+use super::nest_join::{named, reads_only, tables_of};
 use super::walk::visit_mut;
 use super::{Expr, Ident, Join, JoinKind, Joined, Names, Source, Stem, Written};
 use wcol_predicate::CmpOp;
 
 /// The tables of `inner`, a subquery in the WHERE of `outer`, joined to those of `outer`, on what
 /// both ask in their WHEREs: every row of `inner`'s that a row of `outer`'s reads is in it. The
-/// outer tables come last, each under a name of its own, as both may read one table. So does the
-/// table of a set that `outer` tests a key for: `inner`'s equal key is in it too. `None` where a
-/// name in `inner` may be of its own WITH.
+/// outer tables come last, each by its one of `outer_names` ([`names_of`]), as both may read one
+/// table. So does the table of a set that `outer` tests a key for: `inner`'s equal key is in it too.
+/// What `outer` asks of a table that is none of those is left out, as `inner` may have another of
+/// its name. `None` where a name in `inner` may be of its own WITH.
 pub(super) fn joined<'a>(
     inner: &Written<'a>,
     outer: &Written<'a>,
+    outer_names: &[Ident<'a>],
     names: &'a Names,
 ) -> Option<Written<'a>> {
     if !inner.from.with.is_empty() {
@@ -28,8 +29,10 @@ pub(super) fn joined<'a>(
     let mut source = read(&inner.from.source, inner.alias);
     let mut asked = Vec::new();
     let mut renamed = Vec::new();
-    for (table, name) in inner_joined(&outer.from.source, outer.alias, &mut asked) {
-        let new = names.fresh(Stem::Outer);
+    let tables = inner_joined(&outer.from.source, outer.alias, &mut asked);
+    let joins_all = tables.len() == tables_of(&outer.from.source, outer.alias).len();
+    let of: Vec<_> = tables.iter().map(|(_, name)| *name).collect();
+    for ((table, name), &new) in tables.into_iter().zip(outer_names) {
         renamed.push((name, new));
         source = beside(source, read(&Source::Named(table), Some(new)));
     }
@@ -41,6 +44,7 @@ pub(super) fn joined<'a>(
     // A column that names no table is the only one's.
     let single = outer.name().and(renamed.first()).map(|(_, new)| *new);
     asked.extend(outer.where_.clone().map_or_else(Vec::new, conjuncts));
+    asked.retain(|test| joins_all || reads_only(test, &of));
     for mut test in asked {
         rename(&mut test, &[], &renamed, single);
         let Some((key, set, table)) = set_of(&test) else {
@@ -72,26 +76,20 @@ pub(super) fn joined<'a>(
     })
 }
 
+/// A name for each table that `outer` joins, which no query nested in it has: one for all of those,
+/// so that two that `outer` narrows alike still are.
+pub(super) fn names_of<'a>(outer: &Written<'a>, names: &'a Names) -> Vec<Ident<'a>> {
+    let tables = inner_joined(&outer.from.source, outer.alias, &mut Vec::new());
+    tables.iter().map(|_| names.fresh(Stem::Outer)).collect()
+}
+
 /// Whether an EXISTS of `inner` finds its keys by themselves, in a graph a set may spare rows of:
-/// all it asks of `outer` is that columns are equal, and the two read no table in common, as one
-/// read of it then finds both's rows.
+/// not where `outer` reads one table that `inner` does too, as one read of it then finds both's rows.
 pub(super) fn finds_keys_apart(inner: &Written<'_>, outer: &Written<'_>) -> bool {
     let [read, read_by_outer] =
         [inner, outer].map(|query| inner_joined(&query.from.source, None, &mut Vec::new()));
-    let shared = |(table, _): &(Ident<'_>, _)| {
-        (read_by_outer.iter()).any(|(other, _)| same_name(*table, *other))
-    };
-    if read.iter().any(shared) {
-        return false;
-    }
-    let own = tables_of(&inner.from.source, inner.alias);
-    let of_outer =
-        |expr: &Expr<'_>| matches!(expr, Expr::Qualified { table, .. } if !named(*table, &own));
-    let tests = inner.where_.clone().map_or_else(Vec::new, conjuncts);
-    tests.iter().all(|test| {
-        !reads(test, &of_outer)
-            || matches!(test, Expr::Compare { op: CmpOp::Eq, left, right } if of_outer(left) != of_outer(right))
-    })
+    let shared = |table| (read.iter()).any(|(own, _)| same_name(*own, table));
+    !matches!(read_by_outer[..], [(table, _)] if shared(table))
 }
 
 fn read<'a>(source: &Source<'a>, alias: Option<Ident<'a>>) -> Joined<'a> {
@@ -101,7 +99,8 @@ fn read<'a>(source: &Source<'a>, alias: Option<Ident<'a>>) -> Joined<'a> {
     }
 }
 
-fn beside<'a>(left: Joined<'a>, right: Joined<'a>) -> Joined<'a> {
+/// `left` and `right`, comma-joined.
+pub(super) fn beside<'a>(left: Joined<'a>, right: Joined<'a>) -> Joined<'a> {
     let join = Join {
         kind: JoinKind::Inner,
         left,
@@ -109,6 +108,7 @@ fn beside<'a>(left: Joined<'a>, right: Joined<'a>) -> Joined<'a> {
         on: None,
         using: Vec::new(),
         swapped: false,
+        looked_up: false,
     };
     read(&Source::Join(Box::new(join)), None)
 }

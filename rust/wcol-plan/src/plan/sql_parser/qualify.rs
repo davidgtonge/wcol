@@ -201,14 +201,43 @@ fn qualify_in<'a: 't, 't>(
     }
     if let Some(having) = &mut query.having {
         naming.name(having, &aliases, true)?;
+        if joined {
+            spell_aliases(having, &query.select, &query.group_by);
+        }
     }
     for OrderItem { expr, .. } in &mut query.order_by {
         match selected(expr, &query.select).filter(|_| joined) {
             Some(column) => *expr = column.clone(),
+            // Within a key, a name is a column's before it is an alias's.
+            None if joined && !matches!(expr, Expr::Ident(_)) => {
+                naming.name(expr, &aliases, false)?;
+                spell_aliases(expr, &query.select, &[]);
+            }
             None => naming.name(expr, &aliases, true)?,
         }
     }
     Ok(scope.sides)
+}
+
+/// Each name in `expr`, a clause's of a JOIN after its groups, that [`Naming::name`] left to an
+/// alias of `select`, spelled out as that item, or as the one of `keys` that is a column of the
+/// name: the JOIN's rewrites could not tell it from a column. One whose item holds a query stays,
+/// for that to run once.
+fn spell_aliases<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Expr<'a>]) {
+    visit_mut(expr, &mut |expr| {
+        if let Expr::Ident(name) = *expr {
+            let is_key = |key: &&Expr<'a>| matches!(key, Expr::Qualified { column, .. } if same_name(*column, name));
+            let of_name =
+                |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, name));
+            let item = select.iter().find(of_name).map(|item| &item.expr);
+            let spelled = keys.iter().find(is_key).or(item);
+            if let Some(spelled) = spelled.filter(|expr| !holds_query(expr)) {
+                *expr = spelled.clone();
+            }
+            return false;
+        }
+        !matches!(expr, Expr::Agg { .. })
+    });
 }
 
 /// The column that name `expr`, an ORDER BY key, is where one item of `select` alone has it, and as

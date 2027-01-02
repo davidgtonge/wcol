@@ -11,7 +11,7 @@ use crate::program::stream_program::{
     plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_PAGE_COMPACT, OP_SCAN,
 };
 use crate::tasks::finalise::{decode_finalise_program, FinaliseTask};
-use crate::tasks::join::{decode_join_program, JoinTask};
+use crate::tasks::join::{decode_join_program, JoinProgram, JoinTask};
 use crate::tasks::page_copy::program::decode_page_copy;
 use crate::tasks::page_copy::PageCopy;
 use crate::tasks::reduce::ReduceTask;
@@ -77,23 +77,7 @@ impl Driver {
                 let program = decode_scan_program(&mut body)?;
                 Self::scan(ScanTask::open(&program, output_bytes)?, output_ports)?
             }
-            OP_JOIN => {
-                let program = decode_join_program(&mut body)?;
-                if program.input_ports() != input_ports {
-                    return Err(WcolError::from(format!(
-                        "the join reads {} ports but the pool has {input_ports} input ports",
-                        program.input_ports()
-                    )));
-                }
-                let task = JoinTask::open(&program, output_bytes, parts)?;
-                if task.ports() > output_ports {
-                    return Err(WcolError::from(format!(
-                        "the join writes {} ports but the pool has {output_ports} output ports",
-                        task.ports()
-                    )));
-                }
-                Driver::Join(Box::new(task))
-            }
+            OP_JOIN => Self::open_join(&decode_join_program(&mut body)?, ports, parts)?,
             OP_PAGE_COMPACT => {
                 if output_ports == 0 {
                     return Err(WcolError::from("a page copy needs an output port"));
@@ -106,6 +90,30 @@ impl Driver {
                 )))
             }
         })
+    }
+
+    /// The join `program` runs.
+    pub(super) fn open_join(
+        program: &JoinProgram,
+        ports: PoolPorts,
+        parts: RunParts,
+    ) -> WcolResult<Self> {
+        if program.input_ports() != ports.inputs {
+            return Err(WcolError::from(format!(
+                "the join reads {} ports but the pool has {} input ports",
+                program.input_ports(),
+                ports.inputs
+            )));
+        }
+        let task = JoinTask::open(program, ports.slots.output, parts)?;
+        if task.ports() > ports.outputs {
+            return Err(WcolError::from(format!(
+                "the join writes {} ports but the pool has {} output ports",
+                task.ports(),
+                ports.outputs
+            )));
+        }
+        Ok(Driver::Join(Box::new(task)))
     }
 
     /// The scan `program` runs, of `table` if it reads one in memory.

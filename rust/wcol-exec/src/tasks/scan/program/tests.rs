@@ -254,7 +254,20 @@ fn every_output_round_trips() {
             ),
         ),
     ];
-    for program in &programs {
+    let bits = NativeHost::HERE.map(|host| BitsOf {
+        least: -7,
+        span: 90,
+        most: 12,
+        host,
+    });
+    let of_bits = |of| {
+        program(
+            Vec::new(),
+            rows(vec![2], Keep::Bits(of), RowSend::Coordinator),
+        )
+    };
+    for program in programs.into_iter().chain(bits.map(of_bits)) {
+        let program = &program;
         assert_eq!(&round_trip(program), program);
         let bytes = encode_scan_program(program);
         let decode = |bytes: &[u8]| Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?);

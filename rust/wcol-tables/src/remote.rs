@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use wcol::query::RemoteVersion;
 use wcol::remote::Stores;
@@ -36,7 +37,7 @@ pub struct Remote {
     pub footers: Footers,
     /// Of the files that are tables themselves.
     pub stores: Stores,
-    pub blocks: Blocks,
+    pub blocks: Arc<Blocks>,
     /// Queries begun, which number them.
     queries: AtomicU32,
 }
@@ -47,7 +48,7 @@ impl Remote {
             lake,
             footers: Footers::default(),
             stores: Stores::new(STORE_REQUESTS),
-            blocks,
+            blocks: Arc::new(blocks),
             queries: AtomicU32::new(0),
         }
     }
@@ -82,18 +83,13 @@ impl Remote {
     }
 
     /// `file` as the source of `query`, which wants it `until` then.
-    pub fn cached<'a>(
-        &'a self,
-        file: &'a dyn RemoteVersion,
-        query: u32,
-        until: &'a Until,
-    ) -> CachedFile<'a> {
+    pub fn cached(&self, file: &Arc<dyn RemoteVersion>, query: u32, until: &Until) -> CachedFile {
         CachedFile {
             id: wcol_cache::File::new(file.identity(), file.size()),
-            file,
-            blocks: &self.blocks,
+            file: Arc::clone(file),
+            blocks: Arc::clone(&self.blocks),
             query,
-            until,
+            until: until.clone(),
         }
     }
 
@@ -106,16 +102,16 @@ impl Remote {
 }
 
 /// A file elsewhere as one query's source, read through the cache.
-#[derive(Clone, Copy)]
-pub struct CachedFile<'a> {
-    file: &'a dyn RemoteVersion,
+#[derive(Clone)]
+pub struct CachedFile {
+    file: Arc<dyn RemoteVersion>,
     id: wcol_cache::File,
-    blocks: &'a Blocks,
+    blocks: Arc<Blocks>,
     query: u32,
-    until: &'a Until,
+    until: Until,
 }
 
-impl CachedFile<'_> {
+impl CachedFile {
     fn fetch(&self, bytes: Range<u64>, until: &Until) -> WcolResult<Vec<u8>> {
         let mut fetched = vec![0; (bytes.end - bytes.start) as usize];
         (self.file).read_until(&mut fetched, bytes.start, until)?;
@@ -134,16 +130,16 @@ impl CachedFile<'_> {
     }
 }
 
-impl std::fmt::Debug for CachedFile<'_> {
+impl std::fmt::Debug for CachedFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.file.fmt(f)
     }
 }
 
-impl RangeRead for CachedFile<'_> {
+impl RangeRead for CachedFile {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
-        let fetch = |bytes| self.fetch(bytes, self.until);
-        (self.blocks).read(&self.id, offset, buf, self.query, self.until, fetch)
+        let fetch = |bytes| self.fetch(bytes, &self.until);
+        (self.blocks).read(&self.id, offset, buf, self.query, &self.until, fetch)
     }
 }
 

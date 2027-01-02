@@ -180,7 +180,7 @@ fn parquet<S: Store + 'static>(
         read: TableFile::Parquet(Arc::new(footer)),
         from: Place::Elsewhere {
             name: file.file.to_string(),
-            file: Box::new(file),
+            file: Arc::new(file),
         },
     })
 }

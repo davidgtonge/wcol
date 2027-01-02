@@ -1,11 +1,11 @@
 //! A query over tables of files, here and elsewhere: its plan and its run.
 
-use std::ops::Range;
+use std::any::Any;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{
-    default_scans, plan, remote_scans, run_job_on, GraphRun, Runner, StepTables, LOCAL_GRAPH_ROWS,
+    default_scans, plan, remote_scans, run_job_within, Ahead, Runner, LOCAL_GRAPH_ROWS,
 };
 use wcol::query::{self, Lent, RemoteVersion};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
@@ -19,7 +19,7 @@ use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::footers::DataFile;
-use crate::prefetch;
+use crate::prefetch::{self, Fetching};
 use crate::remote::{CachedFile, Remote, REQUESTS};
 use crate::tables::{Table, Version};
 
@@ -46,7 +46,7 @@ impl Open {
 /// A file as a run reads it.
 enum Input<'a> {
     Here(Source<'a>),
-    Elsewhere(CachedFile<'a>),
+    Elsewhere(CachedFile),
 }
 
 impl Input<'_> {
@@ -57,11 +57,35 @@ impl Input<'_> {
         }
     }
 
-    fn cached(&self) -> Option<&CachedFile<'_>> {
+    fn cached(&self) -> Option<&CachedFile> {
         match self {
             Self::Here(_) => None,
             Self::Elsewhere(file) => Some(file),
         }
+    }
+}
+
+/// A run's files, those elsewhere fetched ahead of its scans, up to so many bytes for each graph.
+struct Inputs<'a> {
+    files: Vec<Input<'a>>,
+    ahead: u64,
+}
+
+impl Ahead for Inputs<'_> {
+    fn begin(&self, exec: &ExecutionPlan) -> Box<dyn Any> {
+        let file = |source: usize| self.files.get(source)?.cached();
+        let requests = prefetch::requests(exec, |source| file(source).is_some(), self.ahead);
+        let requests = (requests.into_iter())
+            .filter_map(|request| Some((file(request.source)?, request.blocks)))
+            .filter(|(file, blocks)| !file.has(blocks.clone()))
+            .map(|(file, blocks)| (file.clone(), blocks));
+        Box::new(Fetching::begin(
+            requests.collect(),
+            |(file, blocks), until| {
+                // A scan that needs these blocks asks for them itself, and says why it failed.
+                let _ = file.fill(blocks.clone(), until);
+            },
+        ))
     }
 }
 
@@ -305,18 +329,20 @@ impl Planned<'_> {
             })
             .collect();
         let ran = query::read(&files, |lent| {
-            let inputs = self.inputs(lent)?;
-            let sources: Vec<Source> = inputs.iter().map(Input::source).collect();
+            let inputs = Inputs {
+                files: self.inputs(lent)?,
+                ahead: self.limits.ahead,
+            };
+            let sources: Vec<Source> = inputs.files.iter().map(Input::source).collect();
             let on = Runner {
                 sources: &sources,
                 executor: threads.into(),
                 memory: self.limits.memory,
                 answer: self.limits.answer,
                 stop: self.until.flag(),
+                ahead: Some(&inputs),
             };
-            run_job_on(&on, &self.request, &self.job, |exec, tables| {
-                self.run_graph(&on, &inputs, exec, tables)
-            })
+            run_job_within(&on, &self.request, &self.job)
         });
         let ran = ran.map_err(|why| match why.source_index() {
             // Without its path, as those who ask may not know it.
@@ -347,7 +373,7 @@ impl Planned<'_> {
     /// Its files in the order it was planned over, `lent` being those that are of no lake.
     fn inputs<'a>(&'a self, lent: &[Lent<'a>]) -> WcolResult<Vec<Input<'a>>> {
         let query = self.engine.remote.as_ref().map_or(0, Remote::begin);
-        let elsewhere = |file: &'a dyn RemoteVersion| -> WcolResult<Input<'a>> {
+        let elsewhere = |file: &Arc<dyn RemoteVersion>| -> WcolResult<Input<'a>> {
             let remote = self.engine.remote()?;
             Ok(Input::Elsewhere(remote.cached(file, query, &self.until)))
         };
@@ -359,7 +385,7 @@ impl Planned<'_> {
                     for _ in tables.files() {
                         inputs.push(match lent.next().ok_or_else(misplaced)? {
                             Lent::Here(source) => Input::Here(*source),
-                            Lent::Elsewhere(file) => elsewhere(*file)?,
+                            Lent::Elsewhere(file) => elsewhere(file)?,
                         });
                     }
                 }
@@ -375,28 +401,6 @@ impl Planned<'_> {
             true => Ok(inputs),
             false => Err(misplaced()),
         }
-    }
-
-    /// Run `exec`, a graph over its files and then `tables`, fetching ahead what its scans may read
-    /// of those of `inputs` that are elsewhere.
-    fn run_graph(
-        &self,
-        on: &Runner,
-        inputs: &[Input],
-        exec: &ExecutionPlan,
-        tables: &mut StepTables,
-    ) -> WcolResult<Result<GraphRun, TooLarge>> {
-        let file = |source: usize| inputs.get(source)?.cached();
-        let ahead = prefetch::requests(exec, |source| file(source).is_some(), self.limits.ahead);
-        let requests: Vec<(&CachedFile, Range<u64>)> = (ahead.into_iter())
-            .filter_map(|request| Some((file(request.source)?, request.blocks)))
-            .filter(|(file, blocks)| !file.has(blocks.clone()))
-            .collect();
-        let fetch = |(file, blocks): &(&CachedFile, Range<u64>), until: &Until| {
-            // A scan that needs these blocks asks for them itself, and says why it failed.
-            let _ = file.fill(blocks.clone(), until);
-        };
-        prefetch::beside(&requests, fetch, || on.run_graph(exec, tables))
     }
 }
 

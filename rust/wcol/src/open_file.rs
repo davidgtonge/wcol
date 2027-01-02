@@ -45,7 +45,7 @@ pub(crate) enum Place {
     )]
     Elsewhere {
         name: String,
-        file: Box<dyn RemoteVersion>,
+        file: Arc<dyn RemoteVersion>,
     },
     /// In memory, which nothing writes to while it is held.
     Memory(Arc<dyn HeldTable>),
@@ -69,14 +69,14 @@ pub trait RemoteVersion: RangeRead {
 #[derive(Clone, Copy)]
 pub enum Lent<'a> {
     Here(Source<'a>),
-    Elsewhere(&'a dyn RemoteVersion),
+    Elsewhere(&'a Arc<dyn RemoteVersion>),
 }
 
 impl<'a> Lent<'a> {
     pub(crate) fn source(self) -> Source<'a> {
         match self {
             Self::Here(source) => source,
-            Self::Elsewhere(file) => Source::Remote(file),
+            Self::Elsewhere(file) => Source::Remote(&**file),
         }
     }
 }
@@ -85,7 +85,7 @@ impl OpenFile {
     pub fn lent(&self) -> Lent<'_> {
         match &self.from {
             Place::Here { file, .. } => Lent::Here(Source::File(file)),
-            Place::Elsewhere { file, .. } => Lent::Elsewhere(&**file),
+            Place::Elsewhere { file, .. } => Lent::Elsewhere(file),
             Place::Memory(table) => Lent::Here(Source::Held(table)),
         }
     }

@@ -3,13 +3,14 @@
 
 use std::sync::Arc;
 
-use wcol::remote::{open_parquet, Ranges};
+use wcol::query::RemoteVersion;
+use wcol::remote::open_parquet;
 use wcol_cache::Kept;
 use wcol_data::error::WcolResult;
 use wcol_data::stop::Until;
 use wcol_parquet::footer_plan::{Bounds, Plan, SplitHint};
 use wcol_remote::concurrent;
-use wcol_remote::s3::{Buckets, Object, S3};
+use wcol_remote::s3::{Object, S3};
 
 use crate::remote::REQUESTS;
 
@@ -18,7 +19,7 @@ pub const FOOTER_BYTES: u64 = 256 << 20;
 
 /// A data file as it was when its footer was read.
 pub struct DataFile {
-    pub file: Ranges<Buckets>,
+    pub file: Arc<dyn RemoteVersion>,
     /// What planning needs of it.
     pub plan: Arc<Plan>,
 }
@@ -45,7 +46,7 @@ impl Footers {
                 // Its end is not kept: the cache has a small file whole from the first read of it.
                 let (file, plan) = open_parquet(s3, Object::clone(object), false, until)?;
                 let bytes = plan_bytes(&plan);
-                let plan = Arc::new(plan);
+                let (file, plan) = (Arc::new(file), Arc::new(plan));
                 Ok((bytes, Arc::new(DataFile { file, plan })))
             })
         })?;

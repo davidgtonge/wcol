@@ -63,6 +63,13 @@ fn fsst_text_reads_as_duckdb_reads_it() {
     together("fsst");
 }
 
+/// Columns whose zone maps the filters' tests use.
+#[test]
+fn zoned_columns_read_as_duckdb_reads_them() {
+    alone("zones");
+    together("zones");
+}
+
 #[test]
 fn files_of_no_row_and_of_one_row() {
     alone("empty");

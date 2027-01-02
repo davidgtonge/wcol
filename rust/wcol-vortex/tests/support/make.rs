@@ -146,7 +146,9 @@ pub const RUNEND: u16 = 3;
 pub const SPARSE: u16 = 4;
 pub const FSST: u16 = 5;
 pub const ONPAIR: u16 = 6;
-const ARRAYS: [&str; 7] = [
+pub const FIELDS: u16 = 7;
+pub const BOOL: u16 = 8;
+const ARRAYS: [&str; 9] = [
     "vortex.primitive",
     "vortex.varbin",
     "vortex.dict",
@@ -154,17 +156,21 @@ const ARRAYS: [&str; 7] = [
     "vortex.sparse",
     "vortex.fsst",
     "vortex.onpair",
+    "vortex.struct",
+    "vortex.bool",
 ];
 /// And the layouts'.
 pub const STRUCT: u16 = 0;
 pub const FLAT: u16 = 1;
 pub const CHUNKED: u16 = 2;
 pub const DICTIONARY: u16 = 3;
-const LAYOUTS: [&str; 4] = [
+pub const ZONED: u16 = 4;
+const LAYOUTS: [&str; 5] = [
     "vortex.struct",
     "vortex.flat",
     "vortex.chunked",
     "vortex.dict",
+    "vortex.zoned",
 ];
 
 /// An array's node.

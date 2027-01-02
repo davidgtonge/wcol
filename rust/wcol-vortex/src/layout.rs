@@ -1,7 +1,5 @@
 //! A column's layout tree, flattened to its chunks in row order: which segment holds each, and
 //! which holds the dictionary its array's codes are of.
-//!
-//! Zone maps are passed over: nothing is skipped by them yet.
 
 use std::mem;
 
@@ -10,6 +8,7 @@ use wcol_data::error::WcolResult;
 use crate::flat::Table;
 use crate::proto::Message;
 use crate::types::{PType, Type};
+use crate::zones::Zones;
 use crate::{damaged, refused};
 
 /// Deeper than a writer nests a column's layouts.
@@ -25,6 +24,8 @@ pub struct Column {
     /// All of its rows, in order.
     pub chunks: Vec<Chunk>,
     pub dictionaries: Vec<Dictionary>,
+    /// Of all its rows, if the file has one that is read.
+    pub zones: Option<Zones>,
 }
 
 /// A segment's bytes in the file.
@@ -98,6 +99,28 @@ impl<'a> Layouts<'a> {
         Ok(self.segments[segment])
     }
 
+    /// The zone map of `rows` rows whose table `table` is, if it is one that is read.
+    fn zones(
+        &mut self,
+        metadata: &[u8],
+        table: Table<'a>,
+        rows: u64,
+        ty: Type,
+    ) -> WcolResult<Option<Zones>> {
+        if self.id(table)? != "vortex.flat" || !table.bytes(2)?.is_empty() {
+            return Ok(None);
+        }
+        let segment = self.segment(table)?;
+        let zones = Zones::of(metadata, ty, self.segments[segment])?;
+        // One zone more or less, and a row's zone is not known.
+        let held = table.u64(1)?;
+        let Some(zones) = zones.filter(|zones| rows.div_ceil(u64::from(zones.rows)) == held) else {
+            return Ok(None);
+        };
+        // Not claimed: nothing is made of it until a filter asks, and then once.
+        Ok(Some(zones))
+    }
+
     /// Adds `node`'s chunks to `column`. Returns its rows.
     pub fn chunks(
         &mut self,
@@ -141,10 +164,15 @@ impl<'a> Layouts<'a> {
                 }
                 held
             }
-            // The data, then the zone maps. `vortex.stats` is the older ID of the same.
-            "vortex.zoned" | "vortex.stats" => {
+            // The data, then its zone map.
+            "vortex.zoned" => {
+                if depth == 0 && children.len == 2 {
+                    column.zones = self.zones(node.bytes(2)?, child(1)?, rows, column.ty)?;
+                }
                 self.chunks(child(0)?, column, dictionary, depth + 1)?
             }
+            // The older ID of the same, whose zone map is another.
+            "vortex.stats" => self.chunks(child(0)?, column, dictionary, depth + 1)?,
             "vortex.dict" => {
                 if dictionary.is_some() {
                     return Err(refused("a dictionary layout within another"));

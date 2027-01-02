@@ -49,8 +49,21 @@ fn take<'a>(buf: &mut &'a [u8], len: u64) -> WcolResult<&'a [u8]> {
 impl<'a> Message<'a> {
     /// The last value of field `number`, as the format has a repeated scalar be read.
     pub fn field(self, number: u64) -> WcolResult<Option<Field<'a>>> {
-        let mut rest = self.0;
         let mut found = None;
+        self.each(number, |value| {
+            found = Some(value);
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// Gives `take_value` every value of field `number`, in order.
+    pub fn each(
+        self,
+        number: u64,
+        mut take_value: impl FnMut(Field<'a>) -> WcolResult<()>,
+    ) -> WcolResult<()> {
+        let mut rest = self.0;
         let mut fields = 0;
         while !rest.is_empty() {
             fields += 1;
@@ -73,10 +86,10 @@ impl<'a> Message<'a> {
                 _ => return Err(damaged("metadata of an unknown wire type")),
             };
             if key >> 3 == number {
-                found = Some(value);
+                take_value(value)?;
             }
         }
-        Ok(found)
+        Ok(())
     }
 
     /// A varint field, 0 if absent, as the format has it.

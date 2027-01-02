@@ -18,6 +18,7 @@ fn column(id: u32, chunks: &[(u64, u32)]) -> Column {
             })
             .collect(),
         dictionaries: Vec::new(),
+        zones: None,
     }
 }
 

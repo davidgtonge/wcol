@@ -1,7 +1,11 @@
 //! A filtered scan lends the rows that the same filter keeps of all rows, and neither reads nor
 //! decodes what it need not.
 
+#[path = "support/make.rs"]
+mod make;
 mod support;
+
+use std::collections::HashSet;
 
 use support::{batches, filtered, footer, Run};
 use wcol_data::mask::{each_row, is_set};
@@ -204,27 +208,31 @@ fn rows_of_every_encoding_are_decoded_alone() {
     }
 }
 
-/// `minute` ascends, so one chunk of its column holds the rows, if any.
 #[test]
 fn columns_are_read_and_decoded_only_where_a_row_passes() {
     let file = fixture("long");
-    let filter = |minute| Run {
-        filter: by(vec![int(MINUTE, CmpOp::Eq, minute)]),
+    let filter = |predicate| Run {
+        filter: by(vec![predicate]),
         ..Run::default()
     };
-    let (_, minutes, tested) = read(&file, &[MINUTE], &Run::default());
+    let (_, pages, tested) = read(&file, &[PAGE], &Run::default());
 
-    let (rows, reads, counters) = read(&file, &LONG, &filter(-1));
+    // A test that no zone map helps.
+    let (rows, reads, counters) = read(&file, &LONG, &filter(like(PAGE, "%no page%", false)));
     assert!(rows.is_empty());
-    assert_eq!(reads, minutes, "no other column's segment is read");
+    assert_eq!(
+        reads,
+        pages + 1,
+        "only its segments and its zone map are read"
+    );
     assert_eq!(counters.rows_decoded, tested.rows_decoded);
     assert_eq!(counters.batches, 0);
 
-    let (rows, _, counters) = read(&file, &LONG, &filter(2500));
+    let (rows, _, counters) = read(&file, &LONG, &filter(int(MINUTE, CmpOp::Eq, 2500)));
     assert_eq!(rows.len(), 60);
     // A block of 1,024 at most for each other column, in the one batch that has any.
     let others = (LONG.len() as u64 - 1) * 1024;
-    assert!(counters.rows_decoded - tested.rows_decoded <= others);
+    assert!(counters.rows_decoded <= 8192 + others);
     assert_eq!(counters.batches, 1);
 }
 
@@ -321,6 +329,225 @@ fn a_bound_drops_rows_from_the_next_batch_on() {
         );
         assert!(lent < all.len());
     }
+}
+
+/// The columns of `zones`, in order.
+const ZONES: [&str; 10] = [
+    "number", "big", "unsigned", "nulls", "flag", "float", "text", "long", "cut", "binary",
+];
+
+/// Filters of `zones`' columns, and the zones of 8,192 rows that they decode if its zone map says what
+/// it can.
+fn zone_cases() -> Vec<(Predicate, Vec<u64>)> {
+    let at = |name| {
+        ZONES
+            .iter()
+            .position(|&held| held == name)
+            .expect("a column")
+    };
+    let (number, big, unsigned) = (at("number"), at("big"), at("unsigned"));
+    let (nulls, flag, float) = (at("nulls"), at("flag"), at("float"));
+    let (text, long, binary) = (at("text"), at("long"), at("binary"));
+    let cut = "3 a text longer than the 64 bytes that a bound of it is cut to, and the same in each zone 5";
+    let word = |column, op, value: &str| compare(column, op, Literal::Text(value.to_owned()));
+    let list = |column: usize, values: &[i64], negated| Predicate::In {
+        column: column as u32,
+        values: values.iter().copied().map(Literal::Int).collect(),
+        negated,
+    };
+    let all = || (0..6).collect();
+    vec![
+        (int(number, CmpOp::Eq, -1500), vec![1]),
+        (int(number, CmpOp::Lt, -500), vec![0, 1]),
+        (int(number, CmpOp::GtEq, 2507), vec![5]),
+        (int(number, CmpOp::Gt, 2507), vec![]),
+        (int(number, CmpOp::NotEq, 0), all()),
+        (int(big, CmpOp::GtEq, 4 << 40), vec![4, 5]),
+        (int(unsigned, CmpOp::Lt, (1 << 31) + 1000), vec![0]),
+        (
+            list(unsigned, &[(1 << 31) + 3, (1 << 31) + 3003], false),
+            vec![0, 3],
+        ),
+        (list(unsigned, &[(1 << 31) + 3], true), all()),
+        // A zone of no value has no bounds, so it is read.
+        (int(nulls, CmpOp::Eq, 30), vec![2, 3]),
+        (is_null(nulls, false), all()),
+        (is_null(nulls, true), all()),
+        (int(flag, CmpOp::Eq, 1), vec![3, 4, 5]),
+        // NaN is above every number, and in no bound.
+        (compare(float, CmpOp::Gt, Literal::float(5.5)), all()),
+        (word(text, CmpOp::Eq, "21"), vec![2]),
+        (word(text, CmpOp::Eq, "28"), vec![]),
+        (word(text, CmpOp::NotEq, "21"), all()),
+        (like(text, "3%", false), vec![3]),
+        (like(text, "%3", false), all()),
+        (like(text, "3%", true), all()),
+        // Its zone map has an encoding that is not read.
+        (like(long, "a text%35", false), all()),
+        // Its bounds are cut, the greatest to a text above it.
+        (word(at("cut"), CmpOp::Eq, cut), vec![3]),
+        (like(at("cut"), "3 a text%", false), vec![3]),
+        // The second zone's greatest is not known.
+        (word(binary, CmpOp::Eq, "\u{3}\u{1}"), vec![1, 3]),
+    ]
+}
+
+/// A zone that cannot hold a row that passes is not decoded, and no row is lost by it.
+#[test]
+fn zones_that_cannot_pass_are_not_decoded() {
+    let file = fixture("zones");
+    let rows = footer(&file, 1 << 16).expect("a footer").rows;
+    for (predicate, zones) in zone_cases() {
+        let column = predicate.column().expect("of one column") as usize;
+        // With no room for a zone map the same rows come, all decoded.
+        let (mut kept, mut decoded) = (Vec::new(), Vec::new());
+        for memory_bytes in [256 << 20, 0] {
+            let alone = footer(&file, 1 << 16).expect("a footer").only(&[column]);
+            let text = ["text", "long", "cut", "binary"].contains(&ZONES[column]);
+            let least = alone.least_bytes(1000, usize::MAX).expect("its bytes");
+            let run = Run {
+                batch_rows: 1000,
+                memory_bytes: memory_bytes.max(least + if text { 130_000 } else { 9_000 }),
+                filter: by(vec![{
+                    let mut alone = predicate.clone();
+                    alone.map_columns(&|_| 0);
+                    alone
+                }]),
+                ..Run::default()
+            };
+            let (rows, _, counters) = read(&file, &[column], &run);
+            kept.push(rows);
+            decoded.push(counters.rows_decoded);
+        }
+        assert_eq!(kept[0], kept[1], "{predicate:?}");
+        assert_eq!(decoded[1], rows, "{predicate:?}");
+        let wanted = zones
+            .iter()
+            .map(|zone| 8192.min(rows - zone * 8192))
+            .sum::<u64>();
+        assert_eq!(decoded[0], wanted, "{predicate:?}");
+    }
+}
+
+/// Two zones of 1,024 rows `b`, whose least is the empty text. What the second's greatest holds is
+/// empty too, and it is NULL: itself, as a struct, or the text within it.
+#[test]
+fn a_zone_whose_greatest_is_null_is_read() {
+    const ROWS: usize = 1024;
+    let bits = |buffer| make::node(make::BOOL, Vec::new(), Vec::new(), &[buffer]);
+    let texts = |validity: Vec<make::Fb>, ends: u16, bytes: u16| {
+        let ends = make::node(make::PRIMITIVE, Vec::new(), Vec::new(), &[ends]);
+        let children = std::iter::once(ends).chain(validity).collect();
+        // Ends of 32 bits.
+        make::node(make::VARBIN, make::message(&[(1, 2)]), children, &[bytes])
+    };
+    let ends = |ends: &[u32]| -> Vec<u8> { ends.iter().flat_map(|n| n.to_le_bytes()).collect() };
+    let first_only: &[u8] = &[1];
+    for of_struct in [true, false] {
+        // Its buffers: the ends and bytes of both greatest, both least's ends, and bits.
+        let buffers = [
+            &ends(&[0, 1, 1])[..],
+            b"b",
+            &ends(&[0, 0, 0]),
+            b"",
+            first_only,
+        ];
+        let (outer, inner) = match of_struct {
+            true => (vec![bits(4)], Vec::new()),
+            false => (Vec::new(), vec![bits(4)]),
+        };
+        let children = outer.into_iter().chain([texts(inner, 0, 1), bits(4)]);
+        let most = make::node(make::FIELDS, Vec::new(), children.collect(), &[]);
+        let table = vec![most, texts(Vec::new(), 2, 3)];
+        let table = make::node(make::FIELDS, Vec::new(), table, &[]);
+        let zones = make::segment(table, &buffers);
+
+        let all: Vec<u32> = (0..=2 * ROWS as u32).collect();
+        let rows = make::segment(texts(Vec::new(), 0, 1), &[&ends(&all), &[b'b'; 2 * ROWS]]);
+        let mut metadata = vec![1];
+        metadata.extend(make::message(&[(1, ROWS as u64)]));
+        for name in ["vortex.bounded_max", "vortex.bounded_min"] {
+            metadata.extend(make::string(2, &make::string(1, name.as_bytes())));
+        }
+        let children = make::Fb::Vector(vec![make::flat(2 * ROWS as u64, 0), make::flat(2, 1)]);
+        let column = make::layout(make::ZONED, 2 * ROWS as u64, metadata, children);
+        let file = make::File::of(make::utf8(), 2 * ROWS as u64, column, vec![rows, zones]).bytes();
+        let count = |value: &str| {
+            let run = Run {
+                filter: by(vec![compare(0, CmpOp::Eq, Literal::Text(value.to_owned()))]),
+                ..Run::default()
+            };
+            let (rows, _, counters) = read(&file, &[0], &run);
+            (rows.len(), counters.rows_decoded as usize)
+        };
+        assert_eq!(
+            count("b"),
+            (2 * ROWS, 2 * ROWS),
+            "of the struct: {of_struct}"
+        );
+        // The first zone's bounds are read, and the second's say nothing.
+        assert_eq!(count("c"), (0, ROWS), "of the struct: {of_struct}");
+    }
+}
+
+/// A damaged zone map ends in an error, or in rows of the file's, and never in a panic.
+#[test]
+fn a_damaged_zone_map_is_an_error_or_rows() {
+    let mut file = fixture("zones");
+    let columns = footer(&file, 1 << 16).expect("a footer").columns;
+    for (predicate, _) in zone_cases() {
+        let column = predicate.column().expect("of one column") as usize;
+        let run = Run {
+            filter: by(vec![{
+                let mut alone = predicate.clone();
+                alone.map_columns(&|_| 0);
+                alone
+            }]),
+            ..Run::default()
+        };
+        let (whole, ..) = read(&file, &[column], &run);
+        let values: HashSet<&Row> = whole.iter().collect();
+        let zones = columns[column].zones.expect("a zone map").segment;
+        let (start, len) = (zones.offset as usize, zones.len as usize);
+        for at in (start..start + len).step_by(23) {
+            file[at] ^= 0xff;
+            let mut rows = Vec::new();
+            let read = batches(&file, &[column], &run, |batch| rows_of(batch, &mut rows));
+            let held = rows.len() <= whole.len() && rows.iter().all(|row| values.contains(row));
+            assert!(read.is_err() || held, "{predicate:?}, byte {at}");
+            file[at] ^= 0xff;
+        }
+    }
+}
+
+/// A chunk of which no zone can pass is not read, and nor is any other column's there.
+#[test]
+fn chunks_that_cannot_pass_are_not_read() {
+    let file = fixture("long");
+    let run = |minute| Run {
+        filter: by(vec![int(MINUTE, CmpOp::Eq, minute)]),
+        ..Run::default()
+    };
+    let (rows, reads, counters) = read(&file, &LONG, &run(6000));
+    assert_eq!(
+        (rows.len(), reads, counters.rows_decoded),
+        (0, 1, 0),
+        "its zone map"
+    );
+    let (rows, _, counters) = read(&file, &[MINUTE], &run(2500));
+    assert_eq!((rows.len(), counters.rows_decoded), (60, 8192));
+}
+
+/// The bound of a top-k passes over zones as a filter does.
+#[test]
+fn a_bound_passes_over_zones() {
+    let file = fixture("zones");
+    let run = Run::default();
+    let bound = |_: &Batch<'_>| Some(int(0, CmpOp::Lt, -2500));
+    let (reads, counters) = filtered(&file, &[0, 1, 2], &run, bound, |_| {}).expect("a scan");
+    // The first batch, and a zone map.
+    assert_eq!(counters.batches, 1, "{reads} reads");
+    assert_eq!(counters.rows_decoded, 3 * 8192);
 }
 
 #[test]

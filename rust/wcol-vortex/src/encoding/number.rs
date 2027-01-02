@@ -267,6 +267,7 @@ pub(crate) fn numbers<'a, T: Value>(
         Encoding::VarBin | Encoding::VarBinView | Encoding::Fsst | Encoding::OnPair => {
             return Err(damaged("numbers held as text"));
         }
+        Encoding::Struct => return Err(damaged("numbers held as a struct")),
     }
     Ok(())
 }

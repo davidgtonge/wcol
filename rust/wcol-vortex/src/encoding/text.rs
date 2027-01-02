@@ -69,7 +69,7 @@ impl Text {
         self.end(value.is_some())
     }
 
-    fn row(&self, row: usize) -> Option<&[u8]> {
+    pub fn row(&self, row: usize) -> Option<&[u8]> {
         (self.present[row] != 0)
             .then(|| &self.bytes[self.offsets[row] as usize..self.offsets[row + 1] as usize])
     }

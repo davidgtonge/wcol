@@ -23,8 +23,6 @@ use wcol_exec::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, largest, size_scan, Dictionaries, Reads, ScannerSettings,
     Unscannable, SCAN_BYTES_LIMIT,
 };
-#[cfg(feature = "vortex")]
-use wcol_exec::tasks::scan::program::vortex;
 use wcol_exec::tasks::scan::program::{
     groups_bytes, lent_columns, Keep, RowGroups, ScanInput, ScanOutput, ScanProgram, ScanSource,
 };
@@ -161,13 +159,8 @@ fn scan_program(
             program.batch_rows = csv::batch_rows(input.columns.len(), batch_rows);
             Ok(ScannerSettings::default())
         }
-        #[cfg(feature = "native")]
-        ScanInput::Held(_) => Ok(ScannerSettings::default()),
-        #[cfg(feature = "vortex")]
-        ScanInput::Vortex(input) => {
-            program.batch_rows = vortex::batch_rows(input.file.columns.len(), batch_rows);
-            size_vortex(&mut program, sizing.memory).map(|()| ScannerSettings::default())
-        }
+        #[cfg(any(feature = "native", feature = "vortex"))]
+        _ => Ok(ScannerSettings::default()),
     };
     // The planner sized the scan from footers it checked: what is left is what the scanner
     // cannot scan.
@@ -212,25 +205,6 @@ fn size_scanner(
         None => SCAN_BYTES_LIMIT,
     };
     Ok(size(limit)?)
-}
-
-#[cfg(feature = "vortex")]
-/// Say what `program`'s scanner of a Vortex file may hold: its segments, a batch and room for text
-/// and dictionaries, or as much of that as its floor has in `memory`. An error says which column's
-/// segment does not fit, as the host would know of the whole floor alone.
-fn size_vortex(program: &mut ScanProgram, memory: Option<usize>) -> WcolResult<()> {
-    let beside = scan_floor(program)?;
-    let batch_rows = program.batch_rows as usize;
-    let ScanInput::Vortex(input) = &mut program.source.input else {
-        return Err("a Vortex scanner for another input".into());
-    };
-    let has = memory.map_or(usize::MAX, |memory| memory.saturating_sub(beside));
-    let least = input.file.least_bytes(batch_rows, has)?;
-    let bytes = least
-        .saturating_add(vortex::values_room(&input.file))
-        .min(has);
-    input.memory_bytes = bytes as u64;
-    Ok(())
 }
 
 /// The floor a host reserves for `program` ([`task_bytes`]), or `usize::MAX` if that is past
@@ -347,6 +321,9 @@ pub(crate) fn node_programs(
             };
             let mut program =
                 scan_program(plan, node, source, &computed, &catalog, sizing, results)?;
+            #[cfg(feature = "vortex")]
+            size_vortex(&mut program, memory)
+                .map_err(|err| err.context(format_args!("node {}", node.0)))?;
             top_k_ranges(&mut program, &table.metadata.objects);
             best_first(&mut own_units, &mut program);
             // Planned over its table's objects alone, it reads them where they stand in the job.
@@ -368,6 +345,27 @@ pub(crate) fn node_programs(
             })
         })
         .collect()
+}
+
+/// Say what `program`'s scanner may hold, if its source is a Vortex file: its segments, a batch and
+/// room for text and dictionaries, or as much of that as its floor has in `memory`. An error says
+/// which column's segment does not fit, as the host would know of the whole floor alone.
+#[cfg(feature = "vortex")]
+fn size_vortex(program: &mut ScanProgram, memory: Option<usize>) -> WcolResult<()> {
+    use wcol_exec::tasks::scan::program::vortex::{batch_rows, values_room};
+    let ScanInput::Vortex(input) = &program.source.input else {
+        return Ok(());
+    };
+    program.batch_rows = batch_rows(input.file.columns.len(), program.batch_rows);
+    let beside = scan_floor(program)?;
+    let rows = program.batch_rows as usize;
+    let ScanInput::Vortex(input) = &mut program.source.input else {
+        return Ok(());
+    };
+    let has = memory.map_or(usize::MAX, |memory| memory.saturating_sub(beside));
+    let least = input.file.least_bytes(rows, has)?;
+    input.memory_bytes = least.saturating_add(values_room(&input.file)).min(has) as u64;
+    Ok(())
 }
 
 #[cfg(test)]

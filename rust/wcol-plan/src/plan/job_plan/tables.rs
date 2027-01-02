@@ -129,11 +129,10 @@ fn typed_file(file: &TableFile, types: &[(String, Logical)]) -> WcolResult<Table
         #[cfg(feature = "native")]
         TableFile::Held(_) => return Err(bad_input("a table in memory has its own types")),
         #[cfg(feature = "vortex")]
-        TableFile::Vortex(vortex) => {
-            let mut typed = VortexFile::clone(vortex);
-            type_integers(&mut typed.leaves, types)?;
-            TableFile::Vortex(Arc::new(typed))
-        }
+        TableFile::Vortex(vortex) => TableFile::Vortex(Arc::new(VortexFile {
+            columns: typed_footer(&vortex.columns, types)?,
+            footer: Arc::clone(&vortex.footer),
+        })),
     })
 }
 
@@ -144,14 +143,8 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
         return Ok(Arc::clone(footer));
     }
     let mut typed = Plan::clone(footer);
-    type_integers(&mut typed.leaves, types)?;
-    Ok(Arc::new(typed))
-}
-
-/// Read each column of `leaves` that `types` names as its type.
-fn type_integers(leaves: &mut [Leaf], types: &[(String, Logical)]) -> WcolResult<()> {
     for (name, logical) in types {
-        let leaf = leaf_to_type(leaves, name)?;
+        let leaf = leaf_to_type(&mut typed.leaves, name)?;
         let physical = match logical {
             Logical::Date => Some(PhysicalType::Int32),
             Logical::Timestamp { .. } => Some(PhysicalType::Int64),
@@ -165,7 +158,7 @@ fn type_integers(leaves: &mut [Leaf], types: &[(String, Logical)]) -> WcolResult
         }
         leaf.logical = *logical;
     }
-    Ok(())
+    Ok(Arc::new(typed))
 }
 
 /// `csv` with each column `types` names read as text, whatever its samples hold.

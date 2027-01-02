@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { WcolError } from './error.js';
 import { addon } from './native.js';
 
@@ -52,6 +53,16 @@ const wait = (signal, listen) =>
     listen(() => settle(resolve));
   });
 
+/**
+ * One turn of the event loop, for timers, sockets and an abort. Without one between two batches they
+ * would wait for the answer's end: the query makes a batch while the last is read, and Node.js calls
+ * the add-on's function again and again while there is more to call it with.
+ */
+const turn = async (/** @type {AbortSignal | undefined} */ signal) => {
+  await setImmediate();
+  signal?.throwIfAborted();
+};
+
 /** Tables, and the queries that read them, one at a time. */
 export class Connection {
   #native;
@@ -94,6 +105,7 @@ export class Connection {
       void before.then(inbox.end);
       throw cause;
     }
+    let batches = 0;
     try {
       for (;;) {
         // Before it waits: an abort that came while its reader was busy does not come again.
@@ -110,10 +122,13 @@ export class Connection {
             return;
           case 'failed':
             throw new WcolError(event[1], event[2]);
-          case 'batch':
-            addon.grant(query);
-            yield event;
+          case 'batch': {
+            const batch = addon.take(query);
+            // The first needs none: after it an answer of one batch only waits for its end.
+            if (batches++ > 0) await turn(signal);
+            yield ['batch', ...batch];
             break;
+          }
           case 'columns':
             yield event;
             break;

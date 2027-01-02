@@ -16,7 +16,7 @@ import { PLATFORMS, packageOf } from './platforms.js';
  *
  * The add-on (`rust/wcol-nodejs`): its queries are for `events.js`, its command for `cli.js`.
  * @typedef {object} Addon
- * @property {(tables: string) => object} connect
+ * @property {(tables: string, remote: string) => object} connect
  * @property {(connection: object) => void} close
  * @property {(connection: object, request: string, on: (...event: Event) => void) => object} start
  * @property {(query: object) => void} grant

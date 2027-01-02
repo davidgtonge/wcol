@@ -26,6 +26,7 @@ use napi::{Call, Js};
 use serde::de::DeserializeOwned;
 use wcol::command;
 use wcol::package::{Connection, Files};
+use wcol::remote::Stores;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::alloc_track;
 
@@ -43,10 +44,15 @@ const FUNCTIONS: &[(&str, napi::Function)] = &[
     ("command", run_command),
 ];
 
-/// `connect(tables)`: tables for `start` to query, JSON ([`Named`](wcol::package::Named), an array
-/// of each). It opens nothing yet.
+/// `connect(tables, remote)`: tables for `start` to query, JSON ([`Named`](wcol::package::Named), an
+/// array of each), whose files may be in S3 and at URLs too if `remote`, JSON, is true. It opens
+/// nothing yet.
 fn connect(call: &Call) -> WcolResult<Js> {
-    let connection = Arc::new(Connection::new(json(call, 0)?, Files::Here));
+    let files = match json(call, 1)? {
+        true => Files::HereOrS3(Stores::default()),
+        false => Files::Here,
+    };
+    let connection = Arc::new(Connection::new(json(call, 0)?, files));
     Ok(Js::Held(Box::new(connection)))
 }
 

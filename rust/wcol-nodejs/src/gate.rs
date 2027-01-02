@@ -3,14 +3,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use wcol_data::stop::Until;
+
 /// Batches a query makes before its reader has taken any: one to read and one on its way.
 const AHEAD: usize = 2;
 
 /// How far a query may run. It waits here before each batch until there is room for it, so a slow
 /// reader holds it at [`AHEAD`] batches, and leaves early once its reader stops it.
 pub struct Gate {
-    /// Nobody reads on: the run ends at its next step.
-    stopped: AtomicBool,
+    /// Nobody reads on: the run ends at its next step, and waits for no server.
+    stopped: Arc<AtomicBool>,
     /// Batches the reader has room for.
     room: Mutex<usize>,
     changed: Condvar,
@@ -19,14 +21,15 @@ pub struct Gate {
 impl Gate {
     pub fn new() -> Self {
         Self {
-            stopped: AtomicBool::new(false),
+            stopped: Arc::default(),
             room: Mutex::new(AHEAD),
             changed: Condvar::new(),
         }
     }
 
-    pub fn stopped(&self) -> &AtomicBool {
-        &self.stopped
+    /// What the run is wanted until.
+    pub fn until(&self) -> Until {
+        Until::from(Arc::clone(&self.stopped))
     }
 
     pub fn grant(&self) {

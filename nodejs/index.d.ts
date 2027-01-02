@@ -23,7 +23,7 @@ export function query<R = Row>(tables: Tables, sql: string, options?: Options): 
  * await db.close();
  * ```
  */
-export function connect(tables: Tables, options?: Limits): Connection;
+export function connect(tables: Tables, options?: ConnectOptions): Connection;
 
 export interface Connection {
   /**
@@ -49,7 +49,10 @@ export interface Tables {
 }
 
 export interface Table {
-  /** Paths of its files, which have the same columns. */
+  /**
+   * Paths of its files, which have the same columns. With `remote`, also Parquet files in S3,
+   * `s3://bucket/name.parquet`, and at URLs.
+   */
   files: string | readonly string[];
   /**
    * Integer columns that hold days or seconds since 1970, where the file does not say so. Of a
@@ -67,6 +70,15 @@ export interface Limits {
    * time, and a quarter for `query()`, each of which has its own.
    */
   memory?: number;
+}
+
+export interface Files {
+  /**
+   * `true` if the tables' files may be in S3 and at URLs too. Never set it where your users choose
+   * the names: whoever does has this process send requests, from its network, and to S3 with its
+   * credentials. Default: `false`, which refuses such a name.
+   */
+  remote?: boolean;
 }
 
 export interface Asked {
@@ -95,7 +107,9 @@ export type Params = readonly Param[] | { readonly [name: string]: Param };
  */
 export type Param = null | boolean | number | bigint | string | Date;
 
-export interface Options extends Limits, Asked {}
+export interface ConnectOptions extends Limits, Files {}
+
+export interface Options extends ConnectOptions, Asked {}
 
 /** A query's answer. A loop that ends early stops the query. */
 export interface Query<R = Row> extends AsyncIterable<R> {

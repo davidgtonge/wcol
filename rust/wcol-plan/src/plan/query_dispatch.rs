@@ -26,9 +26,9 @@ use crate::plan::result::{
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, check_names, name_unnested, parse_of, plan_lowered, set_clock,
-    unnest, Column, Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem,
-    Sql, TableShape, Written,
+    arrange, bind, break_ties_at_limit, check_names, name_unnested, parse_of, plan_lowered,
+    set_clock, set_params, unnest, Column, Dialect, Names, NumberKind, Numbers, OutputItem,
+    PlanError, Query, SelectItem, Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use std::borrow::Cow;
@@ -114,7 +114,7 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
 /// may be NULL anywhere, as a `TRY_CAST` may, and a `DATE_SUB` or a field where a date or
 /// time it reads may be `infinite`. It has no logical type: what its integer means is
 /// for its result column's print to say, as an answer and an export read it
-/// ([`row_export`](super::result::row_export)).
+/// ([`row_export`](super::result::row_export)). A looked-up column keeps its own file's types.
 pub(crate) fn computed_catalog_column(
     computed: &Computed,
     catalog: &[CatalogColumn],
@@ -129,23 +129,30 @@ pub(crate) fn computed_catalog_column(
         })
     };
     let expr = &computed.expr;
+    if let ColumnExpr::Found { of, column, .. } = expr {
+        let found = (of.column(*column)).ok_or("a column that its lookup does not have")?;
+        return Ok(CatalogColumn {
+            null_free: found.present.is_none(),
+            ..found.typed.clone()
+        });
+    }
     let int64 = row_id_catalog_column();
     let physical = match expr.ty() {
         Type::Text => PhysicalType::ByteArray,
         Type::Int => int64.physical,
         Type::Float => PhysicalType::Double,
     };
+    let input = match expr {
+        // The rows that find none are dropped before what they find is read.
+        ColumnExpr::Place { .. } => None,
+        expr => expr.input(),
+    };
     let column = CatalogColumn {
         name: "__computed".to_string(),
         physical,
         type_length: 0,
         logical: Logical::None,
-        ..expr
-            .input()
-            .map(read)
-            .transpose()?
-            .cloned()
-            .unwrap_or(int64)
+        ..input.map(read).transpose()?.cloned().unwrap_or(int64)
     };
     let may_be_null = match *expr {
         ColumnExpr::Case { .. }
@@ -298,10 +305,12 @@ pub(crate) fn parse_arranged<'s>(
     names: &'s Names,
     graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_of(sql.text, sql.home, tables, names)?;
+    let params = bind(sql, names)?;
+    let mut written = parse_of(sql.text, sql.home, tables, params, names)?;
     check_names(sql.text)?;
     // Trino names a column without an alias by its place.
     let named = (sql.dialect == Dialect::DuckDb).then_some(names);
+    set_params(&mut written, named);
     set_clock(&mut written, tables, sql.now, named).map_err(sql_error)?;
     name_unnested(&mut written, names);
     match sql.dialect {
@@ -608,6 +617,7 @@ mod tests {
                 dialect: Dialect::Trino,
                 home: &[],
                 now: crate::plan::job::JobTime::of_micros(1_798_478_022_194_122),
+                params: None,
             };
             let names = Names::default();
             parse_arranged(sql, &[], &names, None)

@@ -24,7 +24,7 @@ In a join, a column needs no table's name if only one table has it. If two have 
 
 Where a nested or `WITH` query has two columns of one name, as `SELECT *` of a join often does, its reader knows the second as `id_1` and the third as `id_2`.
 
-Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves. Where every table is a local file and a small one is filtered, WCOL may read that one first, and again in the join, to skip the big table's rows that match none of its keys.
+Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves. Where every table is a local file and a small one is filtered, WCOL may read that one first, to skip the big table's rows that match none of its keys. If it has one row for each whole-number key, as a table of customers does, WCOL keeps it in memory and looks each of the big table's rows up there.
 
 Refused:
 
@@ -81,12 +81,12 @@ Runs:
 - All of these within an expression, and over aggregates: `RANK() OVER (ORDER BY COUNT(*) DESC)`.
 - `IGNORE NULLS` and `RESPECT NULLS` in `FIRST_VALUE` and `LAST_VALUE`, inside the parentheses as in DuckDB: `LAST_VALUE(x IGNORE NULLS) OVER (…)`.
 - Any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
+- `SUM` and `AVG` of a `DECIMAL`, as the aggregates give them: the sum exact, the average a float.
 - `QUALIFY`, and a window that a `WINDOW` clause names: `SUM(x) OVER w … WINDOW w AS (PARTITION BY g)`.
 
 Refused:
 
 - `NTH_VALUE`, and `STDDEV`, `VARIANCE`, `COVAR`, `CORR`, `MEDIAN` and the quantiles over a window.
-- `SUM` and `AVG` of a `DECIMAL`.
 - A fraction as the default of a `LAG` or `LEAD` of a computed `DECIMAL`, as in `LAG(x * 0.5, 1, 0.35)`, which DuckDB rounds to the places of `x * 0.5`. Write `CAST(x AS DOUBLE) * 0.5`.
 - `NTILE` of anything but a whole number written in the query, at least 1. DuckDB also takes a column, and gives NULL for a NULL; it refuses 0 and less only where there are rows.
 - `IGNORE NULLS` in `LAG` and `LEAD`, and after the parentheses, which DuckDB refuses too.
@@ -100,7 +100,7 @@ Refused:
 Runs:
 
 - Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`.
-- `ANY_VALUE(x)`: the least of a group's values, and `NULL` only where all are. DuckDB gives the first it reads, which is not the same one every time. At most three of texts run in one `GROUP BY`, counting its `MIN` and `MAX` of texts too.
+- `ANY_VALUE(x)`: the least of a group's values, and `NULL` only where all are. DuckDB gives the first it reads, which is not the same one every time. A query has at most 32 of texts, counting its `MIN`s and `MAX`es of texts too (and the keys of a `ROLLUP`, `CUBE` or `GROUPING SETS`, which are kept so), and the more it has the shorter each value may be: 16 KiB with up to three, about 16,000 bytes with four (13,000 beside a `GROUP BY` of text), 8,000 with eight (7,000) and 4,000 with sixteen (3,800). A longer value fails the query, naming the limit.
 - `COUNT_IF(x > 1)`, `BOOL_OR` and `BOOL_AND` of a condition or a `BOOLEAN`. Of no rows, or of NULLs alone, each is NULL, `COUNT_IF` too, as in DuckDB; Trino's, in its dialect, is 0.
 - `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
 - `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same. WCOL reads the table once for each different value that a query has medians or quantiles of, and once more for the other aggregates beside several, or beside one a `COUNT(DISTINCT y)` or a `STDDEV`: `MEDIAN(a), MEDIAN(b), COUNT(DISTINCT c)` is three reads. `MEDIAN(a), QUANTILE_CONT(a, 0.9), COUNT(DISTINCT a), SUM(b)` is one. A nested query in `FROM` runs once. Where the query's tables have at most 100,000 rows together, one read does for all of them, but beside a `STDDEV`.
@@ -146,7 +146,7 @@ Runs:
 - `REGEXP_EXTRACT(x, pattern, group, options)` is what a group of the first match holds, by its number, or the whole match without one. It is `''` where nothing matches. A list of names for the groups is not supported.
 - `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
 - `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` and `DATE_SUB` ([Column types](#column-types)).
-- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`. `LIKE`'s pattern may be of each row's own, a column or an expression: `Title LIKE '%' || SearchPhrase || '%'`.
+- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`. `LIKE`'s pattern may be of each row's own, a column or an expression: `Title LIKE '%' || SearchPhrase || '%'`. An `IN` list may hold expressions, each compared as `=` compares it. Integer constants added, subtracted or multiplied, as in `year IN (1999, 1999+1)`, are their result, so row groups are skipped by them as by the value written out.
 
 Refused:
 

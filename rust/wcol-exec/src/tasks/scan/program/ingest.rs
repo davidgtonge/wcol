@@ -3,6 +3,7 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use wcol_parquet::footer::{Chunk, PageRanges};
+use wcol_parquet::footer_plan::Constants;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestGroupChunk {
@@ -30,7 +31,7 @@ pub struct IngestGroupChunk {
 
 impl IngestGroupChunk {
     /// The read of a column its file lacks ([`wcol_parquet::footer::Chunk::ABSENT`]): the scan
-    /// makes its rows, all NULL.
+    /// makes its rows, of its group's constant or NULL.
     pub fn absent(column: u32) -> Self {
         let pages = Chunk::ABSENT;
         Self {
@@ -60,4 +61,6 @@ pub struct IngestGroup {
     pub chunks: Vec<IngestGroupChunk>,
     /// The rows its table has deleted, by index, ascending: the scan drops them.
     pub deleted: Arc<[u32]>,
+    /// What its rows have of the columns its file lacks.
+    pub constants: Constants,
 }

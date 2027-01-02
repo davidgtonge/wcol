@@ -7,7 +7,8 @@ use super::csv;
 #[cfg(feature = "native")]
 use super::held;
 use super::{
-    Combine, Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource, TopK,
+    BitsOf, Combine, Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram,
+    ScanSource, TopK,
 };
 use crate::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, decode_window, encode_agg,
@@ -17,6 +18,7 @@ use crate::program::codec::{
 use crate::program::compute::{decode_computed, encode_computed};
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
+use crate::program::native::NativeHost;
 use crate::program::stream_program::{decode_catalog, encode_catalog, plan_header, OP_SCAN};
 use crate::program::types::{ClaimUnit, SortKey};
 use crate::tasks::finalise::coordinator::{
@@ -27,7 +29,7 @@ use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scann
 use wcol_aggregate::combine::Route;
 use wcol_parquet::footer::PageRanges;
 
-const SCAN_WIRE_VERSION: u8 = 21;
+const SCAN_WIRE_VERSION: u8 = 22;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = Vec::new();
@@ -156,6 +158,15 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
             push_var(out, u64::from(row - next));
             next = row + 1;
         }
+        push_var(out, group.constants.len() as u64);
+        for (column, value) in group.constants.iter() {
+            push_var(out, u64::from(*column));
+            out.push(u8::from(value.is_some()));
+            if let Some(value) = value {
+                push_u32(out, value.len() as u32);
+                out.extend_from_slice(value);
+            }
+        }
     }
 }
 
@@ -194,6 +205,13 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
                     row.ok_or(Malformed::Invalid("a deleted row past 32 bits"))
                 })?
             },
+            constants: cur
+                .var_list(|cur| {
+                    let column = cur.var_u32()?;
+                    let value = cur.option("constant's flag", |cur| Ok(cur.bytes()?.into()))?;
+                    Ok((column, value))
+                })?
+                .into(),
         })
     })?;
     Ok(RowGroups { groups, scan })
@@ -263,6 +281,12 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     out.push(3);
                     encode_window(window, out);
                 }
+                Keep::Bits(of) => {
+                    out.push(4);
+                    push_u64(out, of.least as u64);
+                    push_u64(out, of.span);
+                    push_u64(out, of.most);
+                }
             }
             match &rows.send {
                 RowSend::Coordinator => out.push(0),
@@ -284,7 +308,9 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     push_export_columns(out, columns);
                     push_u32_list(out, partition_columns);
                 }
-                RowSend::Hash { keys, partitions } => {
+                RowSend::Hash {
+                    keys, partitions, ..
+                } => {
                     out.push(4);
                     push_u32_list(out, keys);
                     push_u32(out, *partitions);
@@ -322,6 +348,15 @@ pub(crate) fn decode_output(cur: &mut Cursor<'_>) -> Result<ScanOutput, Malforme
                 }),
                 2 => Keep::Any(cur.u64()?),
                 3 => Keep::First(decode_window(cur)?),
+                4 => Keep::Bits(BitsOf {
+                    least: cur.u64()? as i64,
+                    span: cur.u64()?,
+                    most: cur.u64()?,
+                    host: NativeHost::HERE.ok_or(Malformed::UnknownTag {
+                        what: "choice of the rows to keep in Wasm",
+                        tag: 4,
+                    })?,
+                }),
                 tag => return unknown("choice of the rows to keep", tag),
             };
             let send = match cur.u8()? {
@@ -338,6 +373,7 @@ pub(crate) fn decode_output(cur: &mut Cursor<'_>) -> Result<ScanOutput, Malforme
                 4 => RowSend::Hash {
                     keys: cur.list(Cursor::u32)?,
                     partitions: cur.u32()?,
+                    tells: None,
                 },
                 #[cfg(feature = "kmeans")]
                 3 => RowSend::Resident(crate::kernels::kmeans::KMeansConfig {

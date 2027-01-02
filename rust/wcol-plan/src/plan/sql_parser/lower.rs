@@ -3,7 +3,8 @@
 //! NULLs included, in a form the planner already runs: no rewrite adds work per row.
 
 use super::fold::{cast, condition, is_number, joined, operand};
-use super::fuse::names_key;
+use super::fuse::{conjunction, names_key};
+use super::looked_up::LookupTable;
 use super::plan::Miss;
 use super::walk::{children_mut, visit_mut};
 use super::{
@@ -26,6 +27,15 @@ pub(super) enum Read<'s, 'a> {
         sides: &'s [(Ident<'a>, Read<'s, 'a>); 2],
         kind: JoinKind,
         on: Option<&'s Expr<'a>>,
+    },
+    /// What `left` reads, each of its rows with the one of `table`, named `name`, whose key is `key`,
+    /// an expression of `left`'s columns, lowered: those that have one and pass `rest` beside.
+    Found {
+        left: &'s Read<'s, 'a>,
+        key: &'s Expr<'a>,
+        name: Option<Ident<'a>>,
+        table: &'a LookupTable,
+        rest: &'s [Expr<'a>],
     },
 }
 
@@ -75,7 +85,7 @@ impl<'a> Names<'_, 'a> {
         match self.answers.get(subquery.id)? {
             Answer::Values(values) => Some(values.iter().map(|value| value.expr()).collect()),
             Answer::Ints(bits) => Some(vec![Expr::Ints(bits.clone())]),
-            Answer::Table(_) | Answer::Merged => None,
+            Answer::Table(_) | Answer::Merged | Answer::Lookup(_) => None,
         }
     }
 
@@ -118,6 +128,29 @@ impl<'a> Names<'_, 'a> {
             Read::Table { name, .. } => (Some(*name), None),
             Read::Nested { name, nested } => (*name, Some(nested)),
             Read::Join { sides, .. } => return self.joined(sides, qualifier, name, alias),
+            Read::Found {
+                left,
+                key,
+                name: own,
+                table,
+                ..
+            } => {
+                let is_own = match (qualifier, own) {
+                    (Some(qualifier), Some(own)) => same_name(qualifier, *own),
+                    (qualifier, _) => qualifier.is_none(),
+                };
+                let named = |(own, _): &&(String, _)| same_name(Ident(own), name);
+                let found = table.columns.iter().find(named).filter(|_| is_own);
+                return match found {
+                    Some((_, None)) => Ok((*key).clone()),
+                    Some((_, Some(column))) => Ok(Expr::Found {
+                        key: Box::new((*key).clone()),
+                        rows: table.rows.clone(),
+                        column: *column,
+                    }),
+                    None => Names { read: left, ..self }.column(qualifier, name, alias),
+                };
+            }
         };
         if let Some(qualifier) = qualifier {
             if !own.is_some_and(|own| same_name(own, qualifier)) {
@@ -163,7 +196,7 @@ impl<'a> Names<'_, 'a> {
         let may = which(&|read| match read {
             Read::Table { .. } => true,
             Read::Nested { nested, .. } => selects(nested) || nested.star.is_some(),
-            Read::Join { .. } => false,
+            Read::Join { .. } | Read::Found { .. } => false,
         });
         match (&sure[..], &may[..]) {
             ([at], _) => of_side(*at),
@@ -235,7 +268,7 @@ pub(super) fn lower<'a, From>(
     let mut select = Vec::with_capacity(query.select.len());
     let mut written = Vec::with_capacity(query.select.len());
     for item in &query.select {
-        if item.expr.is_star() && matches!(read, Read::Join { .. }) {
+        if item.expr.is_star() && matches!(read, Read::Join { .. } | Read::Found { .. }) {
             return Err(PlanError::Unsupported("SELECT * of a JOIN"));
         }
         if let Read::Nested { nested, .. } = read {
@@ -285,6 +318,10 @@ pub(super) fn lower<'a, From>(
         .transpose()?;
     let on = match read {
         Read::Join { on: Some(on), .. } => Some(truth(on, Aliases::None)?),
+        Read::Found { rest, .. } => {
+            let rest = rest.iter().map(|one| truth(one, Aliases::None));
+            conjunction(rest.collect::<Result<_, _>>()?)
+        }
         _ => None,
     };
     let (from, alias, where_) = reads(read, query.alias, where_, on)?;
@@ -303,6 +340,20 @@ pub(super) fn lower<'a, From>(
         limit: query.limit,
     };
     Ok((query, written))
+}
+
+/// `expr`, a clause's of a query that reads `read`, as [`lower`] has it.
+pub(super) fn lower_one<'a>(
+    expr: &Expr<'a>,
+    read: &Read<'_, 'a>,
+    answers: &'a [Answer],
+) -> Result<Expr<'a>, PlanError> {
+    let names = Names {
+        read,
+        aliases: Aliases::None,
+        answers,
+    };
+    lower_expr(expr, names)
 }
 
 /// What a query of `read` named `alias` reads, under what name, and its WHERE: `where_` and the
@@ -327,6 +378,17 @@ fn reads<'a>(
                 and(inner.where_.clone(), where_),
             )
         }
+        // A row without a match is dropped before what else is asked of it.
+        Read::Found {
+            left, key, table, ..
+        } => {
+            let found = Expr::In {
+                left: Box::new((*key).clone()),
+                values: vec![Expr::Ints(table.rows.keys().clone())],
+                negated: false,
+            };
+            return reads(left, alias, and(Some(found), and(on, where_)), None);
+        }
         // A merged side's filter is its own, and its table the join's: the left side's joins
         // the WHERE, the right side's the ON, which a join that keeps unmatched rows applies
         // before it pairs them.
@@ -342,7 +404,7 @@ fn reads<'a>(
                         filters[at] = and(filter, filters[at].take());
                         nested.query.from.table()
                     }
-                    Read::Join { .. } => None,
+                    Read::Join { .. } | Read::Found { .. } => None,
                 };
                 let side = side.ok_or(PlanError::Unsupported("a JOIN of a JOIN"))?;
                 *table = (side, *name);
@@ -491,8 +553,10 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         | Expr::Ints(_)
         | Expr::Number(_)
         | Expr::Str(_)
+        | Expr::Param(_)
         | Expr::Null
         | Expr::Resolved { .. }
+        | Expr::Found { .. }
         | Expr::ColumnOr { .. } => expr.clone(),
         Expr::StarOf { .. } => return Err(PlanError::Unsupported("a t.* but as a SELECT item")),
         // A subquery not yet answered stays, for the planner to refuse.

@@ -45,6 +45,7 @@ pub fn two_row_groups() -> Vec<IngestGroup> {
             rows: 50,
             chunks: vec![chunk(5, 2, 5000, 1000), chunk(5, 0, 4000, 800)],
             deleted: Default::default(),
+            constants: Default::default(),
         },
         IngestGroup {
             source: 7,
@@ -52,6 +53,7 @@ pub fn two_row_groups() -> Vec<IngestGroup> {
             rows: 30,
             chunks: vec![chunk(3, 2, 3000, 800), chunk(3, 0, 2000, 600)],
             deleted: Default::default(),
+            constants: Default::default(),
         },
     ]
 }

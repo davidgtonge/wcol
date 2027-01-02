@@ -320,6 +320,13 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   events for one task; `table/tests.rs`
   (`no_sequence_of_events_breaks_the_table_of_two_tasks_or_three`) checks every state that two
   or three tasks sharing a pool can reach, with their growths, reads and turns to open.
+- **Some scans wait for others to end.** Where a join's probe scans test for the keys that its build
+  side sent (`ExecutionGraph::sent_keys`), they open once every scan of the build side has ended
+  (`Waits`). Until then `start` turns them away, as it does a scan that the pool has no turn for, and
+  each task that ends queues them again
+  (`a_task_that_waits_for_others_opens_once_they_have_ended`). The join reads its whole build side
+  before any probe row, so nothing waits for them that they wait for. What they test for is theirs
+  as they open: their programs have a test for no key until then.
 - **Spurious wakeups are allowed:** the task steps, makes no progress, and parks. So an event
   need not check whether the task can use it.
 - **Wake sources:**
@@ -707,9 +714,18 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   as much. Where none fits, the last is run: with less room for a sort under a limit if that is all
   it is over by (above), and else refused with its own sum. A count the job fixes (`hashReducers`)
   stays, and so does the count of scans.
-  - **Sets that joins imply are given up last.** They take memory and only save time. A job that is
-    refused with them runs again from its first graph with none (`run_steps`): which steps a job has
-    depends on its sets, so the rows that steps gave with them fit no plan without.
+  - **Steps that only save time are given up last:** the sets that joins imply, the small tables that
+    scans look rows up in, and groups made before a join. They take memory, and may compute of rows
+    that the query's joins drop, where a text may be no number. A job that has a step fail for either
+    with them, or whose last graph has no room for its floors, runs again from its first graph with
+    none (`run_steps`): which steps a job has depends on them, so the rows that steps gave with them
+    fit no plan without. A last graph that runs out part-way is refused, as its rows may have been
+    given out: within a few MiB of the least memory, a query may need more with them.
+  - **The keys a join's build side sent** ([section 3](#3-task-states-and-wakeups-a-pure-core-behind-one-mutex))
+    are given up before that, and plan nothing anew: where the floors fit only without them, the same
+    graph runs, and its probe scans send every row
+    (`a_join_without_room_for_the_keys_sent_runs_without_them`). They are counted twice, as the scans
+    of the build side add to them and as the others test for them.
   - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an
     unordered `LIMIT` keeps, the last digits of a sum of floats, and how many files an export to a
     folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.

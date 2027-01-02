@@ -108,15 +108,16 @@ impl<'a> TableFiles<'a> {
         }
     }
 
-    /// Why no query reads `column` whatever its leaf says, if none does: of a table in memory, whose
-    /// types may be none of a file's.
-    #[cfg_attr(
-        not(feature = "native"),
-        expect(unused_variables, reason = "only a table in memory has such columns")
-    )]
+    /// Why no query reads `column` whatever its leaf says, if none does: one whose value a file
+    /// leaves to a partition that does not tell it, or of a table in memory, whose types may be none
+    /// of a file's.
     pub fn unread(&self, column: u32) -> Option<Unread> {
         match self {
-            Self::Parquet(_) => None,
+            Self::Parquet(objects) => {
+                let mut constants = objects.iter().flat_map(|(_, file)| file.constants.iter());
+                let untold = constants.any(|(leaf, value)| *leaf == column && value.is_none());
+                untold.then_some(Unread::Partition)
+            }
             #[cfg(feature = "csv")]
             Self::Csv(_) => None,
             #[cfg(feature = "native")]
@@ -263,6 +264,7 @@ mod tests {
             leaves,
             row_groups: Vec::new(),
             deleted: Vec::new(),
+            constants: Default::default(),
             chunks: Vec::new(),
             split_hints: Vec::new(),
         }

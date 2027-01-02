@@ -25,8 +25,8 @@ pub(super) struct Split {
 
 /// A side of a join: its scan, and what the join makes of the columns it sends.
 pub(super) struct Side {
-    /// In the side's own numbering: the predicates of its columns alone, its key's computed
-    /// columns, and the columns it sends, its key first.
+    /// In the side's own numbering: the predicates of its columns alone, the columns computed for
+    /// those and for its key, and the columns it sends, its key first.
     pub(super) plan: WcolLogicalPlan,
     /// Its key parts, the columns its scan hashes, in its own numbering.
     pub(super) hashed: Vec<u32>,
@@ -153,15 +153,18 @@ impl Joining<'_> {
         }
     }
 
-    /// The side of whose table's columns alone `predicate` tests.
+    /// The side whose scan can test `predicate`: it is of that side's columns alone, and of what
+    /// can be computed of them there, for rows that the join drops too.
     fn tests(&self, predicate: &Predicate) -> Option<usize> {
-        let of = |column| match column < self.base() {
-            true => self.of(column),
-            false => Of::Both,
+        let needs = self.needs(predicate.columns());
+        let moves = |column: &Computed| {
+            never_fails(&column.expr) && column.expr.renumbered(|id| id).is_some()
         };
-        match predicate.columns().map(of).fold(Of::Neither, Of::and) {
-            Of::Side(side) => Some(side),
-            Of::Neither | Of::Both => None,
+        let mut computed = (self.computed.iter()).filter(|column| needs.contains(&column.id));
+        let of = (predicate.columns().map(|id| self.of(id))).fold(Of::Neither, Of::and);
+        match of {
+            Of::Side(side) if computed.all(moves) => Some(side),
+            _ => None,
         }
     }
 }
@@ -264,8 +267,25 @@ struct Placed {
     filter: Vec<Predicate>,
 }
 
+/// Whether `expr` has a value for every row: a sum that overflows or a text that is no number may
+/// be of a row that the join drops, and would fail the scan.
+fn never_fails(expr: &ColumnExpr) -> bool {
+    matches!(
+        expr,
+        ColumnExpr::Constant(_)
+            | ColumnExpr::Compare { .. }
+            | ColumnExpr::Like { .. }
+            | ColumnExpr::DatePart { .. }
+            | ColumnExpr::ByteLength { .. }
+            | ColumnExpr::CharLength { .. }
+            | ColumnExpr::Place { .. }
+            | ColumnExpr::Found { .. }
+    )
+}
+
 /// Each predicate of `logical`'s join but its key, where it keeps the same rows: on one side's
-/// columns alone in that side's scan, where a row it drops there leaves nothing the join keeps.
+/// columns alone, or what is computed of them, in that side's scan, where a row it drops there
+/// leaves nothing the join keeps.
 fn place(joining: &Joining<'_>, logical: &WcolLogicalPlan, on: &JoinOn, kind: Kind) -> Placed {
     let mut placed = Placed::default();
     let wheres = logical.filter.iter().map(|p| (kind == Kind::Inner, p));
@@ -303,7 +323,8 @@ fn side(
     after: Vec<u32>,
     filter: Vec<Predicate>,
 ) -> WcolResult<Side> {
-    let own = joining.needs(key.iter().copied());
+    let own =
+        joining.needs((key.iter().copied()).chain(filter.iter().flat_map(Predicate::columns)));
     let computed: Vec<&Computed> = (joining.computed.iter())
         .filter(|column| own.contains(&column.id))
         .collect();

@@ -25,9 +25,9 @@ pub struct Sources {
     tables: Vec<SourceTable>,
 }
 
-/// How many integers there are from the least to the greatest of column `leaf` in `files`, where
-/// every row group's statistics have both.
-fn integers_between(files: &[(String, TableFile)], leaf: usize) -> Option<u64> {
+/// The least integer of column `leaf` in `files`, and how many there are from it to the greatest,
+/// where every row group's statistics have both.
+fn integers(files: &[(String, TableFile)], leaf: usize) -> Option<(i64, u64)> {
     let files = TableFiles::of(files);
     let chunks = (files.objects().iter()).flat_map(|(_, footer)| &footer.chunks);
     let (mut least, mut most) = (i64::MAX, i64::MIN);
@@ -35,7 +35,7 @@ fn integers_between(files: &[(String, TableFile)], leaf: usize) -> Option<u64> {
         let (min, max) = chunk.int_range?;
         (least, most) = (least.min(min), most.max(max));
     }
-    (least <= most).then(|| most.abs_diff(least).saturating_add(1))
+    (least <= most).then(|| (least, most.abs_diff(least).saturating_add(1)))
 }
 
 /// A table a job's graphs read.
@@ -86,9 +86,14 @@ impl SourceTable {
         integers.is_some_and(|integers| (rows..=rows.saturating_mul(8)).contains(&integers))
     }
 
-    /// [`integers_between`] of column `name`.
+    /// [`integers`] of column `name`.
+    pub(crate) fn integers(&self, name: &str) -> Option<(i64, u64)> {
+        integers(&self.files, self.leaf(name)?.0)
+    }
+
+    /// How many [`Self::integers`] of column `name` there are.
     pub(crate) fn integers_between(&self, name: &str) -> Option<u64> {
-        integers_between(&self.files, self.leaf(name)?.0)
+        self.integers(name).map(|(_, between)| between)
     }
 
     /// What column `name` is as a join's key ([`key_kind`]).
@@ -162,6 +167,13 @@ impl Sources {
         self.push(table, vec![(table.to_string(), file)], 0, None, None);
     }
 
+    /// The job's next table, `name` of `footer`, as if a step had written it.
+    #[cfg(test)]
+    pub fn add_made(&mut self, name: &str, footer: Plan) {
+        let file = TableFile::Parquet(Arc::new(footer));
+        self.push(name, vec![(name.into(), file)], 1, None, Some(Vec::new()));
+    }
+
     /// What a query's rewrites know of the job's own tables.
     pub fn shapes(&self) -> Vec<TableShape<'_>> {
         let own = self.tables.iter().filter(|table| table.is_own());
@@ -172,11 +184,11 @@ impl Sources {
                 name: &table.name,
                 columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
                 key: Box::new(|at| key_kind(&leaves[at])),
-                is_bytes: (leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
+                stored: leaves.iter().map(|leaf| leaf.physical).collect(),
                 #[cfg(feature = "trino")]
                 alike: leaves.iter().map(alike).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),
-                values: Box::new(|leaf| integers_between(files, leaf)),
+                values: Box::new(|leaf| integers(files, leaf).map(|(_, between)| between)),
             })
         })
         .collect()

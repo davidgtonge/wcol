@@ -31,6 +31,7 @@ use crate::sketch;
 use crate::text::{self, Side};
 
 mod input;
+mod listing;
 mod runs;
 mod update;
 
@@ -38,8 +39,11 @@ pub(crate) use input::{by_width, same, sketched, text_at};
 pub use input::{
     check_inputs, FloatEntries, FloatRows, Input, IntEntries, IntRows, TextEntries, TextRows,
 };
-pub use runs::{KeptRows, Runs};
-pub(crate) use update::{codeviations, count, floats, fold, present_count, Ints, Need, NO_INTS};
+pub(crate) use listing::{Listing, CHUNK};
+pub use runs::{Kept, KeptRows, Runs};
+pub(crate) use update::{
+    all_present, codeviations, count, floats, fold, present_count, Ints, Need, NO_INTS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agg {
@@ -183,7 +187,12 @@ pub enum AggError {
     /// The destination's arena has no room for the row's held states to grow. Nothing in the
     /// row or the arena was changed: the holder spills, or moves its states, and merges again.
     Full,
-    /// A text value longer than [`text::MAX_TEXT`]: a MIN or MAX of a cut one could be wrong.
+    /// A text value longer than [`Schema::max_text`]: a MIN or MAX of a cut one could be wrong.
+    /// It does not say how long: every fold returns this type, and one that holds a number is
+    /// slower to return ([`CombineError::TextTooLong`] says it).
+    ///
+    /// [`Schema::max_text`]: crate::schema::Schema::max_text
+    /// [`CombineError::TextTooLong`]: crate::combine::CombineError::TextTooLong
     TooLong,
 }
 

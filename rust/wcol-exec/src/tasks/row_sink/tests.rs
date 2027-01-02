@@ -1,5 +1,9 @@
+use std::sync::Arc;
+
 use super::*;
+use crate::program::native::NativeHost;
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
+use crate::tasks::scan::program::told::Integers;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::OwnedColumn;
 use wcol_parquet::ParquetSinkColumn;
@@ -168,12 +172,13 @@ fn a_hash_split_sends_each_key_to_one_partition() {
     let keys: Vec<i64> = (0..200).map(|row| row % 37).collect();
     let batch =
         OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, keys.clone(), vec![1; 200])]).unwrap();
-    let send = RowSend::Hash {
-        keys: vec![0],
-        partitions: 4,
-    };
     let odd = [0xaaaa_aaaa; 7];
     for (selected, rows) in [(None, 200), (Some(&odd[..]), 100)] {
+        let send = RowSend::Hash {
+            keys: vec![0],
+            partitions: 4,
+            tells: None,
+        };
         let mut sink = RowSink::open(&send, &[0], &catalog, 1 << 16).unwrap();
         let mut columns = Vec::new();
         let view = batch.view_with(&mut columns);
@@ -216,6 +221,48 @@ fn a_hash_split_sends_each_key_to_one_partition() {
     }
 }
 
+/// A sink tells of the key of each row it sends, and of none that it was not given to send, or that
+/// is NULL.
+#[test]
+fn a_hash_split_tells_of_the_keys_it_sends() {
+    let catalog = [CatalogColumn {
+        name: "k".into(),
+        physical: PhysicalType::Int64,
+        type_length: 0,
+        logical: Logical::None,
+        max_def: 1,
+        max_rep: 0,
+        null_free: false,
+    }];
+    // Its key is its place, and the third's is NULL.
+    let present = (0..40).map(|row| u8::from(row != 2)).collect();
+    let keys = OwnedColumn::i64(0, (0..40).collect(), present);
+    let batch = OwnedWcolBatch::of_columns(vec![keys]).unwrap();
+    for (selected, told) in [
+        (None, 39),
+        (Some([0b1111, 0b1]), 4),
+        (Some([0b100, 0]), 0),
+        (Some([0, 0]), 0),
+    ] {
+        let integers = Arc::new(Integers::within(0, 40));
+        let send = RowSend::Hash {
+            keys: vec![0],
+            partitions: 4,
+            tells: Some(Told {
+                column: 0,
+                integers: Arc::clone(&integers),
+                host: NativeHost::HERE.unwrap(),
+            }),
+        };
+        let mut sink = RowSink::open(&send, &[0], &catalog, 1 << 16).unwrap();
+        let mut columns = Vec::new();
+        let view = batch.view_with(&mut columns);
+        let selected = selected.as_ref().map(|words| &words[..]);
+        sink.push_selected(&view, selected).unwrap();
+        assert_eq!(integers.all().count(), told, "{selected:?}");
+    }
+}
+
 /// Every frame of a part's stream, its end too, names the part: a reader takes a data frame's
 /// partition for its source.
 #[test]
@@ -232,6 +279,7 @@ fn every_frame_of_a_part_names_it() {
     let by_hash = RowSend::Hash {
         keys: vec![0],
         partitions: 3,
+        tells: None,
     };
     let by_range = RowSend::Ranges {
         keys: vec![SortKey {

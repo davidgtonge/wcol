@@ -3,6 +3,7 @@
 //! a batch, and stops it early. `cli.js` runs the `wcol` command.
 //!
 //! - [`run`]: a query on a thread of its own, from its request to its last event.
+//! - [`params`]: the values of its parameters, from JavaScript.
 //! - [`values`]: an answer's columns as the JavaScript side reads them.
 //! - [`gate`]: how far a query runs ahead of its reader, and its end when nobody reads on.
 //! - [`napi`]: Node-API, with every `unsafe` of the crate.
@@ -14,6 +15,7 @@
 
 mod gate;
 mod napi;
+mod params;
 mod run;
 mod values;
 
@@ -24,6 +26,7 @@ use napi::{Call, Js};
 use serde::de::DeserializeOwned;
 use wcol::command;
 use wcol::package::{Connection, Files};
+use wcol::remote::Stores;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::alloc_track;
 
@@ -41,10 +44,15 @@ const FUNCTIONS: &[(&str, napi::Function)] = &[
     ("command", run_command),
 ];
 
-/// `connect(tables)`: tables for `start` to query, JSON ([`Named`](wcol::package::Named), an array
-/// of each). It opens nothing yet.
+/// `connect(tables, remote)`: tables for `start` to query, JSON ([`Named`](wcol::package::Named), an
+/// array of each), whose files may be in S3 and at URLs too if `remote`, JSON, is true. It opens
+/// nothing yet.
 fn connect(call: &Call) -> WcolResult<Js> {
-    let connection = Arc::new(Connection::new(json(call, 0)?, Files::Here));
+    let files = match json(call, 1)? {
+        true => Files::HereOrS3(Stores::default()),
+        false => Files::Here,
+    };
+    let connection = Arc::new(Connection::new(json(call, 0)?, files));
     Ok(Js::Held(Box::new(connection)))
 }
 

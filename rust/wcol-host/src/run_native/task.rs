@@ -12,7 +12,9 @@ use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
+use wcol_exec::tasks::join::JoinProgram;
 use wcol_exec::tasks::scan::held::HeldTable;
+use wcol_exec::tasks::scan::program::told::Told;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::spill::{GrowPlan, HostAnswer, HostOp, RunOutcome};
 
@@ -132,19 +134,26 @@ pub(super) struct Unopened<W> {
     pub(super) sink: Option<W>,
     /// The table in memory that it scans, if it does.
     pub(super) table: Option<Arc<dyn HeldTable>>,
+    /// What other scans tell it of, if it is one that waits for them: its last predicate tests for
+    /// none until it opens.
+    pub(super) told: Option<Told>,
 }
 
 /// What a task's session opens by.
 pub(super) enum Program {
     Encoded(Vec<u8>),
-    /// A scan's as planned, which shares the sets its filter tests for with the other scans'.
+    /// A scan's as planned, which shares the sets its filter tests for, and the tables it looks rows
+    /// up in, with the other scans'.
     Scan(Box<ScanProgram>),
+    /// A join's as planned, which shares such tables too.
+    Join(Box<JoinProgram>),
 }
 
 impl Program {
     pub(super) fn of(program: &TaskProgram) -> Self {
         match program {
             TaskProgram::Scan(scan) => Self::Scan(Box::new(scan.clone())),
+            TaskProgram::Join(join) => Self::Join(Box::new(join.clone())),
             program => Self::Encoded(program.encode()),
         }
     }
@@ -154,6 +163,7 @@ impl Program {
         match self {
             Self::Encoded(program) => program.capacity(),
             Self::Scan(program) => size_of::<ScanProgram>() + program.heap_bytes(),
+            Self::Join(program) => size_of::<JoinProgram>() + program.heap_bytes(),
         }
     }
 }
@@ -163,10 +173,18 @@ impl<W> Unopened<W> {
     /// tasks open in parallel, and a worker starts on its first task as soon as that one is
     /// open. Its floor is reserved, in `room`: where that is memory other tasks freed, the OS has
     /// it back first, with no lock held.
-    pub(super) fn session(&self, room: Room) -> Result<(StreamPoolSession, Measured), NativeError> {
+    pub(super) fn session(
+        &mut self,
+        room: Room,
+    ) -> Result<(StreamPoolSession, Measured), NativeError> {
         match room {
             Room::Freed => alloc_track::give_back_freed(),
             Room::Reserved => {}
+        }
+        // All have been told of by now. They are the host's, as every set is, and no task's own.
+        if let (Some(told), Program::Scan(program)) = (&self.told, &mut self.program) {
+            program.filter.pop();
+            program.filter.push(told.test(told.integers.all()));
         }
         let opening = Instant::now();
         let mut measured = Measured::default();
@@ -180,6 +198,9 @@ impl<W> Unopened<W> {
                 match &self.program {
                     Program::Scan(program) => {
                         StreamPoolSession::open_scan(program, ports, self.table.clone())
+                    }
+                    Program::Join(program) => {
+                        StreamPoolSession::open_join(program, ports, run_parts)
                     }
                     Program::Encoded(program) => {
                         StreamPoolSession::open_graph(program, ports, budget_share, run_parts)

@@ -33,7 +33,7 @@
 //! hash on, and tables index by bits the reducer does not choose by, so a reducer's groups do
 //! not crowd its table's slots.
 
-use crate::agg::{Input, Runs};
+use crate::agg::{AggError, Input, Kept, Runs};
 use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::frame;
@@ -557,10 +557,19 @@ impl Combining<'_> {
     }
 }
 
-impl KeyGroups<'_> {
+impl<'a> KeyGroups<'a> {
     /// How many leading keys have groups.
     pub fn count(&self) -> usize {
         self.ids.len()
+    }
+
+    /// The groups of runs whose keys recur, run `r`'s key `keys[r]` being one with a group, which
+    /// takes its place: [`KeyGroups::update`] then takes a head for each run, not each key.
+    pub fn by_run(self, keys: &'a mut [u32]) -> Self {
+        for key in keys.iter_mut() {
+            *key = self.ids[*key as usize];
+        }
+        Self { ids: keys, ..self }
     }
 
     /// Update every aggregate of each key's group with its kept rows' values of `inputs`, `rows`
@@ -583,7 +592,7 @@ impl KeyGroups<'_> {
         let runs = Runs {
             groups: self.ids,
             heads: rows.heads,
-            kept: Some(rows.kept),
+            kept: Kept::Bits(rows.kept),
             start: rows.start,
             end: rows.end,
         };
@@ -597,10 +606,17 @@ impl KeyGroups<'_> {
         let (states, arena) = local.table.states_mut();
         // Held states first: they may not fit, and then the other aggregates take the same rows.
         let n = match aggs.iter().any(|agg| agg.held().is_some()) {
-            true => states.update_held(arena, runs, inputs),
-            false => Ok(runs.len()),
+            true => {
+                let max_text = c.config.schema.max_text();
+                let taken = states.update_held(arena, runs, inputs, max_text);
+                taken.map_err(|why| match why {
+                    AggError::TooLong => CombineError::TextTooLong(max_text),
+                    why => CombineError::Agg(why),
+                })?
+            }
+            false => runs.len(),
         };
-        let runs = runs.upto(n.map_err(CombineError::Agg)?);
+        let runs = runs.upto(n);
         if !c.config.schema.counts_only() {
             states.update(runs, inputs).map_err(CombineError::Agg)?;
         }

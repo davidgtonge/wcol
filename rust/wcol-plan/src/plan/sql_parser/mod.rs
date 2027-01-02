@@ -21,7 +21,9 @@ mod exists;
 mod fold;
 mod functions;
 mod fuse;
+mod group_first;
 mod grouping_sets;
+mod groups_once;
 mod implied;
 mod in_schema;
 mod inline;
@@ -29,6 +31,7 @@ mod kept_rows;
 mod keys_within;
 mod lexer;
 mod lift;
+mod looked_up;
 mod lower;
 mod names;
 mod nest_join;
@@ -36,6 +39,7 @@ mod no_from;
 mod one_row;
 mod order_joins;
 mod over_groups;
+mod params;
 mod parser;
 mod qualify;
 mod quantiles;
@@ -45,6 +49,7 @@ mod result_types;
 mod scalar;
 mod series;
 mod split;
+mod tested;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "trino")]
@@ -60,26 +65,29 @@ use clock::reads_clock;
 pub(crate) use clock::set_clock;
 pub use clock::JobTime;
 pub use functions::Function;
-#[cfg(feature = "native")]
-pub use implied::implies_sets;
 pub use implied::{implied_most, left_out};
 pub use in_schema::at_home;
 use in_schema::{is_end_of, is_with_schema, own_name, visit_tables, with_schema};
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
+pub use looked_up::{hashed, FoundColumn, LookupTable};
 pub use lower::one_value;
 pub use names::Names;
 use names::{is_made_up, Stem};
 pub(crate) use nest_join::UNEQUATED;
 pub(in crate::plan) use order_joins::FILTER_KEEPS;
+pub(crate) use params::{bind, set_params};
+pub use params::{Bound, Param, Params};
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
 pub use series::{name_unnested, Series};
+pub use tested::tested;
 #[cfg(feature = "trino")]
 pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
 pub use values::written;
+use wcol_data::catalog::PhysicalType;
 
 /// The most values a set is listed as, for an IN to test.
 pub const MAX_LISTED: u64 = 65_536;
@@ -95,7 +103,7 @@ pub enum Dialect {
 }
 
 /// A query's text, and what says what it means.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sql<'a> {
     pub text: &'a str,
     pub dialect: Dialect,
@@ -103,6 +111,8 @@ pub struct Sql<'a> {
     pub home: &'a [String],
     /// What it reads the clock as: none where it may not.
     pub now: Option<JobTime>,
+    /// The values its parameters stand for: `None` where it may have none.
+    pub params: Option<&'a Params>,
 }
 
 impl<'a> From<&'a str> for Sql<'a> {
@@ -112,14 +122,14 @@ impl<'a> From<&'a str> for Sql<'a> {
             dialect: Dialect::default(),
             home: &[],
             now: None,
+            params: None,
         }
     }
 }
 
 /// What a query's rewrites know of a table before it is planned: its columns' names, its rows,
-/// and, by a column's place, what it is as a join's key, whether it is stored as bytes, whose MIN
-/// and MAX take a text's room in a group, and a bound on how many values it has, where the footers
-/// give one.
+/// and, by a column's place, what it is as a join's key, how its files store it, and a bound on how
+/// many values it has, where the footers give one.
 pub struct TableShape<'t> {
     pub name: &'t str,
     pub columns: Vec<&'t str>,
@@ -128,7 +138,7 @@ pub struct TableShape<'t> {
     pub alike: Vec<Alike>,
     /// `None` of a column no join takes as a key.
     pub key: Box<dyn Fn(usize) -> Option<KeyKind> + 't>,
-    pub is_bytes: Vec<bool>,
+    pub stored: Vec<PhysicalType>,
     pub rows: u64,
     /// Asked of a join's keys alone, as it reads the statistics of every row group.
     pub values: Box<dyn Fn(usize) -> Option<u64> + 't>,
@@ -159,17 +169,24 @@ pub fn arrange<'a>(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn parse_query(input: &str) -> PResult<Written<'_>> {
-    Parser::new(input, InSchema::Refused)?.parse_query()
+    Parser::new(input, InSchema::Refused, Bound::default())?.parse_query()
 }
 
 /// `sql`, whose tables are all in the schema `home`, parsed: each is called by its name there
 /// ([`at_home`]), however much of it `sql` says. Those of no schema, an empty `home`, are named alone.
-fn parse_at<'a>(sql: &'a str, home: &'a [String], names: &'a Names) -> PResult<Written<'a>> {
+/// Its parameters are `params`.
+fn parse_at<'a>(
+    sql: &'a str,
+    home: &'a [String],
+    params: Bound<'a>,
+    names: &'a Names,
+) -> PResult<Written<'a>> {
     if home.is_empty() {
-        return parse_query(sql);
+        return Parser::new(sql, InSchema::Refused, params)?.parse_query();
     }
-    let mut query = Parser::new(sql, InSchema::Home(home, names))?.parse_query()?;
+    let mut query = Parser::new(sql, InSchema::Home(home, names), params)?.parse_query()?;
     visit_tables(&mut query, &[], &mut |name| {
         if !is_with_schema(name.0) {
             *name = names.add(at_home(home, name.0));
@@ -178,24 +195,27 @@ fn parse_at<'a>(sql: &'a str, home: &'a [String], names: &'a Names) -> PResult<W
     Ok(query)
 }
 
-/// `sql`, of `tables`, parsed: where any of them is named with its schema ([`with_schema`]), so may
-/// those it reads be, but in no other than `home`, if there is one. The names are kept in `names`.
+/// `sql`, of `tables` and parameters `params`, parsed: where any of them is named with its schema
+/// ([`with_schema`]), so may those it reads be, but in no other than `home`, if there is one. The
+/// names are kept in `names`.
 pub fn parse_of<'a>(
     sql: &'a str,
     home: &'a [String],
     tables: &[TableShape<'_>],
+    params: Bound<'a>,
     names: &'a Names,
 ) -> PResult<Written<'a>> {
     match home.is_empty() && tables.iter().any(|table| is_with_schema(table.name)) {
-        true => Parser::new(sql, InSchema::Any(names))?.parse_query(),
-        false => parse_at(sql, home, names),
+        true => Parser::new(sql, InSchema::Any(names), params)?.parse_query(),
+        false => parse_at(sql, home, params, names),
     }
 }
 
-/// Whether `sql` reads the clock, or a column so named, whatever its tables are.
-pub fn sql_reads_clock(sql: &str) -> PResult<bool> {
+/// Whether `sql`, of parameters `params`, reads the clock, or a column so named, whatever its
+/// tables are.
+pub fn sql_reads_clock<'a>(sql: &'a str, params: Bound<'a>) -> PResult<bool> {
     Ok(reads_clock(
-        &mut Parser::new(sql, InSchema::Refused)?.parse_whole()?,
+        &mut Parser::new(sql, InSchema::Refused, params)?.parse_whole()?,
     ))
 }
 
@@ -204,7 +224,10 @@ pub fn sql_reads_clock(sql: &str) -> PResult<bool> {
 #[cfg(feature = "iceberg")]
 pub fn names_read(sql: &str, home: &[String]) -> PResult<Vec<String>> {
     let (kept, mut names) = (Names::default(), Vec::new());
-    unnest::names_read(&mut parse_at(sql, home, &kept)?, &mut names);
+    unnest::names_read(
+        &mut parse_at(sql, home, Bound::default(), &kept)?,
+        &mut names,
+    );
     Ok((names.into_iter())
         .map(|name| own_name(name).0.into())
         .collect())
@@ -215,7 +238,7 @@ pub fn names_read(sql: &str, home: &[String]) -> PResult<Vec<String>> {
 #[cfg(feature = "iceberg")]
 pub fn tables_read(sql: &str) -> PResult<Vec<Vec<String>>> {
     let kept = Names::default();
-    let mut query = Parser::new(sql, InSchema::Any(&kept))?.parse_query()?;
+    let mut query = Parser::new(sql, InSchema::Any(&kept), Bound::default())?.parse_query()?;
     let mut read: Vec<Ident<'_>> = Vec::new();
     visit_tables(&mut query, &[], &mut |name| {
         if !read.iter().any(|other| lower::same_name(*other, *name)) {
@@ -244,7 +267,7 @@ pub fn check_names(sql: &str) -> PResult<()> {
 }
 
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
-    let mut parser = Parser::new(input, InSchema::Refused)?;
+    let mut parser = Parser::new(input, InSchema::Refused, Bound::default())?;
     if parser.cur.is("CREATE") {
         parser.parse_create_model()
     } else {

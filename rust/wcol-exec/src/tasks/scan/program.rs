@@ -8,6 +8,7 @@ pub mod csv;
 pub mod held;
 pub mod ingest;
 pub mod scanner;
+pub mod told;
 mod wire;
 
 pub(crate) use wire::{decode_output, encode_output};
@@ -18,6 +19,7 @@ use wire::{push_var_ids, read_source};
 use std::mem::size_of_val;
 
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Value};
+use crate::program::native::NativeHost;
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, Window, CLAIM_SOURCE};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::scan::program::ingest::IngestGroup;
@@ -25,6 +27,7 @@ use crate::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, scan_budgets, Dictionaries, ScanFooter, ScannerSettings,
     Unscannable,
 };
+use crate::tasks::scan::program::told::Told;
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_parquet::Budgets;
@@ -155,7 +158,13 @@ impl ScanInput {
 
 /// The bytes `groups` take in a decoded program.
 pub fn groups_bytes(groups: &[IngestGroup]) -> usize {
-    let group = |g: &IngestGroup| vec_bytes(&g.chunks) + vec_bytes(&g.deleted);
+    let group = |g: &IngestGroup| {
+        let constants = g.constants.iter().filter_map(|(_, value)| value.as_deref());
+        vec_bytes(&g.chunks)
+            + vec_bytes(&g.deleted)
+            + vec_bytes(&g.constants)
+            + constants.map(<[u8]>::len).sum::<usize>()
+    };
     vec_bytes(groups) + groups.iter().map(group).sum::<usize>()
 }
 
@@ -201,7 +210,7 @@ impl ScanProgram {
     /// while the task opens, so the scan's floor counts it ([`super::task::task_bytes`]).
     /// Counted from lengths, as the decoder allocates its lists and strings exactly
     /// ([`crate::program::codec::exact`]): the same for the planner's program and its clone.
-    /// Not its [`Self::sets`], which clones share.
+    /// Not its [`Self::sets`] nor the tables it looks rows up in, which clones share.
     pub fn heap_bytes(&self) -> usize {
         let names = self.catalog.iter().map(|c| c.name.len());
         let units = self
@@ -214,12 +223,7 @@ impl ScanProgram {
             + self.source.input.heap_bytes()
             + vec_bytes(&self.source.claim_units)
             + units.sum::<usize>()
-            + vec_bytes(&self.computed)
-            + self
-                .computed
-                .iter()
-                .map(|c| expr_bytes(&c.expr))
-                .sum::<usize>()
+            + computed_bytes(&self.computed)
             + predicates_bytes(&self.filter)
             + output_bytes(&self.output)
     }
@@ -229,9 +233,20 @@ impl ScanProgram {
     pub fn sets(&self) -> Vec<&Bits> {
         sets(&self.filter)
     }
+
+    /// What it tells other scans of the rows it sends.
+    pub fn tells(&self) -> Option<&Told> {
+        match &self.output {
+            ScanOutput::Rows(Rows {
+                send: RowSend::Hash { tells, .. },
+                ..
+            }) => tells.as_ref(),
+            _ => None,
+        }
+    }
 }
 
-fn sets(predicates: &[Predicate]) -> Vec<&Bits> {
+pub(in crate::tasks) fn sets(predicates: &[Predicate]) -> Vec<&Bits> {
     fn of(predicate: &Predicate) -> Vec<&Bits> {
         match predicate {
             Predicate::In { values, .. } => match &values[..] {
@@ -245,7 +260,7 @@ fn sets(predicates: &[Predicate]) -> Vec<&Bits> {
     predicates.iter().flat_map(of).collect()
 }
 
-fn vec_bytes<T>(values: &[T]) -> usize {
+pub(in crate::tasks) fn vec_bytes<T>(values: &[T]) -> usize {
     size_of_val(values)
 }
 
@@ -261,7 +276,7 @@ fn literals_bytes(literals: &[Literal]) -> usize {
 }
 
 /// The heap a list of `predicates` holds, decoded or cloned.
-pub(super) fn predicates_bytes(predicates: &[Predicate]) -> usize {
+pub(in crate::tasks) fn predicates_bytes(predicates: &[Predicate]) -> usize {
     vec_bytes(predicates) + predicates.iter().map(predicate_bytes).sum::<usize>()
 }
 
@@ -276,6 +291,12 @@ fn predicate_bytes(predicate: &Predicate) -> usize {
             vec_bytes(branches) + branches.iter().map(branch).sum::<usize>()
         }
     }
+}
+
+/// The heap a list of `computed` columns holds, decoded or cloned.
+pub(in crate::tasks) fn computed_bytes(computed: &[Computed]) -> usize {
+    let exprs = computed.iter().map(|column| expr_bytes(&column.expr));
+    vec_bytes(computed) + exprs.sum::<usize>()
 }
 
 fn expr_bytes(expr: &ColumnExpr) -> usize {
@@ -323,11 +344,13 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
         | ColumnExpr::Fingerprint { .. }
-        | ColumnExpr::FingerprintHigh { .. } => 0,
+        | ColumnExpr::FingerprintHigh { .. }
+        | ColumnExpr::Place { .. }
+        | ColumnExpr::Found { .. } => 0,
     }
 }
 
-fn output_bytes(output: &ScanOutput) -> usize {
+pub(in crate::tasks) fn output_bytes(output: &ScanOutput) -> usize {
     match output {
         ScanOutput::Combine(combines) => {
             let each = combines
@@ -339,7 +362,7 @@ fn output_bytes(output: &ScanOutput) -> usize {
             let keys = match &rows.keep {
                 Keep::Top(top) => vec_bytes(&top.keys),
                 Keep::First(window) => vec_bytes(&window.partition) + vec_bytes(&window.order),
-                Keep::All | Keep::Any(_) => 0,
+                Keep::All | Keep::Any(_) | Keep::Bits(_) => 0,
             };
             let send = match &rows.send {
                 RowSend::Coordinator => 0,
@@ -478,7 +501,7 @@ impl Rows {
     pub fn top_k(&self) -> Option<&TopK> {
         match &self.keep {
             Keep::Top(top) => Some(top),
-            Keep::All | Keep::Any(_) | Keep::First(_) => None,
+            Keep::All | Keep::Any(_) | Keep::First(_) | Keep::Bits(_) => None,
         }
     }
 }
@@ -493,7 +516,23 @@ pub enum Keep {
     /// Those within the limit of this rank ([`Window::at_most`]) among the rows of their batch:
     /// all that the task which ranks every row keeps, and some that it drops.
     First(Window),
+    /// The integers of its one column, each once, as the bits that [`BitsOf`] says.
+    Bits(BitsOf),
 }
+
+/// Integers that a task gives as bits, a row for each [`INTEGERS_A_ROW`] of them that has any, and
+/// a NULL if one of its rows is. Each is one of the `span` from `least` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitsOf {
+    pub least: i64,
+    pub span: u64,
+    /// The most of them that are of use: its scan ends past as many.
+    pub most: u64,
+    pub host: NativeHost,
+}
+
+/// A row's low 32 bits are those of as many integers, and the rest how many such are before them.
+pub const INTEGERS_A_ROW: u64 = 32;
 
 /// The first `n` rows in `keys`' order.
 #[derive(Clone, Debug, PartialEq)]
@@ -515,7 +554,12 @@ pub enum RowSend {
     },
     /// Row frames to `partitions` tasks, one port each: a row goes to the partition its key of
     /// columns `keys` hashes to, as the aggregate's exchange sends that key's group.
-    Hash { keys: Vec<u32>, partitions: u32 },
+    Hash {
+        keys: Vec<u32>,
+        partitions: u32,
+        /// What a native host has the scan tell others of its rows, in no program it encodes.
+        tells: Option<Told>,
+    },
     /// Parquet written here, on port 0, its file's `columns` the output's, in order. Non-empty
     /// `partition_columns` writes a file per value.
     Parquet {

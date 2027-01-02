@@ -864,6 +864,29 @@ batch row of keying memory; a keyless batch is one run from its first kept row.
 - Held states and float folds walk each run's kept rows. A full arena still stops at a row, now
   within a run: the rows before it are taken.
 
+## Few groups, short runs (2027-01-02)
+
+TPC-H Q1 puts 29.6 million rows (scale 5) in 4 groups by two flags. Its runs are short: 2.8 rows
+on average, half of them one row, about 11,700 in a batch of 32,768. Starting a fold costs more
+than adding a row to one, so the folds were a third of the query.
+
+- **Rows listed by group.** `Columns::update` already takes 256 runs at a time. Where their groups
+  are all among the first 64, they average 8 rows or fewer, and the aggregates read two inputs or
+  more, it first sorts the kept rows by group into a list on its stack (`agg::Listing`). Each group
+  is then one run, which the same folds read through `Kept::Listed`, in the order the rows came, so
+  float sums keep their bits. 8 rows a run is where listing stopped paying, measured on files of
+  runs of 2 to 32 rows; with one input it never paid.
+- **Few keys keyed once a batch.** Where every key part has a dictionary and the entries make 4,096
+  keys or fewer, the ids number a run's key (`combine/few.rs`), so a segment writes, hashes and
+  looks up each key once, not once a run. This maps ids to groups, as the next section asked for.
+  It is not the cache of dictionary ids deleted on 2026-12-15 (`46b3a0174`), which cost more to
+  probe than a key to write: a number needs no hash, and nothing is kept between segments.
+- **No key a row.** Only a forwarded row's key is written (`Keyed::point_at_keys`), since the update
+  takes runs.
+- **Measured** (Apple M4, 4 threads, medians, builds taking turns): Q1 373 → 201 ms at scale 5 and
+  72 → 39 ms at scale 1. The listing alone is 0.79 times as long at scale 5, both 0.54.
+  `COUNT(*)` by Q1's keys 97 → 31 ms.
+
 ## Dictionary keys: measured and rejected (2026-12-06)
 
 - **What was tried.** First, which key columns the 2m subset dictionary-encodes (footer
@@ -1184,9 +1207,13 @@ value in the arena that holds approx distinct's sketches (`wcol-aggregate/src/ar
 kinds are `Sketch` and `Text`): it compares the borrowed bytes and copies a value only when it
 replaces the one held, into the held one's slot when it fits. A row's held states are updated
 first, as sketches were, and a row whose values may not fit the arena's room is compared before
-it is applied, so a full arena flushes and nothing is half applied. A value past 16 KiB fails
-the query rather than be cut; a row of four text values at that length would not fit a frame,
-so a query with four is refused when planned (`Invalid::RowTooLarge`). Like sketches, text
+it is applied, so a full arena flushes and nothing is half applied. A value past the schema's
+limit (`Schema::max_text`) fails the query rather than be cut. The limit is 16 KiB while a row
+of values that long fits a frame, as with three texts; with more, what the row has left in a
+64 KiB frame, header and all, is shared equally among the texts, and string keys take one
+share: 16,338 bytes for four texts by an integer key, 8,158 for eight, 4,068 for sixteen
+(13,069, 7,251 and 3,829 by a string key). A schema of more than 32 held states is refused
+when planned (`Invalid::RowTooLarge`). Like sketches, text
 states keep their scan on the combining path: Raw frames carry none. The reducer plans 128
 bytes of arena a group for each, and the finaliser writes each value as text, NULL for a group
 with none.

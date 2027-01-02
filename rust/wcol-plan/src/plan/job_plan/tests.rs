@@ -282,6 +282,7 @@ fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
         field_ids: Vec::new(),
         row_groups: Vec::new(),
         deleted: Vec::new(),
+        constants: Default::default(),
         chunks: Vec::new(),
         split_hints: Vec::new(),
     };

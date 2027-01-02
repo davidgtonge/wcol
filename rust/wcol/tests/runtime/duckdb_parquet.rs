@@ -363,12 +363,7 @@ fn deprecated_min_max_order() {
     assert_rows_or_refused(name, above, json!([[82]]), &[refusal]);
     let from = "SELECT COUNT(*) FROM t WHERE first_name >= 'Amanda'";
     assert_rows_or_refused(name, from, json!([[955]]), &[refusal]);
-    // One column at a time: the four text aggregates of both overflow a combiner's row
-    // (`RowTooLarge`).
-    let ranges = [
-        "SELECT MIN(comments), MAX(comments) FROM t",
-        "SELECT MIN(first_name), MAX(first_name) FROM t",
-    ];
+    let ranges = ["SELECT MIN(comments), MAX(comments), MIN(first_name), MAX(first_name) FROM t"];
     let golden = "duckdb_parquet_deprecated_min_max_order";
     assert_duckdb_answers(name, golden, &ranges, &batches);
 }

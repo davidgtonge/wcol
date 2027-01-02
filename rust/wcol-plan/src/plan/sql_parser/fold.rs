@@ -122,6 +122,7 @@ pub(super) fn is_number(expr: &Expr<'_>) -> bool {
         Expr::Ident(_)
             | Expr::Qualified { .. }
             | Expr::ColumnOr { .. }
+            | Expr::Found { .. }
             | Expr::Int(_)
             | Expr::Number(_)
             | Expr::Binary { .. }

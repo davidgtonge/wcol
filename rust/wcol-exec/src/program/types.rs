@@ -476,8 +476,14 @@ pub enum Rank {
 pub enum WindowAggregate {
     CountStar,
     Count(u32),
+    /// Exact, in `i128`, of integers: of a DECIMAL, its units.
     Sum(u32),
-    Avg(u32),
+    /// A double, as the aggregate AVG is: of a DECIMAL, the average of its units over
+    /// 10^`scale`, which is 0 for any other number.
+    Avg {
+        column: u32,
+        scale: u8,
+    },
 }
 
 impl WindowAggregate {
@@ -487,7 +493,7 @@ impl WindowAggregate {
             (None, None) => Some(Self::CountStar),
             (Some(AggKind::Count), Some(column)) => Some(Self::Count(column)),
             (Some(AggKind::Sum), Some(column)) => Some(Self::Sum(column)),
-            (Some(AggKind::Avg), Some(column)) => Some(Self::Avg(column)),
+            (Some(AggKind::Avg), Some(column)) => Some(Self::Avg { column, scale: 0 }),
             _ => None,
         }
     }
@@ -498,14 +504,14 @@ impl WindowAggregate {
             Self::CountStar => None,
             Self::Count(_) => Some(AggKind::Count),
             Self::Sum(_) => Some(AggKind::Sum),
-            Self::Avg(_) => Some(AggKind::Avg),
+            Self::Avg { .. } => Some(AggKind::Avg),
         }
     }
 
     pub fn column(self) -> Option<u32> {
         match self {
             Self::CountStar => None,
-            Self::Count(column) | Self::Sum(column) | Self::Avg(column) => Some(column),
+            Self::Count(column) | Self::Sum(column) | Self::Avg { column, .. } => Some(column),
         }
     }
 }
@@ -517,7 +523,7 @@ impl std::fmt::Display for WindowAggregate {
             Self::CountStar => "COUNT(*)",
             Self::Count(_) => "COUNT",
             Self::Sum(_) => "SUM",
-            Self::Avg(_) => "AVG",
+            Self::Avg { .. } => "AVG",
         })
     }
 }

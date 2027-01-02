@@ -8,8 +8,9 @@ use wcol_data::date::add_days;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
+use wcol_exec::program::lookup::FoundValues;
 use wcol_parquet::footer::PageRanges;
-use wcol_parquet::footer_plan::SplitHint;
+use wcol_parquet::footer_plan::{Constants, SplitHint};
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +49,8 @@ pub struct ParquetObject {
     pub chunks: Vec<ChunkMeta>,
     /// [`wcol_parquet::Plan::deleted`].
     pub deleted: Vec<Arc<[u32]>>,
+    /// [`wcol_parquet::Plan::constants`].
+    pub constants: Constants,
 }
 
 impl ParquetObject {
@@ -60,6 +63,7 @@ impl ParquetObject {
             rows: groups.map(|group| group[0].rows).sum(),
             chunks,
             deleted: Vec::new(),
+            constants: Constants::default(),
         }
     }
 
@@ -308,6 +312,11 @@ impl ParquetMetadataCatalog {
                 otherwise,
                 ..
             } => self.dictionaries_of(branches.iter().map(|branch| branch.then).chain(*otherwise)),
+            ColumnExpr::Place { .. } => None,
+            ColumnExpr::Found { of, column, .. } => match &of.column(*column)?.values {
+                FoundValues::Words { words, .. } => Some(words.byte_len() as u64),
+                _ => None,
+            },
             _ => self.dictionaries_of(expr.inputs()),
         }
     }
@@ -318,10 +327,10 @@ impl ParquetMetadataCatalog {
         columns.try_fold(0, |sum: u64, id| Some(sum.saturating_add(bytes(id)?)))
     }
 
-    /// A computed column's physical type (BYTE_ARRAY for text, DOUBLE for floats, else
-    /// INT64), its distinct bound and its range, from its inputs' among `computed`. Arithmetic
-    /// that may overflow has no range: the scan checks each row. A mapped text column has at
-    /// most its input's values, and a `CASE` its values' together.
+    /// A computed column's physical type (a looked-up one's own, BYTE_ARRAY for text, DOUBLE for
+    /// floats, else INT64), its distinct bound and its range, from its inputs' among `computed`.
+    /// Arithmetic that may overflow has no range: the scan checks each row. A mapped text column has
+    /// at most its input's values, and a `CASE` its values' together.
     fn computed_statistics(
         &self,
         expr: &ColumnExpr,
@@ -409,15 +418,33 @@ impl ParquetMetadataCatalog {
             // groups to the bound of the two, their product.
             ColumnExpr::FingerprintHigh { .. } => (Some(1), None),
             ColumnExpr::MapText { text, .. } => (distinct(text), None),
+            ColumnExpr::Place { ref of, .. } => {
+                let rows = of.rows();
+                (Some(rows as u64), Some((0, rows.max(1) as i64 - 1)))
+            }
+            ColumnExpr::Found { ref of, column, .. } => {
+                let found = of.column(column);
+                let range = found.and_then(|found| found.range());
+                let values = match found.map(|found| &found.values) {
+                    Some(FoundValues::Words { words, .. }) => Some(words.as_entries().len() as u64),
+                    _ => range.map(|(least, most)| most.abs_diff(least).saturating_add(1)),
+                };
+                (min_known(Some(of.rows() as u64), values), range)
+            }
             ColumnExpr::Concat { ref parts } => {
                 let product = |product: u64, &part| product.checked_mul(distinct(part)?);
                 (parts.iter().try_fold(1, product), None)
             }
         };
-        let physical = match expr.ty() {
-            Type::Text => PhysicalType::ByteArray,
-            Type::Int => PhysicalType::Int64,
-            Type::Float => PhysicalType::Double,
+        let found = match expr {
+            ColumnExpr::Found { of, column, .. } => of.column(*column),
+            _ => None,
+        };
+        let physical = match (found, expr.ty()) {
+            (Some(found), _) => found.typed.physical,
+            (None, Type::Text) => PhysicalType::ByteArray,
+            (None, Type::Int) => PhysicalType::Int64,
+            (None, Type::Float) => PhysicalType::Double,
         };
         (physical, distinct, range)
     }
@@ -512,6 +539,7 @@ impl ParquetMetadataCatalog {
                         })
                         .collect(),
                     deleted: footer.deleted.clone(),
+                    constants: Arc::clone(&footer.constants),
                 })
                 .collect(),
             leaves: stats,

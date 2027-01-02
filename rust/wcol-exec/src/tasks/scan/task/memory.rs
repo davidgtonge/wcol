@@ -12,6 +12,7 @@ use crate::tasks::output::{output_bytes, views_bytes, TaskFilter};
 use crate::tasks::scan::csv::CsvScan;
 #[cfg(feature = "native")]
 use crate::tasks::scan::held::HeldScan;
+use crate::tasks::scan::program::absent::pages_bytes;
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{scan_bytes, RowGroupAt};
 use crate::tasks::scan::program::{predicates_bytes, RowGroups, ScanInput, ScanProgram};
@@ -137,12 +138,12 @@ fn parquet_bytes(program: &ScanProgram, parquet: &RowGroups) -> Result<usize, Sc
 }
 
 /// What a scan of `columns` columns holds of its list of row groups, besides its decoded program:
-/// each group's chunks as planned and as its footer's.
+/// each group's chunks as planned and as its footer's, and the pages of those its file lacks.
 pub fn listed_bytes(groups: &[IngestGroup], columns: usize) -> usize {
     let chunks: usize = groups.iter().map(|group| group.chunks.len()).sum();
     let planned = size_of_val(groups) + chunks * size_of::<IngestGroupChunk>();
     // A footer row group's rows and where it is, and its chunks.
     let read = groups.len() * (size_of::<u64>() + size_of::<RowGroupAt>())
         + groups.len() * columns * size_of::<Chunk>();
-    planned + read
+    planned + read + pages_bytes(groups)
 }

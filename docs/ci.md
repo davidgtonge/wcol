@@ -131,6 +131,7 @@ its tests run (`npm run test:nodejs` on your machine):
   typed arrays, each value against the `wcol` command's JSON;
 - what a query holds: its threads, files and memory when it is unread, read slowly, left early,
   aborted, or forgotten;
+- files in S3 and at URLs, from a server that the tests start themselves;
 - a connection's queue, and files that change under it. The example server gets ClickBench's 43
   queries at once, and no two may run at the same time.
 

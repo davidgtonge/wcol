@@ -6,8 +6,8 @@ use std::fmt::Write;
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{
-    manifests, vector_rows, Bounds, Column, Content, Deletes, Error, Ranges, Room, Table,
-    TableFiles,
+    manifests, vector_rows, Bounds, Column, Constant, Constants, Content, Deletes, Error, Ranges,
+    Room, Table, TableFiles,
 };
 use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
@@ -60,9 +60,8 @@ pub struct IcebergTable {
     /// The deleted rows of each data file, by their index in it, ascending. Empty when the
     /// table has none.
     pub deleted: Vec<Vec<u64>>,
-    /// The columns of each data file, by field id, whose value its partition holds. Empty when no
-    /// file has one.
-    pub partitioned: Vec<Vec<i32>>,
+    /// The values that each data file's partition holds. Empty when no file has one.
+    pub partitioned: Vec<Constants>,
 }
 
 /// The table whose metadata file, then manifest list, then manifests, then files of deleted
@@ -192,7 +191,7 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
         #[cfg(feature = "trino")]
         alike: footer.leaves.iter().map(alike).collect(),
         key: Box::new(|at| key_kind(&footer.leaves[at])),
-        is_bytes: (footer.leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
+        stored: footer.leaves.iter().map(|leaf| leaf.physical).collect(),
         rows: 0,
         values: Box::new(|_| None),
     };
@@ -214,7 +213,9 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
                 match nested.nesting {
                     Nesting::Table | Nesting::Operand { .. } => Answer::Table(format!("#{id}")),
                     // It has no answer yet, so what tests its values stays, and does not plan.
-                    Nesting::Listed | Nesting::Value | Nesting::Merged => Answer::Merged,
+                    Nesting::Listed | Nesting::Value | Nesting::Lookup { .. } | Nesting::Merged => {
+                        Answer::Merged
+                    }
                 }
             }
         };
@@ -274,13 +275,43 @@ fn whole(schema: &Value, files: TableFiles, deleted: &[Vec<u64>]) -> TableRead {
         table["deleted"] = deleted.iter().map(|rows| gaps(rows)).collect();
     }
     if files.data.iter().any(|file| !file.partitioned.is_empty()) {
-        let partitioned = files.data.iter().map(|file| file.partitioned.as_slice());
+        let partitioned = files
+            .data
+            .iter()
+            .map(|file| constants_json(&file.partitioned));
         table["partitioned"] = partitioned.collect();
     }
     TableRead::Whole {
         table: table.to_string(),
         files: files.data.into_iter().map(|file| file.path).collect(),
     }
+}
+
+/// `constants` as `[[id, value], ..]`, where a null is of one that is not told.
+fn constants_json(constants: &Constants) -> Value {
+    let json = constants.iter().map(|(id, constant)| {
+        let value = match constant {
+            Constant::Int(value) => Value::from(*value),
+            Constant::Bytes(bytes) => std::str::from_utf8(bytes).map_or(Value::Null, Value::from),
+            // No manifest's is NULL or a float.
+            Constant::Null | Constant::Float(_) | Constant::Untold => Value::Null,
+        };
+        serde_json::json!([id, value])
+    });
+    json.collect()
+}
+
+fn constants_of_json(constants: Vec<(i32, Value)>) -> Option<Constants> {
+    let constant = |(id, value)| {
+        let constant = match value {
+            Value::Number(number) => Constant::Int(number.as_i64()?),
+            Value::String(text) => Constant::Bytes(text.into_bytes()),
+            Value::Null => Constant::Untold,
+            _ => return None,
+        };
+        Some((id, constant))
+    };
+    constants.into_iter().map(constant).collect()
 }
 
 /// `rows` as text: the rows kept before each, since the last.
@@ -324,12 +355,14 @@ impl IcebergTable {
         if !deleted.is_empty() && deleted.len() as u64 != files {
             return Err("an Iceberg table's deleted rows are not of its files".into());
         }
-        let partitioned: Vec<Vec<i32>> = match table.get_mut("partitioned") {
-            None => Vec::new(),
-            Some(files) => serde_json::from_value(files.take()).map_err(|err| {
-                format!("a table's partitioned columns are not its planner's: {err}")
-            })?,
+        let partitioned = match table.get_mut("partitioned") {
+            None => Some(Vec::new()),
+            Some(files) => serde_json::from_value::<Vec<Vec<(i32, Value)>>>(files.take())
+                .ok()
+                .and_then(|files| files.into_iter().map(constants_of_json).collect()),
         };
+        let partitioned: Vec<Constants> =
+            partitioned.ok_or("a table's partitioned columns are not its planner's")?;
         if !partitioned.is_empty() && partitioned.len() as u64 != files {
             return Err("an Iceberg table's partitioned columns are not of its files".into());
         }

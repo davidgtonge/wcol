@@ -2,7 +2,7 @@
 
 use crate::avro::{for_each_record, Record, Value};
 use crate::field_ids::{entry, listed};
-use crate::partition::{range_bytes, Bounds, Ranges, Spec};
+use crate::partition::{constant_bytes, range_bytes, Bounds, Constants, Ranges, Spec};
 use crate::room::Room;
 use crate::table::{Column, ColumnType, Table};
 use crate::Error::{self, Malformed, Unsupported};
@@ -53,14 +53,14 @@ pub struct Manifest {
 }
 
 /// The files of a snapshot. Its rows are those of `data` that `deletes` does not delete.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableFiles {
     pub data: Vec<DataFile>,
     pub deletes: Vec<DeleteFile>,
 }
 
 /// A Parquet file of rows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DataFile {
     pub path: String,
     /// When its rows were added: only deletes of this sequence number or a later one apply.
@@ -70,7 +70,7 @@ pub struct DataFile {
     pub ranges: Ranges,
     /// The columns, by field id, whose one value in the file its partition holds, if not NULL: the
     /// file itself may lack them.
-    pub partitioned: Vec<i32>,
+    pub partitioned: Constants,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,7 +224,7 @@ impl TableFiles {
                     // Its columns here, then as text for the host and as what it gives back.
                     let bytes = listed_bytes::<DataFile>(&file.path)
                         + range_bytes(&file.ranges)
-                        + 32 * file.partitioned.capacity() as u64;
+                        + 3 * constant_bytes(&file.partitioned);
                     self.data.push(file);
                     Ok(bytes)
                 }
@@ -282,7 +282,7 @@ fn data_file(
         path: required_string(file, entry::PATH)?,
         sequence_number,
         ranges: said.chain(spec.of_file(partition, ranged)).collect(),
-        partitioned: spec.columns_held(partition),
+        partitioned: spec.constants(partition),
     })
 }
 

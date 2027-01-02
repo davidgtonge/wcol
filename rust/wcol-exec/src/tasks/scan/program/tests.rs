@@ -250,11 +250,25 @@ fn every_output_round_trips() {
                 RowSend::Hash {
                     keys: vec![2, 0],
                     partitions: 8,
+                    tells: None,
                 },
             ),
         ),
     ];
-    for program in &programs {
+    let bits = NativeHost::HERE.map(|host| BitsOf {
+        least: -7,
+        span: 90,
+        most: 12,
+        host,
+    });
+    let of_bits = |of| {
+        program(
+            Vec::new(),
+            rows(vec![2], Keep::Bits(of), RowSend::Coordinator),
+        )
+    };
+    for program in programs.into_iter().chain(bits.map(of_bits)) {
+        let program = &program;
         assert_eq!(&round_trip(program), program);
         let bytes = encode_scan_program(program);
         let decode = |bytes: &[u8]| Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?);
@@ -327,6 +341,24 @@ fn whether_a_chunks_page_ranges_are_believed_crosses() {
     bytes[at] = 2;
     let (_, mut body) = plan_operator(&bytes).unwrap();
     assert!(decode_scan_program(&mut body).is_err());
+}
+
+/// What its rows have of the columns its file lacks crosses with a group.
+#[test]
+fn a_groups_constants_round_trip() {
+    let mut groups = two_row_groups();
+    let constants = [
+        (0, Some(b"Oslo"[..].into())),
+        (2, Some([].into())),
+        (3, None),
+    ];
+    groups[1].constants = constants.into();
+    let mut program = program(Vec::new(), count_by(2, 1));
+    program.source.input = ScanInput::Parquet(RowGroups {
+        groups,
+        scan: SIZED,
+    });
+    assert_eq!(round_trip(&program), program);
 }
 
 #[test]

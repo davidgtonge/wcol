@@ -351,7 +351,8 @@ fn integer_arithmetic_matches_exact_arithmetic() {
                 )
             }
             (Ok(values), Ok(got)) => {
-                for (row, value) in values {
+                // Any other may hold anything.
+                for (row, value) in values.into_iter().filter(|(row, _)| kept(*row)) {
                     assert_eq!(
                         got[row],
                         value.map(Num::Int),

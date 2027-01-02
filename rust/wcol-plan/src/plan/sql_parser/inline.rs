@@ -5,7 +5,8 @@
 
 use std::borrow::Cow;
 
-use super::lower::{lower, same_name, Nested, Read};
+use super::looked_up::{found, found_by, looked_up, LookupTable};
+use super::lower::{lower, lower_one, same_name, Nested, Read};
 use super::plan::{has_aggregate, MICROS_PER_DAY};
 use super::walk::{children, exprs, nested};
 use super::{
@@ -27,6 +28,8 @@ pub enum Answer {
     Table(String),
     /// A CTE or derived table its readers merge into themselves.
     Merged,
+    /// The rows that its reader looks up.
+    Lookup(LookupTable),
 }
 
 /// A value a subquery answered, which stands in its place as a literal.
@@ -142,6 +145,8 @@ pub enum Nesting {
     /// An operand of a UNION ALL, `count` of them numbered from `first`, each a step that writes
     /// its rows to the one table their reader reads.
     Operand { first: usize, count: usize },
+    /// A table that its reader looks rows up in, by the column at place `key` of its SELECT list.
+    Lookup { key: usize },
 }
 
 /// Nested query `id` of `query` made a query of one table where it stands, the WITHs around it
@@ -173,7 +178,17 @@ pub fn subquery<'a>(
             || full && query.where_.is_some()
             || !joins.is_empty() && query.from.table().is_none()
     };
+    let key = found_by(outermost, id).and_then(|key| {
+        let is_key = |item: &SelectItem<'_>| item.alias.is_some_and(|own| same_name(own, key));
+        written.iter().position(is_key)
+    });
     let (nesting, written) = match stands {
+        Found::Table { .. } if key.is_some() => (
+            Nesting::Lookup {
+                key: key.unwrap_or(0),
+            },
+            written,
+        ),
         Found::Value { listed: true } => (Nesting::Listed, written),
         Found::Value { listed: false } => (Nesting::Value, written),
         Found::Operand(operands) => {
@@ -355,6 +370,18 @@ fn inline_in<'s, 'a>(
         let side = side(&query.from.source, query.alias, &scope, answers)?;
         return lower(query, &side.read(), answers);
     };
+    if let (Some(table), Some(found)) = (looked_up(join, answers), found(join)) {
+        let left = side(&join.left.source, join.left.alias, &scope, answers)?;
+        let left = left.read();
+        let read = Read::Found {
+            left: &left,
+            key: &lower_one(&found.key, &left, answers)?,
+            name: join.right.alias,
+            table,
+            rest: &found.rest,
+        };
+        return lower(query, &read, answers);
+    }
     let [left, right] = [&join.left, &join.right].map(|joined| {
         let side = side(&joined.source, joined.alias, &scope, answers)?;
         let name = side.name().ok_or(PlanError::Unsupported(

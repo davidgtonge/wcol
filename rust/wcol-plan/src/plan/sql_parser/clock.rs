@@ -84,11 +84,7 @@ pub fn set_clock<'a>(
     let reading = |expr: &Expr<'a>| Reading::of(expr).filter(|_| !is_name(expr));
     let mut without_clock = false;
     visit_queries(query, &mut |query| {
-        for item in &mut query.select {
-            if item.alias.is_none() && reads(&item.expr, &|expr| reading(expr).is_some()) {
-                item.alias = names.map(|names| names.add(output_name(&item.expr)));
-            }
-        }
+        name_as_written(query, names, &|expr| reading(expr).is_some());
         for expr in exprs_mut(query) {
             visit_mut(expr, &mut |expr| {
                 match (reading(expr), now) {
@@ -105,6 +101,20 @@ pub fn set_clock<'a>(
             "CURRENT_DATE, CURRENT_TIMESTAMP or NOW() where the host gives no time",
         )),
         false => Ok(()),
+    }
+}
+
+/// Name each SELECT item of `query` that has no alias and holds what `is` is, which is about to be
+/// written over, in `names`, where there are any: as the query wrote it.
+pub(super) fn name_as_written<'a>(
+    query: &mut Written<'a>,
+    names: Option<&'a Names>,
+    is: &impl Fn(&Expr<'a>) -> bool,
+) {
+    for item in &mut query.select {
+        if item.alias.is_none() && reads(&item.expr, is) {
+            item.alias = names.map(|names| names.add(output_name(&item.expr)));
+        }
     }
 }
 

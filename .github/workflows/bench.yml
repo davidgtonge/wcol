@@ -6,6 +6,7 @@ on:
       base: { default: dda9ee28a4f3f7abf94bf5f3867c0e9cfb6b661e, type: string }
       scale: { default: '10', type: string }
       runs: { default: '4', type: string }
+      also: { default: '', type: string, description: 'NAME=SHA ...: more builds' }
 permissions:
   contents: read
 jobs:
@@ -16,7 +17,7 @@ jobs:
       matrix:
         target: [linux-x86_64, linux-aarch64]
     runs-on: ${{ matrix.target == 'linux-x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,13 +34,15 @@ jobs:
         run: |
           build() { (cd "$1/rust" && CARGO_TARGET_DIR="$RUNNER_TEMP/target-$2" cargo build --locked --release --config profile.release.strip=false --config 'profile.release.debug="line-tables-only"' -p wcol --features native --bin wcol 2>&1 | tail -1) && cp "$RUNNER_TEMP/target-$2/release/wcol" "$RUNNER_TEMP/wcol-$2" && rm -rf "$RUNNER_TEMP/target-$2"; }
           git worktree add -q "$RUNNER_TEMP/base" "${{ inputs.base }}"
-          build "$RUNNER_TEMP/base" base; build "$GITHUB_WORKSPACE" new; sha256sum "$RUNNER_TEMP"/wcol-*
+          build "$RUNNER_TEMP/base" base; build "$GITHUB_WORKSPACE" new
+          for one in ${{ inputs.also }}; do git worktree add -q "$RUNNER_TEMP/src-${one%%=*}" "${one#*=}"; build "$RUNNER_TEMP/src-${one%%=*}" "${one%%=*}"; done
+          sha256sum "$RUNNER_TEMP"/wcol-*
           # A shared target directory once gave both the first one's code.
           if cmp -s "$RUNNER_TEMP/wcol-base" "$RUNNER_TEMP/wcol-new"; then echo "both builds are one program"; exit 1; fi
       - name: Run
         run: |
           mv "$RUNNER_TEMP/sf" "$RUNNER_TEMP/sf${{ inputs.scale }}"
-          TMPDIR="$RUNNER_TEMP/spill" python3 scripts/lab/tpch.py "$RUNNER_TEMP/sf${{ inputs.scale }}" "$RUNNER_TEMP/duckdb" ${{ inputs.runs }} base="$RUNNER_TEMP/wcol-base" new="$RUNNER_TEMP/wcol-new"
+          TMPDIR="$RUNNER_TEMP/spill" python3 scripts/lab/tpch.py "$RUNNER_TEMP/sf${{ inputs.scale }}" "$RUNNER_TEMP/duckdb" ${{ inputs.runs }} base="$RUNNER_TEMP/wcol-base" $(for one in ${{ inputs.also }}; do echo "${one%%=*}=$RUNNER_TEMP/wcol-${one%%=*}"; done) new="$RUNNER_TEMP/wcol-new"
       - name: Trace
         if: always()
         run: |

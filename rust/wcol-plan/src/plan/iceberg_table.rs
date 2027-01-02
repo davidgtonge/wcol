@@ -1,9 +1,7 @@
 //! An Iceberg table's columns, data files and deleted rows, found by reading its metadata a file
 //! at a time. What to read next is decided here; the host reads it.
 
-use crate::plan::refusal::refused;
 use std::fmt::Write;
-use std::sync::Arc;
 
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -18,9 +16,9 @@ use wcol_predicate::Predicate;
 use crate::plan::column_types::alike;
 use crate::plan::column_types::key_kind;
 use crate::plan::iceberg_deletes::position_rows;
-use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
 use crate::plan::job_plan::{take_byte_list, take_job, take_u32};
+use crate::plan::lake_files::{data_files, footers, without_rows};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
@@ -356,15 +354,8 @@ impl IcebergTable {
 
     /// `files`, its data files, each with the table's columns and without the rows it deletes.
     pub(crate) fn data_files(&self, files: &[TableFile]) -> WcolResult<Vec<TableFile>> {
-        let footers: Option<Vec<_>> = files.iter().map(TableFile::footer).collect();
-        let footers =
-            footers.ok_or_else(|| refused("an Iceberg table's data file is not Parquet"))?;
-        let deleted = self.deleted.iter().map(Vec::as_slice);
-        as_table(&self.columns, &footers, &self.partitioned)?
-            .into_iter()
-            .zip(deleted.chain(std::iter::repeat(&[][..])))
-            .map(|(file, rows)| Ok(TableFile::Parquet(Arc::new(with_deleted(file, rows)?))))
-            .collect()
+        let footers = footers(files)?;
+        data_files(&self.columns, &footers, &self.partitioned, &self.deleted)
     }
 }
 
@@ -417,6 +408,7 @@ pub(crate) fn classed(error: Error) -> WcolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use wcol_iceberg::{DataFile, DeleteFile};
 
     /// A job that is not text is its sender's, as planning says of the same bytes.
@@ -473,7 +465,7 @@ mod tests {
         assert_eq!(error.class(), ErrorClass::Refused);
         assert_eq!(
             error.as_str(),
-            "an Iceberg table's data file is not Parquet"
+            "WCOL cannot read this table: a data file that is not Parquet"
         );
     }
 }

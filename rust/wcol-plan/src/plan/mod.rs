@@ -3,6 +3,8 @@
 mod column_types;
 #[cfg(feature = "csv")]
 pub mod csv;
+#[cfg(feature = "delta")]
+pub mod delta_table;
 mod derived_keys;
 pub mod execution_graph;
 mod fingerprint_keys;
@@ -13,13 +15,13 @@ pub mod host_ffi;
 pub mod iceberg_append;
 #[cfg(feature = "iceberg")]
 mod iceberg_deletes;
-#[cfg(feature = "iceberg")]
-mod iceberg_files;
 #[cfg_attr(not(feature = "iceberg"), path = "no_iceberg.rs")]
 pub mod iceberg_table;
 pub mod job;
 pub mod job_plan;
 mod join_plan;
+#[cfg(feature = "iceberg")]
+mod lake_files;
 pub mod late_rows;
 mod logical;
 mod made;

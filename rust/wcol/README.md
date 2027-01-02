@@ -33,8 +33,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 - **To embed it,** leave its default features off, as above: they are for the `wcol` command. Then
   turn on what you read: `zstd` and `gzip` for Parquet's pages, `csv` for CSV files. `remote` reads
-  files in S3 and at URLs. Leave `alloc-track-native`, `iceberg`, `kmeans` and `test-support` off: they
-  are for WCOL's own programs and tests.
+  files in S3 and at URLs. Leave `alloc-track-native`, `delta`, `iceberg`, `kmeans` and
+  `test-support` off: they are for WCOL's own programs and tests.
 - **For `RecordBatch`es** of the `arrow` crates, add
   [`wcol-arrow`](https://crates.io/crates/wcol-arrow).
 - **In a program that uses DataFusion,** take

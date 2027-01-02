@@ -34,8 +34,8 @@ fastest, on an AMD EPYC 7763 and an Arm Neoverse-N2, with mimalloc and with the 
 
 | WCOL does | Times faster |
 | --- | --- |
-| The first groups by an order, with `COUNT`, `MIN` or `MAX` | 0.9 to 9.4 |
-| The first groups, with `SUM` or `AVG` of a text's `length` too | 1.2 to 1.7 |
+| The first groups by the greatest count or the least keys, with `COUNT`, `MIN` or `MAX` | 0.9 to 9.4 |
+| The same, with `SUM` or `AVG` of a text's `length` too | 1.2 to 1.7 |
 | The first rows by an order, with a filter | 1.2 to 3.3 |
 | `COUNT(DISTINCT)` of a whole table or what a filter keeps | 1.0 to 1.5 |
 | `COUNT`, `MIN` or `MAX` of what a filter keeps | 1.1 to 1.9 |
@@ -45,14 +45,16 @@ DataFusion does the rest as before. Where it helps less, or not at all:
 - **Many files.** Over the same rows in 98 files, ClickBench as a whole was 1.16 to 1.22 times
   faster, where it was 1.37 to 1.47 over one, and the worst queries were slower, at 0.79 to 0.84. A
   table of more than 100 files stays with DataFusion.
+- **The first groups by another order,** such as the latest `MAX` or the least count, stay with
+  DataFusion, and so do more than 1,010 of them.
 - **Joins, windows and decimals** stay with DataFusion, and so do most sums and averages. Of TPC-H,
   WCOL does nothing.
 - **Files that are not on this machine's disk,** are partitioned by folders or are encrypted stay
   too.
 
-WCOL takes up to half of the session's memory pool, has threads of its own beside DataFusion's, and
-writes to temporary files (`TMPDIR`) past its memory. If it refuses a query as it runs, DataFusion
-runs it from the start.
+WCOL takes up to half of what the session's memory pool has left, has threads of its own beside
+DataFusion's, and writes to temporary files (`TMPDIR`) past its memory. If it refuses a query as it
+runs, DataFusion runs it from the start.
 
 [The guide](https://github.com/davidgtonge/wcol/blob/main/docs/datafusion.md) has every limit, how
 the figures were measured, and how to measure your own.

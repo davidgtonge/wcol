@@ -56,18 +56,32 @@ pub fn batch_rows(columns: usize, most: u32) -> u32 {
 /// of as many values as its rows or its type have.
 pub fn values_room(file: &Footer) -> usize {
     const MOST_TEXT: usize = 32 << 20;
-    let texts = file.columns.iter().filter(|column| is_text(column.ty));
-    let numbers = file.columns.iter().filter_map(|column| {
-        let Type::Number(ptype) = column.ty else {
-            return None;
-        };
-        let rows = column.chunks.iter().map(|chunk| chunk.rows).max()?;
-        let values = 1_u64.checked_shl(8 * ptype.width() as u32);
-        let values = rows.min(values.unwrap_or(u64::MAX));
-        Some(usize::try_from(values).map_or(usize::MAX, |n| n.saturating_mul(VALUE_BYTES)))
-    });
-    let text = (texts.count() * 4 * TEXT_BYTES).min(MOST_TEXT);
-    numbers.fold(text, usize::saturating_add)
+    let (mut text, mut numbers) = (0, 0_usize);
+    for column in &file.columns {
+        match column.ty {
+            Type::Utf8 | Type::Binary => text += text_room(column),
+            Type::Number(ptype) => {
+                let rows = column.chunks.iter().map(|chunk| chunk.rows).max();
+                let values = 1_u64.checked_shl(8 * ptype.width() as u32);
+                let values = rows.unwrap_or(0).min(values.unwrap_or(u64::MAX));
+                let values = usize::try_from(values).unwrap_or(usize::MAX);
+                numbers = numbers.saturating_add(values.saturating_mul(VALUE_BYTES));
+            }
+            Type::Bool => {}
+        }
+    }
+    numbers.saturating_add(text.min(MOST_TEXT))
+}
+
+/// A segment's text is seldom over 16 times its size, and where it is, as in a run of one long
+/// value, a batch has fewer rows.
+fn text_room(column: &Column) -> usize {
+    const LEAST: usize = 1 << 20;
+    const MOST: usize = 4 * TEXT_BYTES;
+    let chunks = column.chunks.iter().map(|chunk| chunk.segment.len);
+    let dictionaries = column.dictionaries.iter().map(|of| of.segment.len);
+    let segment = chunks.chain(dictionaries).max().unwrap_or(0) as usize;
+    segment.saturating_mul(16).clamp(LEAST, MOST)
 }
 
 pub fn is_text(ty: Type) -> bool {

@@ -199,7 +199,7 @@ fn a_segment_that_does_not_fit_is_named() {
         .least_bytes(ENTRIES, least - 1)
         .map_err(|e| e.to_string());
     let why = format!(
-        "has {}. Column c takes {least}, and its largest segment",
+        "has {} for it. Column c takes {least}, and its largest segment",
         least - 1
     );
     assert!(error.as_ref().is_err_and(|e| e.contains(&why)), "{error:?}");

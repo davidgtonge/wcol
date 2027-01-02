@@ -404,7 +404,7 @@ fn a_windows_decimal_sum_past_64_bits_is_by_its_digits() {
     let window = "SELECT SUM(ABS(big)) OVER () AS s FROM hits LIMIT 1";
     let (columns, given, odd) = rows(&open(DECIMALS, window).unwrap()).unwrap();
     assert_eq!(
-        (columns[0].print(), odd),
+        (columns[0].ty.print(), odd),
         (Print::Decimal { scale: 2 }, None)
     );
     let aggregate = open(DECIMALS, "SELECT SUM(ABS(big)) AS s FROM hits").unwrap();

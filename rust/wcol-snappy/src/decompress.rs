@@ -259,8 +259,14 @@ fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (us
     // place comes from this tag alone, not the table, and `rest` starts past the tag, so that
     // the place is an offset to load from, with no sum to wait for. The next tag is read before
     // the element moves, so that a branch mispredicted there does not hold it up.
+    //
+    // `last` is the last place with room, so that one comparison with it is the only check of `pos`
+    // (`pos + SLOP` could overflow, which would take more).
+    let Some(last) = out.len().checked_sub(SLOP) else {
+        return (rest.len() + 1, pos);
+    };
     while let Some(next) = rest.first_chunk::<SLOP>() {
-        if out[pos..].len() < SLOP {
+        if pos > last {
             break;
         }
         let form = FAST[tag] as usize;
@@ -270,14 +276,16 @@ fn quick(mut tag: usize, mut rest: &[u8], mut pos: usize, out: &mut [u8]) -> (us
         let literal = tag & 3 == 0;
         let skip = select_unpredictable(literal, (tag >> 2) + 1, tag & 3);
         let next_tag = usize::from(next[skip]);
-        if offset >= len && offset <= pos {
-            let from = pos - offset;
+        // At `pos` or past it if the offset is 0 or reaches before the output's start.
+        let from = pos.wrapping_sub(offset);
+        if from >= pos {
+            break;
+        }
+        if offset >= len {
             piece(out, pos, literal, next, from);
             if len > 32 {
                 piece(out, pos + 32, literal, &next[32..], from + 32);
             }
-        } else if literal || offset == 0 || offset > pos {
-            break;
         } else {
             copy_back(out, pos, offset, len);
         }
@@ -450,9 +458,9 @@ const PIECE: usize = 16;
 #[inline(always)]
 fn piece(out: &mut [u8], to: usize, literal: bool, input: &[u8], from: usize) {
     let input: &[u8; 32] = input[..32].try_into().unwrap();
-    let earlier: &[u8; 32] = out[from..][..32].try_into().unwrap();
+    let earlier: &[u8; 32] = out[from..from + 32].try_into().unwrap();
     let bytes = *select_unpredictable(literal, input, earlier);
-    out[to..][..32].copy_from_slice(&bytes);
+    out[to..to + 32].copy_from_slice(&bytes);
 }
 
 /// Copy `len` bytes, at most 64, from `offset` back in `out` to `pos`, `offset` less than
@@ -478,10 +486,9 @@ fn copy_back(out: &mut [u8], pos: usize, offset: usize, len: usize) {
 /// nothing it has just written.
 #[inline(always)]
 fn repeat<const N: usize>(out: &mut [u8], pos: usize) {
-    let (before, after) = out.split_at_mut(pos);
-    if let Some(value) = before.last_chunk::<N>() {
-        for bytes in after[..64].chunks_exact_mut(N) {
-            bytes.copy_from_slice(value);
+    if let Some(&value) = out[..pos].last_chunk::<N>() {
+        for bytes in out[pos..pos + 64].chunks_exact_mut(N) {
+            bytes.copy_from_slice(&value);
         }
     }
 }

@@ -9,6 +9,7 @@ use std::num::NonZeroU64;
 use super::cursor::Cursor;
 use super::error::{unknown, Malformed};
 use super::stream_program::{decode_catalog, encode_catalog};
+use super::tagged;
 use super::types::{
     AggExpr, AggKind, Frame, KeyOrder, Pick, Rank, SortKey, SortTarget, Window, WindowAggregate,
     WindowFunction,
@@ -52,9 +53,42 @@ pub fn push_var_signed(out: &mut Vec<u8>, value: i64) {
     push_var(out, ((value << 1) ^ (value >> 63)) as u64);
 }
 
+/// A `u32` length, then `bytes`: what [`Cursor::bytes`] reads.
+pub fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
 pub fn push_str(out: &mut Vec<u8>, text: &str) {
-    push_u32(out, text.len() as u32);
-    out.extend_from_slice(text.as_bytes());
+    push_bytes(out, text.as_bytes());
+}
+
+/// A flag, then `value` as `push` writes it if there is one: what [`Cursor::option`] reads.
+pub fn push_option<T>(out: &mut Vec<u8>, value: Option<T>, push: impl FnOnce(&mut Vec<u8>, T)) {
+    out.push(u8::from(value.is_some()));
+    if let Some(value) = value {
+        push(out, value);
+    }
+}
+
+/// A `u32` count, then `items` as `encode` writes each: what [`Cursor::list`] reads.
+pub fn push_list<T>(out: &mut Vec<u8>, items: &[T], mut encode: impl FnMut(&T, &mut Vec<u8>)) {
+    push_u32(out, items.len() as u32);
+    items.iter().for_each(|item| encode(item, out));
+}
+
+pub fn push_u32_list(out: &mut Vec<u8>, values: &[u32]) {
+    push_list(out, values, |&value, out| push_u32(out, value));
+}
+
+/// A varint count, then `items` as `encode` writes each: what [`Cursor::var_list`] reads.
+pub fn push_var_list<T>(out: &mut Vec<u8>, items: &[T], mut encode: impl FnMut(&T, &mut Vec<u8>)) {
+    push_var(out, items.len() as u64);
+    items.iter().for_each(|item| encode(item, out));
+}
+
+pub fn push_var_ids(out: &mut Vec<u8>, ids: &[u32]) {
+    push_var_list(out, ids, |&id, out| push_var(out, u64::from(id)));
 }
 
 pub fn encode_literal(literal: &Literal, out: &mut Vec<u8>) {
@@ -93,35 +127,21 @@ pub fn decode_literal(cur: &mut Cursor<'_>) -> Result<Literal, Malformed> {
     })
 }
 
-pub fn encode_cmp(op: CmpOp, out: &mut Vec<u8>) {
-    out.push(match op {
-        CmpOp::Eq => 1,
-        CmpOp::NotEq => 2,
-        CmpOp::Lt => 3,
-        CmpOp::LtEq => 4,
-        CmpOp::Gt => 5,
-        CmpOp::GtEq => 6,
-    });
-}
-
-pub fn decode_cmp(cur: &mut Cursor<'_>) -> Result<CmpOp, Malformed> {
-    Ok(match cur.u8()? {
-        1 => CmpOp::Eq,
-        2 => CmpOp::NotEq,
-        3 => CmpOp::Lt,
-        4 => CmpOp::LtEq,
-        5 => CmpOp::Gt,
-        6 => CmpOp::GtEq,
-        tag => return unknown("comparison", tag),
-    })
-}
+tagged!(pub push_cmp, read_cmp: CmpOp, "comparison" {
+    1 => CmpOp::Eq,
+    2 => CmpOp::NotEq,
+    3 => CmpOp::Lt,
+    4 => CmpOp::LtEq,
+    5 => CmpOp::Gt,
+    6 => CmpOp::GtEq,
+});
 
 pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
     match predicate {
         Predicate::Compare { column, op, value } => {
             out.push(1);
             push_u32(out, *column);
-            encode_cmp(*op, out);
+            push_cmp(out, *op);
             encode_literal(value, out);
         }
         Predicate::Like {
@@ -150,10 +170,7 @@ pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
             out.push(5);
             push_u32(out, *column);
             out.push(u8::from(*negated));
-            push_u32(out, values.len() as u32);
-            for value in values {
-                encode_literal(value, out);
-            }
+            encode_literal_list(values, out);
         }
         Predicate::IsNull { column, negated } => {
             out.push(6);
@@ -162,13 +179,9 @@ pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
         }
         Predicate::Or(branches) => {
             out.push(7);
-            push_u32(out, branches.len() as u32);
-            for branch in branches {
-                push_u32(out, branch.len() as u32);
-                for predicate in branch {
-                    encode_predicate(predicate, out);
-                }
-            }
+            push_list(out, branches, |branch, out| {
+                push_list(out, branch, encode_predicate);
+            });
         }
     }
 }
@@ -183,7 +196,7 @@ fn decode_nested(cur: &mut Cursor<'_>, depth: usize) -> Result<Predicate, Malfor
     Ok(match tag {
         1 => Predicate::Compare {
             column: cur.u32()?,
-            op: decode_cmp(cur)?,
+            op: read_cmp(cur)?,
             value: decode_literal(cur)?,
         },
         // LIKE, and a regular expression: a column, a pattern and whether it is negated.
@@ -228,53 +241,32 @@ fn decode_nested(cur: &mut Cursor<'_>, depth: usize) -> Result<Predicate, Malfor
     })
 }
 
-/// `kind`, or `COUNT(*)`, which is of no column.
-fn encode_agg_kind(kind: Option<AggKind>, out: &mut Vec<u8>) {
-    out.push(match kind {
-        None => 1,
-        Some(AggKind::Count) => 2,
-        Some(AggKind::Sum) => 3,
-        Some(AggKind::Avg) => 4,
-        Some(AggKind::Min) => 5,
-        Some(AggKind::Max) => 6,
-        Some(AggKind::CountDistinct) => 7,
-        Some(AggKind::ApproxDistinct) => 8,
-        Some(AggKind::VarPop) => 9,
-        Some(AggKind::VarSamp) => 10,
-    });
-}
-
-fn decode_agg_kind(cur: &mut Cursor<'_>) -> Result<Option<AggKind>, Malformed> {
-    Ok(Some(match cur.u8()? {
-        1 => return Ok(None),
-        2 => AggKind::Count,
-        3 => AggKind::Sum,
-        4 => AggKind::Avg,
-        5 => AggKind::Min,
-        6 => AggKind::Max,
-        7 => AggKind::CountDistinct,
-        8 => AggKind::ApproxDistinct,
-        9 => AggKind::VarPop,
-        10 => AggKind::VarSamp,
-        tag => return unknown("aggregate", tag),
-    }))
-}
+// The kind of an aggregate, or `COUNT(*)`, which is of no column.
+tagged!(push_agg_kind, read_agg_kind: Option<AggKind>, "aggregate" {
+    1 => None,
+    2 => Some(AggKind::Count),
+    3 => Some(AggKind::Sum),
+    4 => Some(AggKind::Avg),
+    5 => Some(AggKind::Min),
+    6 => Some(AggKind::Max),
+    7 => Some(AggKind::CountDistinct),
+    8 => Some(AggKind::ApproxDistinct),
+    9 => Some(AggKind::VarPop),
+    10 => Some(AggKind::VarSamp),
+});
 
 pub fn encode_agg(agg: &AggExpr, out: &mut Vec<u8>) {
     let offset = match *agg {
         AggExpr::CountStar => 0,
         AggExpr::Of { offset, .. } => offset,
     };
-    encode_agg_kind(agg.kind(), out);
-    out.push(u8::from(agg.column().is_some()));
-    if let Some(column) = agg.column() {
-        push_u32(out, column);
-    }
+    push_agg_kind(out, agg.kind());
+    push_option(out, agg.column(), push_u32);
     out.push(offset as u8);
 }
 
 pub fn decode_agg(cur: &mut Cursor<'_>) -> Result<AggExpr, Malformed> {
-    let kind = decode_agg_kind(cur)?;
+    let kind = read_agg_kind(cur)?;
     let column = cur.option("option's flag", Cursor::u32)?;
     let offset = cur.u8()? as i8;
     match (kind, column) {
@@ -322,6 +314,15 @@ pub fn decode_sort_key(cur: &mut Cursor<'_>) -> Result<SortKey, Malformed> {
     })
 }
 
+tagged!(push_pick, read_pick: Pick, "row of a window's frame" {
+    1 => Pick::First,
+    2 => Pick::Last,
+    3 => Pick::Least,
+    4 => Pick::Greatest,
+    5 => Pick::FirstPresent,
+    6 => Pick::LastPresent,
+});
+
 pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
     push_u32(out, window.column);
     match window.function {
@@ -339,7 +340,7 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
         }
         WindowFunction::Aggregate { of, frame } => {
             out.push(4);
-            encode_agg_kind(of.kind(), out);
+            push_agg_kind(out, of.kind());
             out.push(u8::from(of.column().is_some()));
             push_u32(out, of.column().unwrap_or(0));
             encode_frame(frame, out);
@@ -358,25 +359,12 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
         WindowFunction::Pick { column, row, frame } => {
             out.push(6);
             push_u32(out, column);
-            out.push(match row {
-                Pick::First => 1,
-                Pick::Last => 2,
-                Pick::Least => 3,
-                Pick::Greatest => 4,
-                Pick::FirstPresent => 5,
-                Pick::LastPresent => 6,
-            });
+            push_pick(out, row);
             encode_frame(frame, out);
         }
     }
-    push_u32(out, window.partition.len() as u32);
-    for column in &window.partition {
-        push_u32(out, *column);
-    }
-    push_u32(out, window.order.len() as u32);
-    for key in &window.order {
-        encode_sort_key(key, out);
-    }
+    push_u32_list(out, &window.partition);
+    push_list(out, &window.order, encode_sort_key);
     out.push(u8::from(window.at_most().is_some()));
     push_u64(out, window.at_most().unwrap_or(0));
 }
@@ -428,7 +416,7 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
                 .ok_or(Malformed::Invalid("NTILE of no buckets"))?,
         },
         4 => {
-            let kind = decode_agg_kind(cur)?;
+            let kind = read_agg_kind(cur)?;
             let present = cur.flag("window's flag")?;
             let column = cur.u32()?;
             WindowFunction::Aggregate {
@@ -447,15 +435,7 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
         },
         6 => WindowFunction::Pick {
             column: cur.u32()?,
-            row: match cur.u8()? {
-                1 => Pick::First,
-                2 => Pick::Last,
-                3 => Pick::Least,
-                4 => Pick::Greatest,
-                5 => Pick::FirstPresent,
-                6 => Pick::LastPresent,
-                tag => return unknown("row of a window's frame", tag),
-            },
+            row: read_pick(cur)?,
             frame: decode_frame(cur)?,
         },
         tag => return unknown("window function", tag),
@@ -478,10 +458,7 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
 }
 
 pub fn encode_literal_list(values: &[Literal], out: &mut Vec<u8>) {
-    push_u32(out, values.len() as u32);
-    for value in values {
-        encode_literal(value, out);
-    }
+    push_list(out, values, encode_literal);
 }
 
 pub fn decode_literal_list(cur: &mut Cursor<'_>) -> Result<Vec<Literal>, Malformed> {
@@ -497,17 +474,15 @@ pub fn encode_schema_inputs(
     aggregates: &[AggExpr],
 ) {
     encode_catalog(out, catalog);
-    push_u32(out, group_by.len() as u32);
-    for column in group_by {
-        push_u32(out, *column);
-    }
-    let mut encoded_aggs = Vec::new();
-    push_u32(&mut encoded_aggs, aggregates.len() as u32);
-    for agg in aggregates {
-        encode_agg(agg, &mut encoded_aggs);
-    }
-    push_u32(out, encoded_aggs.len() as u32);
-    out.extend_from_slice(&encoded_aggs);
+    push_u32_list(out, group_by);
+    encode_aggregates(out, aggregates);
+}
+
+/// Aggregates led by the bytes they take.
+pub fn encode_aggregates(out: &mut Vec<u8>, aggregates: &[AggExpr]) {
+    let mut encoded = Vec::new();
+    push_list(&mut encoded, aggregates, encode_agg);
+    push_bytes(out, &encoded);
 }
 
 /// A catalog, the columns grouped by and the aggregates.
@@ -521,7 +496,7 @@ pub fn decode_schema_inputs(cur: &mut Cursor<'_>) -> Result<SchemaInputs, Malfor
     Ok((catalog, group_by, aggregates))
 }
 
-/// Aggregates led by the bytes they take.
+/// The aggregates [`encode_aggregates`] wrote.
 pub fn decode_aggregates(cur: &mut Cursor<'_>) -> Result<Vec<AggExpr>, Malformed> {
     let mut cur = Cursor::new(cur.bytes()?);
     let aggregates = cur.list(decode_agg)?;
@@ -533,19 +508,11 @@ pub fn decode_aggregates(cur: &mut Cursor<'_>) -> Result<Vec<AggExpr>, Malformed
 
 /// A HAVING's count bound, or none: a reducer's and a merging finaliser's.
 pub fn encode_count_bound(out: &mut Vec<u8>, having: Option<CountBound>) {
-    match having {
-        None => out.push(0),
-        Some(CountBound {
-            aggregate,
-            min,
-            max,
-        }) => {
-            out.push(1);
-            push_u32(out, aggregate as u32);
-            push_u64(out, min);
-            push_u64(out, max);
-        }
-    }
+    push_option(out, having, |out, bound| {
+        push_u32(out, bound.aggregate as u32);
+        push_u64(out, bound.min);
+        push_u64(out, bound.max);
+    });
 }
 
 /// The count bound [`encode_count_bound`] wrote.

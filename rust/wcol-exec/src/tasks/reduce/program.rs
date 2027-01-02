@@ -1,8 +1,8 @@
 //! The hash reducer program's wire.
 
 use crate::program::codec::{
-    decode_aggregates, decode_count_bound, decode_schema_inputs, encode_agg, encode_count_bound,
-    encode_schema_inputs, push_u32, push_u64,
+    decode_aggregates, decode_count_bound, decode_schema_inputs, encode_aggregates,
+    encode_count_bound, encode_schema_inputs, push_option, push_u32, push_u32_list, push_u64,
 };
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
@@ -31,31 +31,16 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
     push_u32(out, *producer_count);
     encode_schema_inputs(out, catalog, group_by, aggregates);
     push_u64(out, *skip);
-    match fetch {
-        Some(fetch) => {
-            out.push(1);
-            push_u64(out, *fetch);
-        }
-        None => out.push(0),
-    }
+    push_option(out, *fetch, push_u64);
     push_u32(out, encode_cut(*cut));
-    push_u32(out, ties.len() as u32);
-    for &part in ties {
-        push_u32(out, part);
-    }
+    push_u32_list(out, ties);
     encode_count_bound(out, *having);
     let (target, partition) = *spill;
     encode_target(out, target);
     push_u32(out, partition);
     if let Some(aggs) = emit_aggregates {
         out.push(1);
-        let mut encoded = Vec::new();
-        push_u32(&mut encoded, aggs.len() as u32);
-        for agg in aggs {
-            encode_agg(agg, &mut encoded);
-        }
-        push_u32(out, encoded.len() as u32);
-        out.extend_from_slice(&encoded);
+        encode_aggregates(out, aggs);
     }
 }
 

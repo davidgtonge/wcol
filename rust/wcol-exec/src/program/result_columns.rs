@@ -4,7 +4,7 @@
 
 use wcol_data::catalog::TimeUnit;
 
-use super::codec::{push_str, push_u32};
+use super::codec::{push_list, push_str, push_u32};
 use super::cursor::Cursor;
 use super::error::{unknown, Malformed, ProgramKind, WireError};
 
@@ -91,12 +91,11 @@ pub fn encode_result_columns(columns: &[ResultColumn]) -> Vec<u8> {
 }
 
 pub(crate) fn push_result_columns(out: &mut Vec<u8>, columns: &[ResultColumn]) {
-    push_u32(out, columns.len() as u32);
-    for column in columns {
+    push_list(out, columns, |column, out| {
         push_str(out, &column.name);
         push_u32(out, column.column);
         push_print(out, column.print);
-    }
+    });
 }
 
 pub fn decode_result_columns(bytes: &[u8]) -> Result<Vec<ResultColumn>, WireError> {

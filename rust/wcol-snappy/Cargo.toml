@@ -15,5 +15,3 @@ categories = ["compression", "no-std::no-alloc", "wasm"]
 
 [lints]
 workspace = true
-
-[dependencies]

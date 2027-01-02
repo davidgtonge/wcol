@@ -71,8 +71,10 @@ fn repeats(
         let slot = (u32::from_le_bytes(*word).wrapping_mul(0x1e35_a7bd) >> 16) as usize & mask;
         // Every position fits a `u32`, as the input's length does.
         let last = core::mem::replace(&mut table[slot], i as u32 + 1) as usize;
-        if last > 0 && i + 1 - last <= FARTHEST && input[last - 1..].starts_with(word) {
-            let from = last - 1;
+        let repeat = last
+            .checked_sub(1)
+            .filter(|&from| i - from <= FARTHEST && input[from..].starts_with(word));
+        if let Some(from) = repeat {
             write_literals(&input[literal_from..i], out, at)?;
             let len = 4 + input[from + 4..]
                 .iter()

@@ -15,6 +15,9 @@ export { WcolError } from './error.js';
  *
  * A column of some of an answer's rows.
  * @typedef {{ column: Named, valid: Uint8Array, values: Parts[1], ends: Parts[2] }} Sent
+ *
+ * How an answer comes (`Answer` of `rust/wcol-nodejs/src/run.rs`).
+ * @typedef {'rows' | 'columns' | 'arrow'} Form
  */
 
 const ARRAYS = {
@@ -154,6 +157,17 @@ function batch(rows, columns) {
 }
 
 /**
+ * The bytes of an answer as an Arrow IPC stream, each batch's in an array of its own.
+ * @param {AsyncIterable<Answered>} events
+ */
+async function* pieces(events) {
+  for await (const event of events) {
+    const [, , bytes] = /** @type {['batch', rows: number, bytes: ArrayBuffer]} */ (event);
+    yield new Uint8Array(bytes);
+  }
+}
+
+/**
  * Rows one at a time out of batches of them. An async generator would do this in two lines, and
  * take twice as long to hand over a row.
  * @implements {AsyncIterableIterator<Row>}
@@ -187,6 +201,8 @@ class Rows {
 
   async #take() {
     while (this.#at >= this.#rows.length) {
+      // These are all read: let them go now, not once the next batch is here.
+      this.#rows = [];
       const { value, done } = await this.#batches.next();
       if (done) return { value: undefined, done };
       this.#rows = value;
@@ -207,12 +223,12 @@ class Query {
   #run;
   #read = false;
 
-  /** @param {(form: 'rows' | 'columns') => AsyncIterable<Answered>} run gives its events */
+  /** @param {(form: Form) => AsyncIterable<Answered>} run gives its events */
   constructor(run) {
     this.#run = run;
   }
 
-  #once(/** @type {'rows' | 'columns'} */ form) {
+  #once(/** @type {Form} */ form) {
     if (this.#read) throw new TypeError('This query was read before: call query() again.');
     this.#read = true;
     return this.#run(form);
@@ -231,12 +247,16 @@ class Query {
   columns() {
     return batches(this.#once('columns'), () => batch);
   }
+
+  arrow() {
+    return pieces(this.#once('arrow'));
+  }
 }
 
 /**
  * A query whose rows are `R`: its caller says what they are, and nothing here checks it.
  * @template R
- * @param {(form: 'rows' | 'columns') => AsyncIterable<Answered>} run
+ * @param {(form: Form) => AsyncIterable<Answered>} run
  * @returns {QueryOf<R>}
  */
 const queryOf = (run) => /** @type {QueryOf<R>} */ (new Query(run));

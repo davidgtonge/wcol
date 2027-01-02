@@ -38,7 +38,7 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-adbc": ["wcol", "wcol-arrow", "wcol-data", "wcol-plan"],
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
-  "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
+  "wcol-nodejs": ["wcol", "wcol-arrow", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
   "wcol-python": ["wcol", "wcol-arrow", "wcol-data", "wcol-host"],
   "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host", "wcol-http"],
   "wcol-tables": ["wcol", "wcol-cache", "wcol-data", "wcol-exec", "wcol-host", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote"],

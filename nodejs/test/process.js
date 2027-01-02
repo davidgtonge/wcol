@@ -10,16 +10,13 @@ const run = (/** @type {string} */ command, /** @type {string[]} */ ...args) =>
   execFileSync(command, args, { encoding: 'utf8' });
 
 export function threads() {
-  switch (process.platform) {
-    case 'linux':
-      return readdirSync('/proc/self/task').length;
-    case 'darwin':
-      return run('ps', '-M', '-p', `${process.pid}`).trim().split('\n').length - 1;
-    default:
-      return Number(
-        run('powershell', '-NoProfile', '-Command', `(Get-Process -Id ${process.pid}).Threads.Count`),
-      );
+  if (process.platform === 'linux') return readdirSync('/proc/self/task').length;
+  if (process.platform === 'darwin') {
+    return run('ps', '-M', '-p', `${process.pid}`).trim().split('\n').length - 1;
   }
+  return Number(
+    run('powershell', '-NoProfile', '-Command', `(Get-Process -Id ${process.pid}).Threads.Count`),
+  );
 }
 
 /** MiB of memory this process holds. macOS counts what it was given back in the resident size
@@ -32,23 +29,20 @@ export function held() {
 
 /** Parquet files this process has open, or `undefined` where the system does not say. */
 export function parquetFiles() {
-  switch (process.platform) {
-    case 'linux': {
-      const target = (/** @type {string} */ fd) => {
-        try {
-          return readlinkSync(`/proc/self/fd/${fd}`);
-        } catch {
-          return '';
-        }
-      };
-      return readdirSync('/proc/self/fd').filter((fd) => target(fd).endsWith('.parquet')).length;
-    }
-    case 'darwin':
-      return run('lsof', '-p', `${process.pid}`).split('\n').filter((line) => line.endsWith('.parquet'))
-        .length;
-    default:
-      return undefined;
+  if (process.platform === 'linux') {
+    const target = (/** @type {string} */ fd) => {
+      try {
+        return readlinkSync(`/proc/self/fd/${fd}`);
+      } catch {
+        return '';
+      }
+    };
+    return readdirSync('/proc/self/fd').filter((fd) => target(fd).endsWith('.parquet')).length;
   }
+  if (process.platform === 'darwin') {
+    return run('lsof', '-p', `${process.pid}`).split('\n').filter((line) => line.endsWith('.parquet')).length;
+  }
+  return undefined;
 }
 
 setFlagsFromString('--expose-gc');

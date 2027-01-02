@@ -5,6 +5,7 @@ use std::mem;
 
 use wcol_data::error::WcolResult;
 
+use crate::encoding::check_codes;
 use crate::flat::Table;
 use crate::proto::Message;
 use crate::types::{PType, Type};
@@ -178,9 +179,7 @@ impl<'a> Layouts<'a> {
                     return Err(refused("a dictionary layout within another"));
                 }
                 let codes = PType::from_code(Message(node.bytes(2)?).uint(1)?)?;
-                if !codes.is_unsigned() {
-                    return Err(refused("a dictionary layout of signed codes"));
-                }
+                check_codes(codes)?;
                 let values = child(0)?;
                 if self.id(values)? != "vortex.flat" {
                     return Err(refused("a dictionary in more than one segment"));

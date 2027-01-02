@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use wcol_data::error::WcolResult;
 
-use super::{usize_of, Cache, Decoder, Keep, Room, Shape};
+use super::{check_codes, usize_of, Cache, Decoder, Keep, Room, Shape};
 use crate::proto::{Message, Scalar};
 use crate::segment::{Encoding, Node};
 use crate::types::PType;
@@ -111,9 +111,7 @@ impl<'a> Coded<'a> {
     pub fn of(decoder: Decoder<'a>, node: Node<'a>, shape: Shape) -> WcolResult<Self> {
         let metadata = Message(node.metadata);
         let ptype = PType::from_code(metadata.uint(2)?)?;
-        if !ptype.is_unsigned() {
-            return Err(refused("a dictionary of signed codes"));
-        }
+        check_codes(ptype)?;
         let nullable = metadata.field(3)?.map_or(Ok(shape.nullable), |_| {
             metadata.uint(3).map(|flag| flag != 0)
         })?;

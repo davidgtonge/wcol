@@ -63,6 +63,10 @@ Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file
 
 **A split is not a whole chunk.** In the sample, 8-byte columns have chunks of 131,072 rows, 4-byte columns of 262,144 and 2-byte columns of 524,288, and text is cut at other rows. Splits at the ends that all of them share would leave two for 1,000,000 rows. As a segment is decoded by ranges of rows, a cut inside one costs a second read of at most about 1 MB, and no row is decoded twice. So splits have up to 131,072 rows, and end where the segments cut have the fewest bytes.
 
+**Where the last rows' runs and patches ended is remembered.** A batch is at most 8,192 rows, so each needs its first run and its first patch found in a segment of many. Searching for them took longer than reading them, as each step decodes a number that may itself be patched. So a segment carries, for each of its arrays, where the last range began and ended, and a search starts from the nearer of those that is not past the rows wanted. It is only where to look first: rows before the last ones are searched for from the start, and the positions go with the segment.
+
+**A dictionary's codes are of 32 bits at most.** An array or layout with codes of 64 is refused, as no dictionary in memory has so many values.
+
 **A batch that does not fit is halved,** not refused: planning cannot know how long the text of a batch is once decoded. Only when a batch of one row does not fit is it an error.
 
 **Memory** is said by planning: the largest segments and a batch, from the footer, and room for text and dictionaries, or what the scan's floor leaves of the budget if that is less. A segment that does not fit is refused there, by the column's name. Two things are in no footer, so their room is a guess from what is: a segment may hold a dictionary, which for numbers has no more values than its rows or its type, and text may be larger than its segment, which is taken to be 16 times at most. One that is larger than its room stops the query, and the message says how many bytes it needed and how many there were.

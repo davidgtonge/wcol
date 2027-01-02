@@ -1,6 +1,8 @@
 //! A segment holding one array: its buffers, then the tree that says how they make it up, then the
 //! tree's length.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use wcol_data::error::WcolResult;
@@ -124,6 +126,29 @@ pub(crate) struct Segment {
     tree: Range<usize>,
     /// The buffers a node's indices, of 16 bits, can name.
     buffers: Vec<Range<usize>>,
+    pub passed: Passed,
+}
+
+/// Where the ranges of rows last read of a segment's run ends and patches begin and end in them, by
+/// the key of their array, so that the next range's are found without a search of them all. It only
+/// says where to look first.
+#[derive(Default)]
+pub(crate) struct Passed(RefCell<HashMap<usize, [(u64, usize); 2]>>);
+
+impl Passed {
+    /// A place in the array `key` that is not past those of `row`, as near as is known.
+    pub fn before(&self, key: usize, row: u64) -> usize {
+        let passed = self.0.borrow();
+        let known = passed.get(&key).into_iter().flatten().rev();
+        known
+            .copied()
+            .find(|&(of, _)| of <= row)
+            .map_or(0, |(_, at)| at)
+    }
+
+    pub fn keep(&self, key: usize, known: [(u64, usize); 2]) {
+        self.0.borrow_mut().insert(key, known);
+    }
 }
 
 impl Segment {
@@ -180,5 +205,6 @@ pub(crate) fn parse(segment: Vec<u8>) -> WcolResult<Segment> {
         bytes: segment,
         tree: data..end,
         buffers,
+        passed: Passed::default(),
     })
 }

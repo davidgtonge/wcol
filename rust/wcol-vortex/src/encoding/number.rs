@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use wcol_data::error::WcolResult;
+use wcol_data::holds_null;
 
 use super::{bitpacked, float, usize_of, Cache, Decoder, Shape};
 use crate::proto::{Message, Scalar};
@@ -67,24 +68,47 @@ impl<T: Value> Out<T> {
         self.present.resize(len, u8::from(value.is_some()));
     }
 
-    /// Appends `source`'s rows that `rows` names, NULL where `valid` says so.
-    pub fn gather(&mut self, source: &Self, rows: &[u64], valid: &[u8]) -> WcolResult<()> {
+    /// Appends `source`'s rows that `codes` name, NULL where they are.
+    pub fn gather(&mut self, source: &Self, codes: &Out<u32>) -> WcolResult<()> {
         let len = source.values.len().min(source.present.len());
-        let past = |(&row, &valid): (&u64, &u8)| valid != 0 && row >= len as u64;
-        if rows.iter().zip(valid).any(past) {
-            return Err(damaged("a code past its dictionary"));
+        codes.within(len)?;
+        if len == 0 {
+            self.fill(None, codes.values.len());
+            return Ok(());
         }
         // A NULL's code may be past the dictionary too.
-        let of = |row: u64| usize::try_from(row).unwrap_or(usize::MAX);
-        let values = rows.iter().map(|&row| source.values.get(of(row)));
-        (self.values).extend(values.map(|value| value.copied().unwrap_or_default()));
-        let present = rows
-            .iter()
-            .zip(valid)
-            .map(|(&row, &valid)| valid & source.present.get(of(row)).copied().unwrap_or_default());
-        self.present.extend(present);
+        let of = |code: u32| (code as usize).min(len - 1);
+        let (values, present) = (&source.values[..len], &source.present[..len]);
+        (self.values).extend(codes.values.iter().map(|&code| values[of(code)]));
+        match holds_null(present) {
+            false => self.present.extend_from_slice(&codes.present),
+            true => {
+                let rows = codes.values.iter().zip(&codes.present);
+                (self.present).extend(rows.map(|(&code, &valid)| valid & present[of(code)]));
+            }
+        }
         Ok(())
     }
+}
+
+impl Out<u32> {
+    /// Refuses a code that is no place in a dictionary of `len` entries, unless it is NULL.
+    pub fn within(&self, len: usize) -> WcolResult<()> {
+        // Each presence as a mask of all bits, as a loop without a branch takes many rows at once.
+        let codes = self.values.iter().zip(&self.present);
+        let most = codes.fold(0, |most, (&code, &valid)| {
+            most.max(code & u32::from(valid != 0).wrapping_neg())
+        });
+        // What is NULL counts as the first entry.
+        if most as usize >= len && holds_value(&self.present) {
+            return Err(damaged("a code past its dictionary"));
+        }
+        Ok(())
+    }
+}
+
+fn holds_value(present: &[u8]) -> bool {
+    present.iter().any(|&present| present != 0)
 }
 
 /// Appends numbers of `ptype` of which each of `bits` has the low bytes, and zeros above them.
@@ -242,9 +266,7 @@ pub(crate) fn numbers<'a, T: Value>(
             let metadata = Message(node.metadata);
             let len = usize_of(metadata.uint(1)?)?;
             let codes_ptype = PType::from_code(metadata.uint(2)?)?;
-            if !codes_ptype.is_unsigned() {
-                return Err(refused("a dictionary of signed codes"));
-            }
+            check_codes(codes_ptype)?;
             let nullable_codes = metadata.field(3)?.map_or(Ok(shape.nullable), |_| {
                 metadata.uint(3).map(|flag| flag != 0)
             })?;
@@ -252,7 +274,7 @@ pub(crate) fn numbers<'a, T: Value>(
                 len: shape.len,
                 nullable: nullable_codes,
             };
-            let mut codes = Out::<u64>::default();
+            let mut codes = Out::<u32>::default();
             let child = decoder.child(node, 0)?;
             numbers(
                 decoder,
@@ -272,7 +294,7 @@ pub(crate) fn numbers<'a, T: Value>(
                 numbers(decoder, child, ptype, of, 0..len, &mut values, cache)?;
                 cache.insert(node.key(), values);
             }
-            out.gather(&cache[&node.key()], &codes.values, &codes.present)?;
+            out.gather(&cache[&node.key()], &codes)?;
         }
         Encoding::Sparse => {
             let metadata = Message(node.metadata)
@@ -301,6 +323,14 @@ pub(crate) fn numbers<'a, T: Value>(
         Encoding::Struct => return Err(damaged("numbers held as a struct")),
     }
     Ok(())
+}
+
+/// Refuses the codes of a dictionary that are no unsigned numbers of 32 bits at most.
+pub(crate) fn check_codes(ptype: PType) -> WcolResult<()> {
+    match ptype {
+        PType::U8 | PType::U16 | PType::U32 => Ok(()),
+        _ => Err(refused("a dictionary of signed or 64-bit codes")),
+    }
 }
 
 /// The rows of `out` from `start` on.

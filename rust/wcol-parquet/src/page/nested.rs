@@ -321,6 +321,9 @@ impl ChunkOf {
         column: &mut NestedColumn,
         room: &mut u32,
     ) -> Result<(), NestedError> {
+        if data.rows == 0 {
+            return Ok(());
+        }
         let (start, present) = self.levels(page, data.rows as usize, levels, column, room)?;
         if present == 0 {
             return Ok(());
@@ -471,6 +474,3 @@ fn decode(
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

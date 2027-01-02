@@ -11,15 +11,20 @@ feature `delta`.
 
 ## Where to start
 
-A table's log is a folder, `_delta_log`, of numbered commits:
+A table's log is a folder, `_delta_log`, of numbered commits, and of checkpoints, each of which has
+all that the commits before it say:
 
-1. **`commits`** takes the names in that folder and says which files make a version.
+1. **`log`** takes the names in that folder and says which files make a version: the newest
+   checkpoint that has all its parts, and the commits after it.
 2. **`Table::read`** reads them: the table's columns, and what a reader has to know to read it.
 3. **`Table::files`** gives the data files, each with its deleted rows or the file that lists them.
 
 What the crate does not know, it refuses with `Error::Unsupported`. To pass over a file or a delete
-would give a wrong answer. A table whose first commits are gone, as they are after a checkpoint and a
-clean-up, is refused too.
+would give a wrong answer.
+
+A checkpoint is a Parquet file, and this crate reads no Parquet. `wcol-plan` turns one into the text
+of a commit with the same actions, so there is one replay for both. A checkpoint named by a UUID,
+as the feature `v2Checkpoint` has them, is not read: a table that needs one is refused.
 
 What the two formats have alike is [`wcol-iceberg`](https://github.com/davidgtonge/wcol/tree/main/rust/wcol-iceberg)'s:
 the column types, the bitmaps of deleted rows, and the bound on the memory that reading takes. Only

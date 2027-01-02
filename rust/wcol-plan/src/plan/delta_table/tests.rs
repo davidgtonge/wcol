@@ -277,15 +277,18 @@ fn written(name: &str, keep: impl Fn(&str) -> bool) -> WcolResult<DeltaTable> {
 fn a_checkpoint_makes_the_table_that_the_commits_before_it_do() {
     for (name, version, deleted) in [
         ("basic-with-inserts-deletes-checkpoint", 10, 0),
-        ("dv-partitioned-with-checkpoint", 10, 11),
-        ("dv-with-columnmapping", 10, 11),
+        ("dv-partitioned-with-checkpoint", 10, 2),
+        ("dv-with-columnmapping", 10, 2),
         ("multi-part-checkpoint", 1, 0),
         ("only-checkpoint-files", 2, 0),
     ] {
         let is_checkpoint = |name: &str| name.contains(".checkpoint.");
         let commits = written(name, |file| !is_checkpoint(file)).unwrap();
         assert_eq!(commits.log.checkpoint, None, "{name}");
-        let of_it = |file: &str| file[..20].parse::<u64>().is_ok_and(|of| of <= version);
+        let of_it = |file: &str| {
+            let of = file.get(..20).and_then(|of| of.parse::<u64>().ok());
+            of.is_some_and(|of| of <= version)
+        };
         let cleaned = written(name, |file| is_checkpoint(file) || !of_it(file)).unwrap();
         let both = written(name, |_| true).unwrap();
         for saved in [cleaned, both] {

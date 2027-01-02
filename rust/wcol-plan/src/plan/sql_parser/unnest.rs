@@ -16,6 +16,7 @@ use super::beside::{exists_joins, joins_apart};
 use super::constants::constant_keys;
 use super::cut::cut_ranks;
 use super::exists::{exists_to_in, exists_values, semi_join};
+use super::free_names::FreeNames;
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
@@ -44,6 +45,14 @@ use wcol_predicate::CmpOp;
 /// which no rewrite reads through.
 pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
+/// Runs each rewrite of `$query` in turn, which leaves it no name that nothing gives
+/// ([`FreeNames`]).
+macro_rules! in_turn {
+    ($free:ident, $query:expr; $($rewrite:expr;)*) => {
+        $($rewrite; $free.check($query, stringify!($rewrite));)*
+    };
+}
+
 /// `query` with a row to read where it has no FROM, its windows nested apart, and each join, set
 /// operation, EXISTS, IN and correlated subquery fused where it can be, else joined or refused, its
 /// expressions over groups that the finaliser does not compute apart from them, a constant beside
@@ -54,23 +63,32 @@ pub fn unnest<'a>(
     tables: &[TableShape<'_>],
     names: &'a Names,
 ) -> Result<Written<'a>, PlanError> {
-    no_from(&mut query);
-    exists_values(&mut query)?;
-    rewrite(&mut query, &Vec::new(), tables, names)?;
-    check_equated(&query)?;
-    quantiles_counted(&mut query, tables, names)?;
-    expressions_apart(&mut query, names);
-    constant_keys(&mut query);
+    let ctes = Vec::new();
+    let free = FreeNames::of(&query, tables, &ctes);
+    in_turn! { free, &query;
+        no_from(&mut query);
+        exists_values(&mut query)?;
+        rewrite(&mut query, &ctes, tables, names)?;
+        check_equated(&query)?;
+        quantiles_counted(&mut query, tables, names)?;
+        expressions_apart(&mut query, names);
+        constant_keys(&mut query);
+        prune_all(&mut query);
+        renumber(&mut query, &mut 0);
+        cut_ranks(&mut query);
+    }
+    Ok(query)
+}
+
+/// Drops each WITH query in `query` that nothing reads, and then those that only it read.
+fn prune_all(query: &mut Written<'_>) {
     loop {
         let mut read = Vec::new();
-        names_read(&mut query, &mut read);
-        if !prune(&mut query, &read) {
+        names_read(query, &mut read);
+        if !prune(query, &read) {
             break;
         }
     }
-    renumber(&mut query, &mut 0);
-    cut_ranks(&mut query);
-    Ok(query)
 }
 
 /// [`unnest`] of `query`, `outer` the WITH queries around it: its windows and its groups'
@@ -82,18 +100,25 @@ fn rewrite<'a>(
     tables: &[TableShape<'_>],
     names: &'a Names,
 ) -> Result<(), PlanError> {
+    let free = FreeNames::of(query, tables, outer);
     if let Some(reader) = kept_rows(query, names)? {
         *query = reader;
+        free.check(query, "kept_rows");
     }
-    rows_apart(query, names)?;
-    one_row(query, outer, names)?;
+    in_turn! { free, query;
+        rows_apart(query, names)?;
+        one_row(query, outer, names)?;
+    }
     for apart in [split, lift, groups_apart] {
         if let Some(apart) = apart(query, names) {
             *query = apart;
+            free.check(query, "split, lift or groups_apart");
         }
     }
-    grouping_sets(query, names)?;
-    nest_join(query, names)?;
+    in_turn! { free, query;
+        grouping_sets(query, names)?;
+        nest_join(query, names)?;
+    }
     // A WITH query sees those before it, and the rest of `query` sees them all.
     let with = query.from.with.iter();
     let declared: Vec<_> = with.map(|cte| (cte.name, cte.columns.is_empty())).collect();
@@ -104,17 +129,21 @@ fn rewrite<'a>(
             ctes.push((name, plain.then(|| nested.clone())));
         }
     }
-    union(query, &ctes, names)?;
-    set_operation(query, &ctes, names)?;
-    join(query, &ctes, names);
-    sets_as_exists(query);
-    extremes(query, &ctes, tables);
-    semi_join(query, &ctes, tables)?;
-    exists_to_in(query, &ctes)?;
-    ranks(query, &ctes, names);
-    scalars(query, &ctes, names)?;
-    exists_joins(query, names)?;
-    joins_apart(query, names)
+    free.check(query, "rewrite of its queries");
+    in_turn! { free, query;
+        union(query, &ctes, names)?;
+        set_operation(query, &ctes, names)?;
+        join(query, &ctes, names);
+        sets_as_exists(query);
+        extremes(query, &ctes, tables);
+        semi_join(query, &ctes, tables)?;
+        exists_to_in(query, &ctes)?;
+        ranks(query, &ctes, names);
+        scalars(query, &ctes, names)?;
+        exists_joins(query, names)?;
+        joins_apart(query, names)?;
+    }
+    Ok(())
 }
 
 /// `SELECT * FROM (left op right)` of an INTERSECT or EXCEPT, fused where its operands are grouped

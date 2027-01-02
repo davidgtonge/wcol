@@ -19,6 +19,7 @@ mod constants;
 mod cut;
 mod exists;
 mod fold;
+mod free_names;
 mod functions;
 mod fuse;
 mod group_first;
@@ -65,6 +66,7 @@ pub use beside::{excluded, set_joined};
 use clock::reads_clock;
 pub(crate) use clock::set_clock;
 pub use clock::JobTime;
+use free_names::FreeNames;
 pub use functions::Function;
 pub use implied::{implied_most, left_out};
 pub use in_schema::at_home;
@@ -168,7 +170,10 @@ pub fn arrange<'a>(
 ) -> Result<(), PlanError> {
     settle(query);
     qualify::qualify(query, tables, names)?;
+    let ctes = Vec::new();
+    let free = FreeNames::of(query, tables, &ctes);
     order_joins::order_joins(query, tables, names, graph_rows);
+    free.check(query, "order_joins");
     Ok(())
 }
 

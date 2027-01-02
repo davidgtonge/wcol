@@ -84,19 +84,13 @@ impl<'a> Cursor<'a> {
         Ok((text.map_err(|_| Malformed::Invalid("text that is not UTF-8"))?).to_string())
     }
 
-    /// The member of `all` at the place the next byte gives: its discriminant, in order. `what`
-    /// names what they are.
-    pub fn tag<T: Copy>(&mut self, all: &[T], what: &'static str) -> Result<T, Malformed> {
-        let tag = self.u8()?;
-        match all.get(tag as usize) {
-            Some(&member) => Ok(member),
-            None => unknown(what, tag),
-        }
-    }
-
     /// A byte that is 0 or 1.
     pub fn flag(&mut self, what: &'static str) -> Result<bool, Malformed> {
-        self.tag(&[false, true], what)
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            tag => unknown(what, tag),
+        }
     }
 
     /// A flag, then the item if it is set. `what` names the flag.

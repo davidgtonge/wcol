@@ -17,8 +17,8 @@ use wcol_plan::plan::TableFile;
 
 use wcol_host::file_at::{read_exact_at, storage_failed};
 
-/// What planning reads of a table's `file`, at `path`: samples of a CSV file or a Vortex file's
-/// footer, by its name, or else a Parquet file's footer.
+/// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or else
+/// a Parquet file's footer or a Vortex file's.
 pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
     #[cfg(feature = "csv")]
     if is_csv(path) {
@@ -34,24 +34,37 @@ pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
         })?;
         return Ok(TableFile::Csv(Arc::new(csv)));
     }
-    #[cfg(feature = "vortex")]
-    if is_vortex(path) {
-        let bytes = (file
-            .metadata()
-            .map_err(|err| storage_failed("Vortex", err))?)
-        .len();
-        let vortex = VortexFile::open(bytes, |offset, len| {
-            let mut bytes = vec![0; len];
-            read_exact_at(file, &mut bytes, offset).map_err(|err| storage_failed("Vortex", err))?;
-            Ok(bytes)
-        })?;
-        return Ok(TableFile::Vortex(Arc::new(vortex)));
+    #[cfg(not(feature = "csv"))]
+    let _ = path;
+    match footer(file) {
+        Ok(footer) => Ok(TableFile::Parquet(footer)),
+        Err(_) if starts_as_vortex(|first| read_exact_at(file, first, 0)) => vortex_file(file),
+        Err(why) => Err(why),
     }
-    #[cfg(not(feature = "vortex"))]
-    if is_vortex(path) {
-        return Err(vortex_not_built());
-    }
-    Ok(TableFile::Parquet(footer(file)?))
+}
+
+/// Whether a file that is not of Parquet is a Vortex file, by its first bytes, which `read` reads.
+pub(crate) fn starts_as_vortex<E>(read: impl FnOnce(&mut [u8]) -> Result<(), E>) -> bool {
+    let mut first = [0; 4];
+    read(&mut first).is_ok() && first == *b"VTXF"
+}
+
+#[cfg(feature = "vortex")]
+fn vortex_file(file: &File) -> WcolResult<TableFile> {
+    let failed = |err| storage_failed("Vortex", err);
+    let bytes = file.metadata().map_err(failed)?.len();
+    let vortex = VortexFile::open(bytes, |offset, len| {
+        let mut bytes = vec![0; len];
+        read_exact_at(file, &mut bytes, offset).map_err(failed)?;
+        Ok(bytes)
+    })?;
+    Ok(TableFile::Vortex(Arc::new(vortex)))
+}
+
+#[cfg(not(feature = "vortex"))]
+fn vortex_file(_: &File) -> WcolResult<TableFile> {
+    let why = "a Vortex file, which this build does not read: its feature `vortex` is off";
+    Err(WcolError::new(ErrorClass::Refused, why))
 }
 
 /// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
@@ -61,13 +74,6 @@ pub(crate) fn is_csv(path: &Path) -> bool {
     let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
     let plain = compressed.unwrap_or(&name);
     plain.ends_with(".csv") || plain.ends_with(".tsv")
-}
-
-/// Whether `path` names a Vortex file.
-pub(crate) fn is_vortex(path: &Path) -> bool {
-    path.to_string_lossy()
-        .to_ascii_lowercase()
-        .ends_with(".vortex")
 }
 
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the
@@ -107,12 +113,6 @@ pub(crate) fn footer_counts(file: &File) -> WcolResult<FooterCounts> {
 /// long the footer before it is.
 pub(crate) fn footer_range(trailer: &[u8; 8], size: u64) -> WcolResult<Range<u64>> {
     metadata_range(size, trailer).map_err(|_| not_parquet())
-}
-
-#[cfg(not(feature = "vortex"))]
-pub(crate) fn vortex_not_built() -> WcolError {
-    let why = "a Vortex file, which this build does not read: its feature `vortex` is off";
-    WcolError::new(ErrorClass::Refused, why)
 }
 
 pub(crate) fn not_parquet() -> WcolError {

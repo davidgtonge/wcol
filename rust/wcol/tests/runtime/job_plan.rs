@@ -10,6 +10,9 @@ mod duckdb;
 mod jobs;
 #[path = "../common/snappy.rs"]
 mod snappy;
+#[cfg(not(feature = "vortex"))]
+#[path = "../common/temp.rs"]
+mod temp;
 
 #[path = "job_plan/answers.rs"]
 mod answers;
@@ -42,6 +45,8 @@ use jobs::{
     same_answer, scan_programs_in, scan_tasks, table_answer, ten_picks, thread_counts, under_out,
     FileRun, BATCH_ROWS, NULLS,
 };
+#[cfg(not(feature = "vortex"))]
+use temp::TempPath;
 use wcol::native_job::{run_job, run_job_on, Runner};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError};
 use wcol_exec::program::result_columns::ResultColumn;
@@ -315,13 +320,10 @@ fn an_iceberg_table_is_refused_without_its_feature() {
     }
 }
 
+/// It is known by its first bytes, whatever its name.
 #[cfg(not(feature = "vortex"))]
 #[test]
 fn a_vortex_file_is_refused_without_its_feature() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../wcol-vortex/tests/fixtures/small.vortex"
-    );
     let run = jobs::FileRun {
         table: "t",
         types: &[],
@@ -331,11 +333,18 @@ fn a_vortex_file_is_refused_without_its_feature() {
         budget: None,
         hash_reducers: None,
     };
-    let refused = jobs::table_answer(path.as_ref(), "SELECT COUNT(*) FROM t", &run).unwrap_err();
-    assert_eq!(refused.class(), ErrorClass::Refused);
-    assert!(refused.to_string().contains("does not read"), "{refused}");
-    assert!(
-        refused.to_string().contains("feature `vortex`"),
-        "{refused}"
-    );
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../wcol-vortex/tests/fixtures");
+    let named = |fixture: &str, name: &str| {
+        let path = TempPath::new(name);
+        std::fs::copy(fixtures.join(fixture), &path).unwrap();
+        jobs::table_answer(&path, "SELECT COUNT(*) FROM t", &run)
+    };
+    for name in ["refused.vortex", "refused.parquet"] {
+        let refused = named("small.vortex", name).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused);
+        let why = "a Vortex file, which this build does not read: its feature `vortex` is off";
+        assert!(refused.to_string().ends_with(why), "{refused}");
+    }
+    let answer = named("small.parquet", "read.vortex").unwrap();
+    assert!(answer.ends_with(r#""rows":[[1100]]}"#), "{answer}");
 }

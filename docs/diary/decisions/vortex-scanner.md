@@ -10,7 +10,7 @@ Which encodings to read was measured: [vortex-clickbench-encodings.md](../experi
 
 ## What runs
 
-The 5 layouts and 12 array encodings of that survey, `vortex.bool` and `vortex.varbin` (which the writer uses for booleans and binary values), and NULLs. Every column of the survey's sample of 1,000,000 rows reads as DuckDB reads it from Parquet, and so does every column of `hits`' first 500,000 rows written with columns that may be NULL. Of the compact writer's file, 13 columns read and 92 are refused, by `vortex.pco` or `vortex.zstd`. QUERIES
+The 5 layouts and 12 array encodings of that survey, `vortex.bool` and `vortex.varbin` (which the writer uses for booleans and binary values), and NULLs. Every column of the survey's sample of 1,000,000 rows reads as DuckDB reads it from Parquet, and so does every column of `hits`' first 500,000 rows written with columns that may be NULL. Of the compact writer's file, 13 columns read and 92 are refused, by `vortex.pco` or `vortex.zstd`. ClickBench's 43 queries answer over the sample as over its rows in Parquet, on 1 and on 4 threads.
 
 ## Design
 
@@ -59,7 +59,7 @@ Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file
 
 **A batch that does not fit is halved,** not refused: planning cannot know how long the text of a batch is once decoded. Only when a batch of one row does not fit is it an error.
 
-**Memory** is said by planning: the largest segments and a batch, from the footer, and room for text and dictionaries, or what the scan's floor leaves of the budget if that is less. A segment that does not fit is refused there, by the column's name.
+**Memory** is said by planning: the largest segments and a batch, from the footer, and room for text and dictionaries, or what the scan's floor leaves of the budget if that is less. A segment that does not fit is refused there, by the column's name. Two things are in no footer, so their room is a guess from what is: a segment may hold a dictionary, which for numbers has no more values than its rows or its type, and text may be larger than its segment, which is taken to be 16 times at most. One that is larger than its room stops the query, and the message says how many bytes it needed and how many there were.
 
 **The filter is the scanner's,** as a Parquet scan's is, by `wcol-predicate`'s kernels over the batch of one column at a time. It takes every predicate that a kernel tests, floats and NULL tests too. What it leaves is a mask, lent with the batch, so the rows dropped keep their places and no column is packed again. Numbers are decoded in runs of rows with at least 1,024 dropped between them, as a bit-packed block is unpacked whole; text is decoded row by row, as each value costs by its length. A batch that does not fit is halved and tested again from its first column.
 

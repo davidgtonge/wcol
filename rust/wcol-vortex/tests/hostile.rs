@@ -229,6 +229,28 @@ fn a_numbers_code_past_its_dictionary_is_an_error() {
     assert_refused(of([0, 1, 2, 0]), "a code past its dictionary");
 }
 
+#[test]
+fn codes_of_64_bits_are_refused() {
+    // Of type `u64`.
+    let metadata = make::message(&[(1, 2), (2, 3)]);
+    let root = make::node(make::DICT, metadata, vec![numbers(0), numbers(1)], &[]);
+    let read = read_numbers(make::u8_type(), root, &[&[0; 8 * ROWS], &[7, 9]]);
+    assert_refused(read, "a dictionary of signed or 64-bit codes");
+}
+
+/// Runs that say they start further on than a row's number can.
+#[test]
+fn runs_cut_past_a_rows_number_are_an_error() {
+    let of = |offset: u64| {
+        let metadata = make::message(&[(2, 2), (3, offset)]);
+        let root = make::node(make::RUNEND, metadata, vec![numbers(0), numbers(1)], &[]);
+        read_numbers(make::u8_type(), root, &[&[3, 6], &[7, 9]])
+    };
+    assert_eq!(of(2), Ok(vec![7, 9, 9, 9]));
+    assert_refused(of(3), "run ends short of the rows");
+    assert_refused(of(u64::MAX - 1), "an array cut past its rows");
+}
+
 /// OnPair of four values of `codes`, two each, which are said to have so many bytes.
 fn on_pair_of(tokens: &[&str], codes: [u8; 8], lengths: [u8; ROWS]) -> File {
     let metadata = make::message(&[(3, tokens.len() as u64), (4, 8)]);

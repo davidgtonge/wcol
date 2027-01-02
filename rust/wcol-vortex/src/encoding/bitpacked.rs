@@ -13,42 +13,50 @@ use crate::proto::Message;
 use crate::segment::Node;
 use crate::types::PType;
 
-const BLOCK: usize = 1024;
+pub(super) const BLOCK: usize = 1024;
 /// A block's bytes are this many times its width in bits.
 const BYTES_PER_BIT: usize = BLOCK / 8;
 
-/// Unpacks one block of `$width` bits a value, whatever width that is, without `unsafe`: each
-/// width is its own function of the codec's, over an array of its own length.
-macro_rules! unpack_as {
-    ($type:ty, $bits:literal, $width:expr, $packed:expr, $block:expr, $($w:literal)*) => {
-        match $width {
-            $($w => {
-                if let Ok(packed) = <&[$type; BLOCK * $w / $bits]>::try_from($packed) {
-                    <$type>::unpack::<$w, { BLOCK * $w / $bits }>(packed, $block);
-                }
-            })*
-            _ => $block.fill(0),
-        }
-    };
-}
-
 /// A block of the unsigned type as wide as the array's.
 trait Packed: BitPacking + Default + Into<u64> {
-    const BITS: usize;
-    fn word(bytes: &[u8]) -> Self;
-    /// `packed` is `BLOCK * width / BITS` long, and `width` from 1 to `BITS`.
-    fn unpack_block(width: usize, packed: &[Self], block: &mut [Self; BLOCK]);
+    /// The numbers at `places` of the block of `width` bits a number that `bytes` are.
+    fn of_block(width: usize, bytes: &[u8], places: Range<usize>, each: impl FnMut(&[Self]));
 }
 
+/// As few numbers as are sooner looked up one by one than unpacked with their block.
+const FEW: usize = 8;
+
+/// Each width is its own function of the codec's, over an array of its own length, so that none is
+/// `unsafe`.
 macro_rules! packed {
     ($type:ty, $bits:literal, $($w:literal)*) => {
         impl Packed for $type {
-            const BITS: usize = $bits;
-            fn word(bytes: &[u8]) -> Self {
-                Self::from_le_bytes(bytes.try_into().unwrap_or_default())
-            }
-            fn unpack_block(width: usize, packed: &[Self], block: &mut [Self; BLOCK]) {
-                unpack_as!($type, $bits, width, packed, block, $($w)*)
+            fn of_block(
+                width: usize,
+                bytes: &[u8],
+                places: Range<usize>,
+                mut each: impl FnMut(&[Self]),
+            ) {
+                match width {
+                    $($w => {
+                        let mut words = [0; BLOCK * $w / $bits];
+                        for (word, bytes) in words.iter_mut().zip(bytes.chunks_exact($bits / 8)) {
+                            *word = Self::from_le_bytes(bytes.try_into().unwrap_or_default());
+                        }
+                        if places.len() <= FEW {
+                            for place in places {
+                                each(&[Self::unpack_single::<$w, { BLOCK * $w / $bits }>(
+                                    &words, place,
+                                )]);
+                            }
+                            return;
+                        }
+                        let mut block = [0; BLOCK];
+                        Self::unpack::<$w, { BLOCK * $w / $bits }>(&words, &mut block);
+                        each(&block[places]);
+                    })*
+                    _ => places.for_each(|_| each(&[0])),
+                }
             }
         }
     };
@@ -69,18 +77,13 @@ fn unpack<P: Packed, T: Value>(
     ptype: PType,
     out: &mut Vec<T>,
 ) {
-    let mut words = [P::default(); BLOCK];
-    let mut block = [P::default(); BLOCK];
-    let words = &mut words[..BLOCK * width / P::BITS];
     for at in held.start / BLOCK..held.end.div_ceil(BLOCK) {
         let bytes = &buffer[at * BYTES_PER_BIT * width..][..BYTES_PER_BIT * width];
-        for (word, bytes) in words.iter_mut().zip(bytes.chunks_exact(P::BITS / 8)) {
-            *word = P::word(bytes);
-        }
-        P::unpack_block(width, words, &mut block);
         let first = at * BLOCK;
         let of = held.start.max(first) - first..held.end.min(first + BLOCK) - first;
-        append(ptype, block[of].iter().map(|&value| value.into()), out);
+        P::of_block(width, bytes, of, |values| {
+            append(ptype, values.iter().map(|&value| value.into()), out);
+        });
     }
 }
 

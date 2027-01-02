@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::{count, full_mask};
-use wcol_data::{DictRef, Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
+use wcol_data::{holds_null, DictRef, Entries, FloatValues, IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::{compile, Conjunction, Predicate};
 
 use crate::encoding::{numbers, text, Cache, Coded, Decoder, Keep, Out, Room, Shape, Text, Value};
@@ -258,10 +258,10 @@ impl Strings {
         room: &Room,
     ) -> WcolResult<()> {
         let entries = &self.entries(of).present;
-        for (&id, present) in rows.values.iter().zip(&mut rows.present) {
-            if *present != 0 {
-                *present = *(entries.get(id as usize))
-                    .ok_or_else(|| damaged("a code past its dictionary"))?;
+        rows.within(entries.len())?;
+        if holds_null(entries) {
+            for (&id, present) in rows.values.iter().zip(&mut rows.present) {
+                *present &= entries.get(id as usize).copied().unwrap_or_default();
             }
         }
         let most = self.most_entries.max(entries.len());
@@ -1170,7 +1170,7 @@ fn decode_column(
         strings.index(ids, Indexed::Layout, serials, room)?;
         return Ok(decoded);
     }
-    let mut codes = Out::<u64>::default();
+    let mut codes = Out::<u32>::default();
     let ptype = dictionary_of(column, of)?.codes;
     let decoded = array.numbers(ptype, &mut codes, &mut Cache::new())?;
     match &mut planned.data {
@@ -1221,10 +1221,9 @@ impl<T: Value> Numbers<T> {
         array.numbers(self.ptype, &mut self.out, &mut self.cache)
     }
 
-    fn gather(&mut self, codes: &Out<u64>) -> WcolResult<()> {
+    fn gather(&mut self, codes: &Out<u32>) -> WcolResult<()> {
         self.out.clear();
-        self.out
-            .gather(&self.dictionary, &codes.values, &codes.present)
+        self.out.gather(&self.dictionary, codes)
     }
 }
 

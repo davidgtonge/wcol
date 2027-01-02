@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::ops::Range;
+
 use support::{batches, footer, scan, Run};
 
 fn fixture(name: &str) -> (Vec<u8>, Vec<String>) {
@@ -135,6 +137,44 @@ fn rows_read_in_parts_are_those_read_at_once() {
             for (read, expected) in read.iter().zip(&expected) {
                 assert_eq!(read.line(), *expected, "{name}, {:?}", run.rows);
             }
+        }
+    }
+}
+
+/// A scan may be given any rows after the last: those before them, or others of the same segment or
+/// of another. What it knows of the last ones' runs and patches does not change what it reads.
+#[test]
+fn rows_read_in_any_order_are_those_read_alone() {
+    for name in ["small", "long", "numbers", "floats", "dates"] {
+        let (file, expected) = fixture(name);
+        let rows = footer(&file, 1 << 16).expect("a footer").rows;
+        let columns: Vec<usize> = (0..expected.len()).collect();
+        let (half, most) = (rows / 2, rows - 1);
+        let ranges = vec![
+            half..most,
+            100..half,
+            half + 1..half + 2,
+            0..101,
+            most..rows,
+            7..half + 9,
+        ];
+        let read = |rows: Vec<Range<u64>>| {
+            let run = Run {
+                rows,
+                batch_rows: 1000,
+                ..Run::default()
+            };
+            scan(&file, &columns, &run).expect("a scan")
+        };
+        let mut alone = read(ranges[..1].to_vec());
+        for range in &ranges[1..] {
+            for (all, next) in alone.iter_mut().zip(read(vec![range.clone()])) {
+                all.rows += next.rows;
+                all.crc.combine(&next.crc);
+            }
+        }
+        for (read, alone) in read(ranges.clone()).iter().zip(&alone) {
+            assert_eq!(read.line(), alone.line(), "{name}, {ranges:?}");
         }
     }
 }

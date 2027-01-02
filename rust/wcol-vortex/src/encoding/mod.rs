@@ -23,7 +23,7 @@ use crate::proto::{scalar, Message, Scalar};
 use crate::segment::{ArrayId, Node, Segment};
 use crate::types::PType;
 
-pub(crate) use number::{numbers, Out, Value};
+pub(crate) use number::{check_codes, numbers, Out, Value};
 pub(crate) use text::{text, Coded, Text};
 
 #[derive(Clone, Copy)]
@@ -193,14 +193,9 @@ impl<'a> Decoder<'a> {
         Ok(out.values)
     }
 
-    /// The first of `len` ascending numbers that `before` does not hold for.
-    fn partition(
-        self,
-        node: Node<'a>,
-        ptype: PType,
-        len: usize,
-        before: impl Fn(u64) -> bool,
-    ) -> WcolResult<usize> {
+    /// The first of ascending `numbers`, from the `low`th on, that is not less than `least`, as none
+    /// before it is. Looks near `low` first.
+    fn partition(self, numbers: Ascending<'a>, low: usize, least: u64) -> WcolResult<usize> {
         if self.searches >= MAX_SEARCHES {
             return Err(damaged("a search within a search within a search"));
         }
@@ -208,16 +203,56 @@ impl<'a> Decoder<'a> {
             searches: self.searches + 1,
             ..self
         };
-        let (mut low, mut high) = (0, len);
+        let less = |at| WcolResult::Ok(numbers.of(within, at..at + 1)?[0] < least);
+        let mut low = low.min(numbers.len);
+        let (mut high, mut step) = (low, 1);
+        while high < numbers.len && less(high)? {
+            low = high + 1;
+            high = low.saturating_add(step).min(numbers.len);
+            step *= 2;
+        }
         while low < high {
             let middle = low + (high - low) / 2;
-            if before(within.indices(node, ptype, len, middle..middle + 1)?[0]) {
+            if less(middle)? {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
         Ok(low)
+    }
+
+    /// Those of `node`'s ascending `numbers` in `range`, and the one after them if there is one:
+    /// the first's place, and they.
+    fn ascending(
+        self,
+        node: Node<'a>,
+        numbers: Ascending<'a>,
+        range: Range<u64>,
+    ) -> WcolResult<(usize, Vec<u64>)> {
+        let passed = (!self.searching()).then_some(&self.segment.passed);
+        let low = passed.map_or(0, |passed| passed.before(node.key(), range.start));
+        let first = self.partition(numbers, low, range.start)?;
+        let mut held = Vec::new();
+        let mut at = first;
+        let mut inside = 0;
+        while at < numbers.len && inside == held.len() {
+            // To the end of a block, which is unpacked whole for one number of it.
+            let end = (at + bitpacked::BLOCK - at % bitpacked::BLOCK).min(numbers.len);
+            held.extend(numbers.of(self, at..end)?);
+            let less = held[inside..].iter().take_while(|&&n| n < range.end);
+            inside += less.count();
+            if inside as u64 > range.end - range.start {
+                return Err(damaged("run ends or patches out of order"));
+            }
+            at = end;
+        }
+        held.truncate(inside + 1);
+        if let Some(passed) = passed {
+            let known = [(range.start, first), (range.end, first + inside)];
+            passed.keep(node.key(), known);
+        }
+        Ok((first, held))
     }
 
     /// The validity of `range`, if `node` has a validity child at `i`.
@@ -258,18 +293,14 @@ impl<'a> Decoder<'a> {
         if range.is_empty() {
             return Ok((0..0, Vec::new()));
         }
-        let ends = self.child(node, 0)?;
-        let (from, to) = (
-            offset.saturating_add(range.start as u64),
-            offset.saturating_add(range.end as u64),
-        );
-        let first = self.partition(ends, ptype, count, |end| end <= from)?;
-        let last = self.partition(ends, ptype, count, |end| end < to)?;
-        // Runs hold a row each at least, so no more of them reach a range than it has rows.
-        if last >= count || last < first || last - first >= range.len() {
-            return Err(damaged("run ends out of order or short of the rows"));
-        }
-        let ends = self.indices(ends, ptype, count, first..last + 1)?;
+        let (from, to) = bounds(offset, &range)?;
+        let ends = Ascending {
+            node: self.child(node, 0)?,
+            ptype,
+            len: count,
+        };
+        // A run that ends where the range starts is not in it.
+        let (first, ends) = self.ascending(node, ends, from + 1..to)?;
         let mut rows = Vec::with_capacity(ends.len());
         let mut at = from;
         for end in ends {
@@ -280,7 +311,7 @@ impl<'a> Decoder<'a> {
         if at != to {
             return Err(damaged("run ends short of the rows"));
         }
-        Ok((first..last + 1, rows))
+        Ok((first..first + rows.len(), rows))
     }
 
     /// The patches of an array of `shape`, described by `metadata`, that fall in `range`: which of
@@ -297,22 +328,23 @@ impl<'a> Decoder<'a> {
         let len = usize_of(metadata.uint(1)?)?;
         let offset = metadata.uint(2)?;
         let ptype = PType::from_code(metadata.uint(3)?)?;
-        let indices = self.child(node, at)?;
-        let (from, to) = (
-            offset.saturating_add(range.start as u64),
-            offset.saturating_add(range.end as u64),
-        );
-        let first = self.partition(indices, ptype, len, |index| index < from)?;
-        let end = self.partition(indices, ptype, len, |index| index < to)?;
+        let (from, to) = bounds(offset, &range)?;
+        let indices = Ascending {
+            node: self.child(node, at)?,
+            ptype,
+            len,
+        };
+        let (first, mut indices) = self.ascending(node, indices, from..to)?;
+        indices.pop_if(|index| *index >= to);
+        let end = first + indices.len();
         // None lies past the array's rows.
-        let past = range.end == shape.len && end < len;
-        if past || end < first || end - first > range.len() {
+        if range.end == shape.len && end < len {
             return Err(damaged("patches out of order"));
         }
-        let mut rows = Vec::with_capacity(end - first);
+        let mut rows = Vec::with_capacity(indices.len());
         let mut next = from;
-        for index in self.indices(indices, ptype, len, first..end)? {
-            if index < next || index >= to {
+        for index in indices {
+            if index < next {
                 return Err(damaged("patches out of order"));
             }
             rows.push((index - from) as usize);
@@ -329,6 +361,28 @@ impl<'a> Decoder<'a> {
     fn scalar(self, bytes: &[u8]) -> WcolResult<Scalar<'_>> {
         scalar(Message(bytes))
     }
+}
+
+/// An array of `len` ascending numbers: where runs end, or the rows of patches.
+#[derive(Clone, Copy)]
+struct Ascending<'a> {
+    node: Node<'a>,
+    ptype: PType,
+    len: usize,
+}
+
+impl<'a> Ascending<'a> {
+    fn of(self, decoder: Decoder<'a>, range: Range<usize>) -> WcolResult<Vec<u64>> {
+        decoder.indices(self.node, self.ptype, self.len, range)
+    }
+}
+
+/// Where `range`, of an array cut `offset` rows from its own start, starts and ends in that.
+fn bounds(offset: u64, range: &Range<usize>) -> WcolResult<(u64, u64)> {
+    let bound = |at: usize| offset.checked_add(at as u64);
+    bound(range.start)
+        .zip(bound(range.end))
+        .ok_or_else(|| damaged("an array cut past its rows"))
 }
 
 struct Patches {

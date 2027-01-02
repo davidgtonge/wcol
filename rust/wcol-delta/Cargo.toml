@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Delta Lake table metadata, sans I/O: a table's columns and the files of one of its versions"
-publish = false
 repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true

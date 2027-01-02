@@ -3,12 +3,16 @@
 //! shares it.
 
 use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{DictEntries, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
+use wcol_data::{DictEntries, Entry, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::Bits;
+
+use super::native::NativeHost;
 
 /// Rows by an integer key that no two of them share. They lie in the order of their keys, so that a
 /// row's place is how many keys come before its own: the bits before its key's.
@@ -17,6 +21,25 @@ pub struct Lookup {
     /// The keys before each word of `keys`.
     before: Vec<u32>,
     columns: Vec<Found>,
+}
+
+/// A [`Lookup`] as every scan of a native host's job shares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shared(Arc<Lookup>, NativeHost);
+
+impl Shared {
+    /// `None` in a Wasm build, whose programs hold none.
+    pub fn new(rows: Lookup) -> Option<Self> {
+        NativeHost::HERE.map(|host| Self(Arc::new(rows), host))
+    }
+}
+
+impl Deref for Shared {
+    type Target = Lookup;
+
+    fn deref(&self) -> &Lookup {
+        &self.0
+    }
 }
 
 /// A column of a [`Lookup`], by place.
@@ -54,8 +77,6 @@ pub struct LookupOf {
     /// Each with its entry in the step's catalog, which the looked-up column keeps.
     pub columns: Vec<(u32, CatalogColumn)>,
     pub room: usize,
-    /// The most rows the step gives: with more it was cut short.
-    pub most_rows: usize,
 }
 
 /// The most texts a column holds as [`FoundValues::Words`]: each scan computes what it does of a
@@ -80,14 +101,6 @@ impl fmt::Debug for Lookup {
 }
 
 impl Lookup {
-    /// The rows in row frames `rows`, as [`Self::of`] makes one.
-    pub fn read(rows: &[u8], of: &LookupOf) -> WcolResult<Option<Self>> {
-        let mut ingress = RowBatchWcsIngress::new();
-        ingress.feed(rows)?;
-        ingress.finish_feed()?;
-        Self::of(&ingress.take_batches(), of)
-    }
-
     /// The rows of `batches` by their integer key, each with its columns: `None` where two have one
     /// key or a row has none, or where there is no room for them.
     pub fn of(batches: &[OwnedWcolBatch], of: &LookupOf) -> WcolResult<Option<Self>> {
@@ -95,12 +108,8 @@ impl Lookup {
             key,
             ref columns,
             room,
-            most_rows,
         } = of;
         let rows = batches.iter().map(OwnedWcolBatch::row_count).sum();
-        if rows > most_rows {
-            return Ok(None);
-        }
         let mut found = Vec::with_capacity(rows);
         for batch in batches {
             let mut storage = Vec::new();

@@ -2,12 +2,10 @@
 //! id of its own, after the table's columns, and once computed is an ordinary column of the
 //! batch its outputs see.
 
-use std::sync::Arc;
-
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_predicate::{CmpOp, Predicate};
 
-use super::lookup::{FoundValues, Lookup};
+use super::lookup::{FoundValues, Shared};
 
 /// What a computed column's rows are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,15 +325,11 @@ pub enum ColumnExpr {
         of: Type,
     },
     /// The place in `of` of the row whose key is integer column `key`'s, NULL where it has none
-    /// ([`Lookup::place`]). A program with one is opened as it was planned, never from its bytes, so
+    /// ([`Lookup::place`](super::lookup::Lookup::place)). A program with one is opened as it was planned, never from its bytes, so
     /// that its scans share the rows.
-    Place { key: u32, of: Arc<Lookup> },
+    Place { key: u32, of: Shared },
     /// Column `column` of the row of `of` at the place that column `place` holds.
-    Found {
-        place: u32,
-        of: Arc<Lookup>,
-        column: u32,
-    },
+    Found { place: u32, of: Shared, column: u32 },
 }
 
 /// A computed column: its catalog id and what it holds.
@@ -347,7 +341,7 @@ pub struct Computed {
 
 impl ColumnExpr {
     /// The table it looks rows up in, if it does.
-    pub fn lookup(&self) -> Option<&Arc<Lookup>> {
+    pub fn lookup(&self) -> Option<&Shared> {
         match self {
             Self::Place { of, .. } => Some(of),
             _ => None,

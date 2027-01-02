@@ -125,4 +125,5 @@ impl Seen {
 }
 
 #[cfg(test)]
+#[cfg(feature = "native")]
 mod tests;

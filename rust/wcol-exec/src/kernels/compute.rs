@@ -203,7 +203,7 @@ enum Kind {
     Concat(Box<Concat>),
     Strftime(Box<Strftime>),
     Places(Places),
-    Found(Box<FoundColumn>),
+    Found(FoundColumn),
     /// The same text on every row: each row's id 0, of a dictionary of it alone.
     Word {
         ids: Vec<u32>,
@@ -366,9 +366,9 @@ impl Kind {
             ColumnExpr::Place { of, .. } => Self::Places(Places::new(of, batch_rows)),
             ColumnExpr::Found { of, column, .. } => {
                 let found = FoundColumn::new(of, *column, batch_rows);
-                Self::Found(Box::new(found.ok_or_else(|| {
-                    format!("computed column {id} is not in its lookup")
-                })?))
+                Self::Found(
+                    found.ok_or_else(|| format!("computed column {id} is not in its lookup"))?,
+                )
             }
         })
     }
@@ -396,13 +396,13 @@ fn boxed_bytes(expr: &ColumnExpr) -> usize {
         ColumnExpr::Case { branches, .. } => Case::own_bytes(branches.len() + 1),
         ColumnExpr::Concat { parts } => size_of::<Concat>() + size_of_val(&parts[..]),
         ColumnExpr::Strftime { .. } | ColumnExpr::Printed { .. } => size_of::<Strftime>(),
-        ColumnExpr::Found { .. } => size_of::<FoundColumn>(),
         ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
         | ColumnExpr::FingerprintHigh { .. }
         | ColumnExpr::RowId
         | ColumnExpr::Place { .. }
+        | ColumnExpr::Found { .. }
         | ColumnExpr::Constant(_) => 0,
     }
 }

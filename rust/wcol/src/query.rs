@@ -21,6 +21,7 @@ use wcol_plan::plan::physical_plan::ParquetMetadataCatalog;
 use wcol_plan::plan::{ResultType, TableFile};
 
 use crate::arrow_c::ArrowTable;
+use crate::delta::DeltaFolder;
 use crate::export::{self, parquet_job, write_export, Exported, Progress, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
@@ -48,7 +49,8 @@ pub(crate) const REMOTE_READS: usize = IO_PLACES;
 pub struct Table {
     /// Its name in the SQL.
     pub name: String,
-    /// Its files, in order, of one schema.
+    /// Its files, in order, of one schema. With the feature `delta`, the folder of a Delta table
+    /// alone stands for the files of its newest version.
     pub files: Vec<PathBuf>,
     /// What columns hold that the files do not say, or their samples say wrong, by name:
     /// [`Logical::Date`], [`Logical::String`], or a [`Logical::Timestamp`] in seconds and not in UTC.
@@ -101,6 +103,8 @@ struct Named {
     types: Vec<(String, Logical)>,
     /// Of files of Parquet, what planning would else derive from their footers for each query.
     statistics: Option<Arc<ParquetMetadataCatalog>>,
+    /// Of a Delta table, the file whose being there says that it has a newer version than this.
+    newer: Option<PathBuf>,
 }
 
 /// A query. It may run more than once. Each run ends with an error if one of its files was written
@@ -175,27 +179,35 @@ impl Tables {
 
     /// Open `tables`, their files by `open`, which is given each one in the tables' order.
     pub(crate) fn open_with(
-        tables: Vec<Table>,
+        mut tables: Vec<Table>,
         open: impl FnOnce(&mut dyn Iterator<Item = ToOpen<'_>>) -> WcolResult<Vec<OpenFile>>,
     ) -> WcolResult<Self> {
         check_table_names(tables.iter().map(|table| table.name.as_str()))?;
+        let found = tables.iter_mut().map(DeltaFolder::find);
+        let deltas: Vec<Option<DeltaFolder>> = found.collect::<WcolResult<_>>()?;
         let mut files = open(&mut tables.iter().flat_map(|table| {
             let uncut = table.uncut;
             (table.files.iter()).map(move |path| ToOpen { path, uncut })
         }))?
         .into_iter();
-        let named = |table: Table| {
-            let files: Vec<OpenFile> = files.by_ref().take(table.files.len()).collect();
+        let named = |(table, delta): (Table, Option<DeltaFolder>)| {
+            let mut files: Vec<OpenFile> = files.by_ref().take(table.files.len()).collect();
+            if let Some(delta) = &delta {
+                files = delta.data_files(files)?;
+            }
             let read: Vec<TableFile> = files.iter().map(|open| open.read.clone()).collect();
-            Named {
+            Ok(Named {
                 statistics: table_statistics(&table.name, &read),
                 files,
                 name: table.name,
                 types: table.types,
-            }
+                newer: delta.map(|delta| delta.next_commit()),
+            })
         };
-        let tables = tables.into_iter().map(named).collect();
-        Ok(Self { tables })
+        let tables = tables.into_iter().zip(deltas).map(named);
+        Ok(Self {
+            tables: tables.collect::<WcolResult<_>>()?,
+        })
     }
 
     /// These and `table`, as `name`: an Arrow table, whose columns queries read where they lie.
@@ -210,6 +222,7 @@ impl Tables {
             }],
             types: Vec::new(),
             statistics: None,
+            newer: None,
         });
         check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
         Ok(self)
@@ -220,21 +233,26 @@ impl Tables {
         self.tables.iter().flat_map(|table| &table.files)
     }
 
-    /// Whether each file is still the one its path names, with nothing written to it. Of one that
-    /// is elsewhere only its server knows, so that is no (`remote::Stores::is_current` asks).
+    /// Whether each file is still the one its path names, with nothing written to it, and no Delta
+    /// table has a newer version. Of a file that is elsewhere only its server knows, so that is no
+    /// (`remote::Stores::is_current` asks).
     pub fn current(&self) -> bool {
         !self.any_elsewhere() && self.current_here()
     }
 
     /// [`Self::current`], of the files on this machine alone.
     pub(crate) fn current_here(&self) -> bool {
-        self.open_files().all(|open| match &open.from {
-            Place::Here { path, version, .. } => {
-                let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
-                now.is_ok_and(|now| now == *version)
-            }
-            Place::Elsewhere { .. } | Place::Memory(_) => true,
-        })
+        let mut newer = self.tables.iter().filter_map(|table| table.newer.as_ref());
+        // One that cannot be asked for may be there.
+        let newest = newer.all(|commit| matches!(commit.try_exists(), Ok(false)));
+        newest
+            && self.open_files().all(|open| match &open.from {
+                Place::Here { path, version, .. } => {
+                    let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
+                    now.is_ok_and(|now| now == *version)
+                }
+                Place::Elsewhere { .. } | Place::Memory(_) => true,
+            })
     }
 
     /// `why` a query of these failed, led by the name of the file it is about, if it is about one:

@@ -20,11 +20,11 @@ All of it is in `src/plan/`:
 - **`job_plan.rs`** is how a host calls it. `job_sources` names the files whose footers are needed,
   and `plan_next` plans the next graph of a job, as a job may take several.
 
-The features `csv`, `iceberg`, `kmeans`, `native` and `trino` add what only some builds need.
+The features `csv`, `delta`, `iceberg`, `kmeans`, `native` and `trino` add what only some builds need.
 [docs/sql.md](https://github.com/davidgtonge/wcol/blob/main/docs/sql.md) has the SQL that runs.
 
 It is built on `wcol-exec`, whose programs it writes, and on the crates below that, with
-`wcol-iceberg` for Iceberg tables. `wcol`, `wcol-host`, the coordinator Wasm and the server's crates
+`wcol-iceberg` for Iceberg tables and `wcol-delta` for Delta Lake's. `wcol`, `wcol-host`, the coordinator Wasm and the server's crates
 use it. [The crate map](https://github.com/davidgtonge/wcol/blob/main/docs/crate-layout.md) has them
 all.
 

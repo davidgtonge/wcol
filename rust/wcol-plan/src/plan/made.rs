@@ -1,10 +1,8 @@
 //! What a job's host makes of a step's rows once, for each plan after it to read.
 
-use std::sync::Arc;
-
 use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
-use wcol_exec::program::lookup::{Lookup, LookupOf};
+use wcol_exec::program::lookup::{Lookup, LookupOf, Shared};
 use wcol_exec::tasks::scan::program::BitsOf;
 use wcol_predicate::Bits;
 
@@ -13,8 +11,8 @@ use crate::plan::sql_parser::{Answer, Value};
 /// How a host makes a step's rows what the graphs after it take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Make {
-    /// Rows that scans look up.
-    Lookup(LookupOf),
+    /// Rows that scans look up, where there are at most `most`.
+    Lookup { of: LookupOf, most: u64 },
     /// A set of integers that scans test for.
     Set(SetOf),
     /// The same, of rows that hold them as bits ([`Keep::Bits`]).
@@ -36,7 +34,7 @@ pub enum Nulls {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Made {
     /// `None` where no key tells the rows apart, or there is no room for them.
-    Lookup(Option<Arc<Lookup>>),
+    Lookup(Option<Shared>),
     /// The set as its readers take it: `None` where they do without it.
     Set(Option<Answer>),
 }
@@ -45,7 +43,7 @@ pub enum Made {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetOf {
     pub column: u32,
-    /// The most rows that are worth testing for: with more the step was cut short.
+    /// The most rows that are worth testing for.
     pub most: u64,
     /// The bytes it may take as bits.
     pub room: usize,
@@ -57,7 +55,13 @@ impl Make {
     /// What it makes of row frames `rows`.
     pub fn read(&self, rows: &[u8]) -> WcolResult<Made> {
         Ok(match self {
-            Self::Lookup(of) => Made::Lookup(Lookup::read(rows, of)?.map(Arc::new)),
+            Self::Lookup { of, most } => {
+                let lookup = match all_batches(rows, *most)? {
+                    Some(batches) => Lookup::of(&batches, of)?,
+                    None => None,
+                };
+                Made::Lookup(lookup.and_then(Shared::new))
+            }
             Self::Set(of) => Made::Set(of.read(rows)?),
             &Self::Bits(of, nulls) => Made::Set(bits(rows, of, nulls)?.map(set_of)),
         })
@@ -66,10 +70,10 @@ impl Make {
 
 impl SetOf {
     fn read(&self, rows: &[u8]) -> WcolResult<Option<Answer>> {
-        let integers = integers_in(rows, self.column)?;
-        if integers.len() as u64 > self.most {
+        let Some(batches) = all_batches(rows, self.most)? else {
             return Ok(None);
-        }
+        };
+        let integers = integers_in(&batches, self.column)?;
         if let Some(bits) = Bits::of(integers.iter().copied(), self.room) {
             return Ok(Some(set_of(bits)));
         }
@@ -106,10 +110,10 @@ fn bits(rows: &[u8], of: BitsOf, nulls: Nulls) -> WcolResult<Option<Bits>> {
     Ok(is_of_use.then_some(bits))
 }
 
-/// The integers of column `column` in row frames `rows`, but for its NULLs, which equal no key.
-fn integers_in(rows: &[u8], column: u32) -> WcolResult<Vec<i64>> {
+/// The integers of column `column` of `batches`, but for its NULLs, which equal no key.
+fn integers_in(batches: &[OwnedWcolBatch], column: u32) -> WcolResult<Vec<i64>> {
     let mut integers = Vec::new();
-    for batch in batches(rows)? {
+    for batch in batches {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
         let found = (view.columns.iter()).find(|found| found.column() == column);
@@ -119,10 +123,46 @@ fn integers_in(rows: &[u8], column: u32) -> WcolResult<Vec<i64>> {
     Ok(integers)
 }
 
+/// The batches in row frames `rows` of a step that was cut at one row past `most`: `None` where it
+/// gave that many, as there may be more. It is for its rows to tell, and not for what is made of them,
+/// which may be fewer: a NULL is no key.
+pub(crate) fn all_batches(rows: &[u8], most: u64) -> WcolResult<Option<Vec<OwnedWcolBatch>>> {
+    let batches = batches(rows)?;
+    let given: usize = batches.iter().map(OwnedWcolBatch::row_count).sum();
+    Ok((given as u64 <= most).then_some(batches))
+}
+
 /// The batches in row frames `rows`.
 pub(crate) fn batches(rows: &[u8]) -> WcolResult<Vec<OwnedWcolBatch>> {
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
     ingress.finish_feed()?;
     Ok(ingress.take_batches())
+}
+
+#[cfg(test)]
+mod tests {
+    use wcol_data::OwnedColumn;
+
+    use super::*;
+    use crate::plan::result::row_frames;
+
+    /// A set of a step that was cut short lacks some of its values, however few the step gave.
+    #[test]
+    fn a_step_cut_short_at_a_null_makes_no_set() {
+        let column = OwnedColumn::i64(0, vec![1, 0, 3], vec![1, 0, 1]);
+        let rows = row_frames(OwnedWcolBatch::of_columns(vec![column]).unwrap()).unwrap();
+        let of = |most| {
+            let set = SetOf {
+                column: 0,
+                most,
+                room: 1 << 10,
+                listed: 10,
+            };
+            Make::Set(set).read(&rows).unwrap()
+        };
+        assert_eq!(of(2), Made::Set(None));
+        let bits = Bits::of([1, 3].into_iter(), 1 << 10).unwrap();
+        assert_eq!(of(3), Made::Set(Some(Answer::Ints(bits))));
+    }
 }

@@ -27,6 +27,7 @@ use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
+use wcol_exec::program::native::NativeHost;
 use wcol_exec::program::types::NodeId;
 use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Side, Sides};
 use wcol_exec::tasks::scan::program::{
@@ -226,6 +227,7 @@ impl PlannedJoin<'_> {
         sent: f64,
         config: &PhysicalPlannerConfig,
     ) -> Option<SentKeys> {
+        let host = NativeHost::HERE?;
         // Of files that come from afar, waiting to read costs more than it spares.
         config.graph_rows?;
         match join_kind(self.kind, roles) {
@@ -254,7 +256,7 @@ impl PlannedJoin<'_> {
             let pays = sent <= rows.min(span) as f64 * MOST_SENT
                 && span / 8 <= rows.min(room)
                 && !probe.filter.iter().any(is_listed);
-            pays.then_some(SentKeys { scans, columns, least, span })
+            pays.then_some(SentKeys { scans, columns, least, span, host })
         })
     }
 

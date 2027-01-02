@@ -6,8 +6,7 @@ use super::Function;
 use super::NumberKind;
 use super::Series;
 use std::borrow::Cow;
-use std::sync::Arc;
-use wcol_exec::program::lookup::Lookup;
+use wcol_exec::program::lookup::Shared;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::KeyOrder;
 use wcol_predicate::Bits;
@@ -564,7 +563,7 @@ pub enum Expr<'a> {
     /// gives of that side ([`super::looked_up`]).
     Found {
         key: Box<Expr<'a>>,
-        rows: Arc<Lookup>,
+        rows: Shared,
         column: FoundColumn,
     },
 }

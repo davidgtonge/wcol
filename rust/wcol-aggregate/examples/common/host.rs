@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use wcol_aggregate::frame::Origin;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_aggregate::{
-    input_lend, input_reclaim, step, Action, Config, Event, Limit, ReduceStats, Reducer,
-};
+use wcol_aggregate::{input_lend, input_reclaim, step, Action, Config, Event, Limit, Reducer};
 
 struct Tracking;
 
@@ -85,12 +83,6 @@ pub fn config(schema: Schema, inputs: usize, groups: usize) -> Config {
 
 /// Run the reducer under `config` over `inputs` to the end, keeping spill runs in memory.
 pub fn run(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats) {
-    let (out, stats, _) = run_full(inputs, config);
-    (out, stats)
-}
-
-/// [`run`] with what the reducer counted.
-pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, ReduceStats) {
     let mut stats = RunStats::default();
     let mut r = Reducer::new(config).unwrap();
     let mut runs: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -148,7 +140,7 @@ pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, Reduc
                 frame.write(&mut out[at..]);
                 Event::Done(op)
             }
-            Action::Finished => return (out, stats, r.stats()),
+            Action::Finished => return (out, stats),
             Action::Failed(error) => panic!("the reducer failed: {error:?}"),
         };
     }

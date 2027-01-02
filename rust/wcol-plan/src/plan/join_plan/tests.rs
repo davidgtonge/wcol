@@ -562,12 +562,14 @@ fn each_equality_of_each_side_is_a_key_part() {
 }
 
 /// The columns that the build side's scans tell of and the probe side's test, of `sql`'s join of two
-/// tables of `footer`, on a host of its files whose memory is `memory`.
+/// tables, `hits` of `footer` and `few` of a few rows, on a host of its files whose memory is `memory`.
 fn sent_keys(sql: &str, footer: Plan, memory: Option<usize>) -> Option<[u32; 2]> {
     let names = Names::default();
     let written = parse_sql(sql.into(), &[], &names, None).unwrap();
     let (query, written) = inline(&written, &[]).unwrap();
-    let sources = hits(footer);
+    let mut sources = hits(footer);
+    let few = TableFile::Parquet(Arc::new(tiny()));
+    sources.add_own("few", vec![("few".into(), few)], None);
     let config = PhysicalPlannerConfig {
         graph_rows: Some(100_000),
         memory: memory.map(|graph| GraphMemory {
@@ -601,7 +603,8 @@ fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
         (format!("hits a SEMI JOIN hits b {ON}"), of_n),
         (format!("hits a ANTI JOIN hits b {ON}"), None),
         (format!("hits a LEFT JOIN hits b {ON}"), None),
-        (format!("hits a FULL JOIN hits b {ON}"), None),
+        ("hits a JOIN few b ON a.n = b.n".into(), of_n),
+        ("hits a FULL JOIN few b ON a.n = b.n".into(), None),
         (
             "hits a LEFT JOIN hits b ON a.n = b.n WHERE a.id < 1000".into(),
             of_n,
@@ -631,10 +634,11 @@ fn a_probe_side_tests_for_the_keys_sent_where_the_join_drops_its_other_rows() {
     ] {
         assert_eq!(keys(&sql), expected, "{sql}");
     }
-    // The probe side reads those of a list already, as it does of a set found for it.
+    // The probe side reads those of a list already, as it does of a set found for it: here it is the
+    // first, whose list is longer than what one value of the other's `id` keeps.
     let sql = "SELECT COUNT(*) FROM hits a JOIN hits b ON a.n = b.n AND b.id = 3";
     assert_eq!(sent_keys(sql, tiny(), None), of_n);
-    let listed = format!("{sql} AND a.n IN (10, 30, 70)");
+    let listed = format!("{sql} AND a.n IN (5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60)");
     assert_eq!(sent_keys(&listed, tiny(), None), None);
 }
 

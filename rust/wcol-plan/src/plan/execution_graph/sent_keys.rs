@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::{ExecutionTask, TaskProgram};
+use wcol_exec::program::native::NativeHost;
 use wcol_exec::tasks::scan::program::told::{Integers, Told};
 use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
 use wcol_predicate::Bits;
@@ -20,6 +21,8 @@ pub struct SentKeys {
     /// The `span` integers from `least` on hold each that both sides have.
     pub least: i64,
     pub span: u64,
+    /// Whose scans share memory.
+    pub host: NativeHost,
 }
 
 impl SentKeys {
@@ -38,6 +41,7 @@ impl SentKeys {
         let [tells, told] = self.columns.map(|column| Told {
             column,
             integers: Arc::clone(&integers),
+            host: self.host,
         });
         let [build, probe] = self.places();
         let mut tasks = tasks.to_vec();

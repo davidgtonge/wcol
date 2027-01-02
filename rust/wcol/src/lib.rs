@@ -24,6 +24,8 @@ pub mod arrow_c;
 #[cfg(feature = "native")]
 #[doc(hidden)]
 pub mod command;
+#[cfg_attr(not(feature = "delta"), path = "no_delta.rs")]
+mod delta;
 pub mod export;
 mod file_version;
 mod footer;

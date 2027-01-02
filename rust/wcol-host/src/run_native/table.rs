@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
 use wcol_exec::transport::spill::{Grant, GrowPlan};
-
 use wcol_plan::plan::execution_graph::SentKeys;
 
 use super::claims::Claims;

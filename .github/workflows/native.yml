@@ -82,8 +82,8 @@ jobs:
         run: |
           libraries=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
           LD_LIBRARY_PATH="$libraries" cargo test --locked -p wcol-python --lib
-      # The steps above turn on the optional `kmeans` (CREATE MODEL) and `iceberg` features. The
-      # native default leaves both out: lint that build, and check it refuses what needs them.
+      # The steps above turn on the optional `kmeans` (CREATE MODEL), `iceberg` and `delta` features.
+      # The native default leaves them out: lint that build, and check it refuses what needs them.
       - name: Without the optional features
         run: npm run test:rust:default
 

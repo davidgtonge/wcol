@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::program::native::NativeHost;
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use crate::tasks::scan::program::told::Integers;
 use wcol_data::catalog::{Logical, PhysicalType};
@@ -250,6 +251,7 @@ fn a_hash_split_tells_of_the_keys_it_sends() {
             tells: Some(Told {
                 column: 0,
                 integers: Arc::clone(&integers),
+                host: NativeHost::HERE.unwrap(),
             }),
         };
         let mut sink = RowSink::open(&send, &[0], &catalog, 1 << 16).unwrap();

@@ -1,13 +1,11 @@
 //! INNER JOINs whose right side is a table of one row a key, small enough that every scan of the
 //! left side can look its rows up there: each left row then finds its match where it is read, and
 //! neither side is sent anywhere. Which those are is a guess from the footers ([`trees`]). A step
-//! reads the right side into a [`Lookup`], and its reader is a query of the left side alone, with a
+//! reads the right side into a [`Lookup`](wcol_exec::program::lookup::Lookup), and its reader is a query of the left side alone, with a
 //! column of the match as an expression of its key ([`Expr::Found`]). Where the step finds two rows
 //! of a key, or too many rows, the JOIN is joined as any other ([`hashed`]).
 
-use std::sync::Arc;
-
-use wcol_exec::program::lookup::Lookup;
+use wcol_exec::program::lookup::Shared;
 use wcol_exec::program::result_columns::Print;
 use wcol_predicate::CmpOp;
 
@@ -22,12 +20,12 @@ use super::{Expr, Ident, Join, JoinKind, Joined, KeyKind, NumberKind, Source, Wr
 /// What a step read of a looked-up JOIN's right side: its rows, and the columns its reader names.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LookupTable {
-    pub rows: Arc<Lookup>,
+    pub rows: Shared,
     /// By name, where each is among the rows' columns: the key is none of them.
     pub columns: Vec<(String, Option<FoundColumn>)>,
 }
 
-/// A column of a [`Lookup`]: its place among those, how it prints, and what DuckDB computes it as,
+/// A column of [`LookupTable::rows`]: its place among those, how it prints, and what DuckDB computes it as,
 /// `None` of a text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FoundColumn {

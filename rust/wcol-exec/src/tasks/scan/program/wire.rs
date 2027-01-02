@@ -18,6 +18,7 @@ use crate::program::codec::{
 use crate::program::compute::{decode_computed, encode_computed};
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
+use crate::program::native::NativeHost;
 use crate::program::stream_program::{decode_catalog, encode_catalog, plan_header, OP_SCAN};
 use crate::program::types::{ClaimUnit, SortKey};
 use crate::tasks::finalise::coordinator::{
@@ -335,6 +336,10 @@ pub(crate) fn decode_output(cur: &mut Cursor<'_>) -> Result<ScanOutput, Malforme
                     least: cur.u64()? as i64,
                     span: cur.u64()?,
                     most: cur.u64()?,
+                    host: NativeHost::HERE.ok_or(Malformed::UnknownTag {
+                        what: "choice of the rows to keep in Wasm",
+                        tag: 4,
+                    })?,
                 }),
                 tag => return unknown("choice of the rows to keep", tag),
             };

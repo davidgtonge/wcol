@@ -8,11 +8,14 @@ use wcol_data::error::WcolResult;
 use wcol_data::WcolBatch;
 use wcol_predicate::{Bits, Literal, Predicate};
 
+use crate::program::native::NativeHost;
+
 /// A column of a scan, and the integers that it adds its own to, or tests its rows for.
 #[derive(Clone, Debug)]
 pub struct Told {
     pub column: u32,
     pub integers: Arc<Integers>,
+    pub host: NativeHost,
 }
 
 /// Integers near each other, which scans on several threads add to at once.
@@ -110,6 +113,7 @@ mod tests {
             let told = Told {
                 column: 3,
                 integers: Arc::clone(&integers),
+                host: NativeHost::HERE.unwrap(),
             };
             // One at each end of the span and of a word, one twice, one past each end of the words,
             // a NULL, and one that is left out.

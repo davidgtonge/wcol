@@ -51,7 +51,7 @@ impl TableFile {
             #[cfg(feature = "native")]
             Self::Held(held) => held.leaves(),
             #[cfg(feature = "vortex")]
-            Self::Vortex(vortex) => &vortex.leaves,
+            Self::Vortex(vortex) => vortex.leaves(),
         }
     }
 
@@ -156,7 +156,7 @@ impl<'a> TableFiles<'a> {
             #[cfg(feature = "native")]
             Self::Held(held) => return Ok(held.leaves()),
             #[cfg(feature = "vortex")]
-            Self::Vortex(vortex) => return Ok(&vortex.leaves),
+            Self::Vortex(vortex) => return Ok(vortex.leaves()),
         };
         let [(_, first), rest @ ..] = objects.as_slice() else {
             return Err(bad_input("a table needs at least one object"));
@@ -188,7 +188,11 @@ impl<'a> TableFiles<'a> {
             #[cfg(feature = "native")]
             Self::Held(held) => held.null_free().collect(),
             #[cfg(feature = "vortex")]
-            Self::Vortex(vortex) => vortex.leaves.iter().map(|leaf| leaf.max_def == 0).collect(),
+            Self::Vortex(vortex) => vortex
+                .leaves()
+                .iter()
+                .map(|leaf| leaf.max_def == 0)
+                .collect(),
         };
         let column = |(leaf, null_free): (&Leaf, bool)| CatalogColumn {
             name: leaf.name.clone(),
@@ -245,7 +249,7 @@ impl<'a> TableFiles<'a> {
             #[cfg(feature = "native")]
             Self::Held(held) => ParquetMetadataCatalog::without_statistics(held.leaves()),
             #[cfg(feature = "vortex")]
-            Self::Vortex(vortex) => ParquetMetadataCatalog::without_statistics(&vortex.leaves),
+            Self::Vortex(vortex) => ParquetMetadataCatalog::without_statistics(vortex.leaves()),
         }
     }
 }

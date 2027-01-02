@@ -9,6 +9,7 @@ use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::scan::program::vortex::{is_text, VortexInput};
 use wcol_parquet::footer_plan::Leaf;
+use wcol_parquet::Plan;
 use wcol_vortex::{open, Column, Footer, Opening, PType, Type};
 
 /// The most rows of a split of a file of up to [`MAX_SPLITS`] of them: as many as the writer puts
@@ -19,10 +20,11 @@ const MAX_SPLITS: u64 = 512;
 const BLOCK_ROWS: u64 = 8192;
 
 /// What planning reads of a Vortex file. It has no statistics.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct VortexFile {
-    pub leaves: Vec<Leaf>,
-    footer: Footer,
+    /// Its columns, as the footer of a Parquet file of no row groups, which is what `--types` types.
+    pub(crate) columns: Arc<Plan>,
+    pub(crate) footer: Arc<Footer>,
 }
 
 impl VortexFile {
@@ -42,9 +44,22 @@ impl VortexFile {
             }
         };
         Ok(Self {
-            leaves: footer.columns.iter().map(leaf).collect(),
-            footer,
+            columns: Arc::new(Plan {
+                rows: footer.rows,
+                leaves: footer.columns.iter().map(leaf).collect(),
+                field_ids: vec![None; footer.columns.len()],
+                row_groups: Vec::new(),
+                deleted: Vec::new(),
+                constants: Default::default(),
+                chunks: Vec::new(),
+                split_hints: Vec::new(),
+            }),
+            footer: Arc::new(footer),
         })
+    }
+
+    pub fn leaves(&self) -> &[Leaf] {
+        &self.columns.leaves
     }
 
     pub fn rows(&self) -> u64 {

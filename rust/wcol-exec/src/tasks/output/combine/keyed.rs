@@ -35,11 +35,9 @@ pub(super) struct Keyed {
     pub(super) runs: usize,
     /// How many numbers the batch's keys take, when few ([`few::numbers`]) and not forwarded.
     pub(super) few: Option<usize>,
-    /// Of few keys, each number's key, [`NO_KEY`] before a run has it, and each key's first row.
-    numbered: Box<[u32]>,
-    firsts: Box<[u32]>,
     /// Each new key's word of the part being written and its hash's fold, as they are written
-    /// ([`build::write_keys`]).
+    /// ([`build::write_keys`]); before that, of few keys, `words` has each number's key
+    /// ([`Keyed::number_runs`]).
     words: Box<[u64]>,
     folds: Box<[Fold]>,
     /// The segment's keys, as the schema's tables store them: key `k` is
@@ -52,7 +50,7 @@ pub(super) struct Keyed {
     /// Each forwarded row's key ([`Keyed::point_at_keys`]), or, of few, each run's, until its
     /// group takes its place.
     pub(super) refs: Box<[u32]>,
-    /// Room for each key's group, as the combiner gives them.
+    /// Each key's group, as the combiner gives them; before that, of few keys, its first row.
     ids: Box<[u32]>,
     /// Room for the lent batch's aggregates' inputs, a batch's at a time ([`inputs`]).
     pub(super) values: Vec<(Input<'static>, i8)>,
@@ -90,10 +88,9 @@ impl Keyed {
             Self::key_room(config, batch_rows),
             Self::keyed_rows(config, batch_rows),
         );
-        // `kept`; `starts` and `refs`; `numbered` and `firsts`; `key_offsets`, `ids` and
-        // `heads`, then `words`, `hashes` and `folds`.
-        let words =
-            batch_rows.div_ceil(32) + rows.div_ceil(32) + rows + 2 * rows.min(FEW) + 3 * keys + 1;
+        // `kept`; `starts` and `refs`; `key_offsets`, `ids` and `heads`, then `words`, `hashes`
+        // and `folds`.
+        let words = batch_rows.div_ceil(32) + rows.div_ceil(32) + rows + 3 * keys + 1;
         let inputs = config.schema.aggs().len() * size_of::<(Input<'static>, i8)>();
         words * size_of::<u32>() + 3 * keys * size_of::<u64>() + key_bytes + inputs
     }
@@ -111,8 +108,6 @@ impl Keyed {
             heads: vec![0; keys].into(),
             runs: 0,
             few: None,
-            numbered: vec![NO_KEY; rows.min(FEW)].into(),
-            firsts: vec![0; rows.min(FEW)].into(),
             words: vec![0; keys].into(),
             folds: vec![Fold::START; keys].into(),
             key_offsets: vec![0; keys + 1].into(),
@@ -157,7 +152,7 @@ impl Keyed {
         // The one empty key has no runs to find.
         if self.key_parts > 0 {
             build::mark_runs(&mut self.starts, &self.kept, rows, columns, parts);
-            self.few = few::numbers(columns, parts, self.numbered.len());
+            self.few = few::numbers(columns, parts, self.words.len().min(FEW));
         }
     }
 
@@ -209,7 +204,7 @@ impl Keyed {
         let n = self.n_keys;
         let scratch = build::Scratch {
             heads: match self.few {
-                Some(_) => &self.firsts[..n],
+                Some(_) => &self.ids[..n],
                 None => &self.heads[..n],
             },
             words: &mut self.words[..n],
@@ -244,7 +239,7 @@ impl Keyed {
         let (keys, full) = match self.few {
             Some(numbers) => {
                 let keys = self.number_runs(columns, numbers, rows.clone());
-                let firsts = self.firsts[..keys].iter().map(|&row| row as usize);
+                let firsts = self.ids[..keys].iter().map(|&row| row as usize);
                 let ends = &mut self.key_offsets[1..];
                 fit(schema, columns, firsts, (longest, bytes, ends))?
             }
@@ -266,24 +261,25 @@ impl Keyed {
     }
 
     /// Find the keys of the runs of `rows` by their numbers, below `numbers`: each run's in
-    /// `refs`, and each key's first row in `firsts`, in row order. Returns how many keys there are.
+    /// `refs`, and each key's first row in `ids`, in row order. Returns how many keys there are.
     fn number_runs(
         &mut self,
         columns: Columns<'_, '_>,
         numbers: usize,
         rows: Range<usize>,
     ) -> usize {
-        self.numbered[..numbers].fill(NO_KEY);
+        let numbered = &mut self.words[..numbers];
+        numbered.fill(u64::from(NO_KEY));
         let (mut keys, mut runs) = (0, 0);
         let mut starts = KeptRows::new(&self.starts, rows);
         while let Some(row) = starts.next(&self.starts) {
-            let key = &mut self.numbered[few::number(columns, self.key_parts, row)];
-            if *key == NO_KEY {
-                *key = keys as u32;
-                self.firsts[keys] = row as u32;
+            let key = &mut numbered[few::number(columns, self.key_parts, row)];
+            if *key == u64::from(NO_KEY) {
+                *key = keys as u64;
+                self.ids[keys] = row as u32;
                 keys += 1;
             }
-            (self.heads[runs], self.refs[runs]) = (row as u32, *key);
+            (self.heads[runs], self.refs[runs]) = (row as u32, *key as u32);
             runs += 1;
         }
         self.runs = runs;
@@ -315,20 +311,19 @@ impl Keyed {
         timings.lookup += since(started);
         let groups = groups?;
         let started = tick();
-        let firsts = match self.few {
-            Some(_) => &self.firsts[..n],
-            None => &self.heads[..n],
+        // The runs up to the first whose key has no group: of few, maybe one past the segment.
+        let given = groups.count();
+        let (runs, groups) = match self.few {
+            Some(_) => {
+                let keys = &mut self.refs[..self.runs];
+                let none = keys.iter().position(|&key| key as usize >= given);
+                let runs = none.unwrap_or(keys.len());
+                (runs, groups.by_run(&mut keys[..runs]))
+            }
+            None => (given, groups),
         };
-        let stop = match firsts.get(groups.count()) {
-            Some(&row) => row as usize,
-            None => rows.end,
-        };
-        let heads = &self.heads[..self.runs];
-        let heads = &heads[..heads.partition_point(|&row| (row as usize) < stop)];
-        let groups = match self.few {
-            Some(_) => groups.by_run(&mut self.refs[..heads.len()]),
-            None => groups,
-        };
+        let (heads, rest) = self.heads[..self.runs].split_at(runs);
+        let stop = rest.first().map_or(rows.end, |&row| row as usize);
         let taken = match stop > rows.start {
             true => {
                 let values = agg_inputs(&mut self.values, aggs, columns, rows.start..stop)?;

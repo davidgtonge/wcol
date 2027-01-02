@@ -3,9 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { benchmarks } from "../site/benchmarks.ts";
+import { docsPages } from "../site/docs.ts";
 import { home } from "../site/home.ts";
 import { page, playground } from "../site/pages.ts";
-import { latestRun, readGrid, readInLittleMemory, readLowMemory, readPublished } from "../site/results.ts";
+import { latestRun, parseCsv, readGrid, readInLittleMemory, readLowMemory, readPublished } from "../site/results.ts";
 import { ROOT } from "../scripts/harness.ts";
 
 const read = (file: string) => fs.readFileSync(path.join(ROOT, file), "utf8");
@@ -43,4 +44,22 @@ test("the contents and the links from elsewhere lead to headings of the Benchmar
   const links = [...`${home(run, grid, published, 0)}${read("site/build.ts")}`.matchAll(/"\/benchmarks\/#([^"]+)"/g)].map((match) => match[1]!);
   // The Scaling page, now part of this one, had the first two.
   for (const id of ["cores", "startup", ...links]) assert.ok(ids.includes(id), id);
+});
+
+test("a shared link shows the picture, whose numbers are the grid's", () => {
+  const finished = new Map<string, number>();
+  for (const row of parseCsv<"engine" | "cores" | "memory_mib" | "status">(read("docs/results/scaling-grid.csv"))) {
+    if (row.cores === "1" && row.memory_mib === "256" && row.status === "ok") finished.set(row.engine, (finished.get(row.engine) ?? 0) + 1);
+  }
+  const shown = [...read("site/preview.html").matchAll(/<dt[^>]*>(\w+)<\/dt><dd><i style="--finished: (\d+)"><\/i>(\d+)</g)].map(([, engine, bar, number]) => [engine, Number(bar), Number(number)]);
+  assert.deepEqual(shown, ["WCOL", "DuckDB", "ClickHouse"].map((engine) => [engine, finished.get(engine.toLowerCase()), finished.get(engine.toLowerCase())]));
+  for (const html of [page("/", "WCOL", ""), ...docsPages().map(({ title, body }) => page("/docs/", title, body)), playground(read("src/browser/index.html"))]) {
+    const about = new Map([...html.matchAll(/<meta (?:property|name)="([^"]+)" content="([^"]+)">/g)].map(([, name, content]) => [name, content]));
+    assert.equal(about.get("og:title"), html.match(/<title>(.*)<\/title>/)?.[1]);
+    assert.ok(about.get("og:description"));
+    assert.equal(about.get("og:image"), "https://wcol.dev/preview.png");
+    assert.ok(about.get("og:image:alt")?.endsWith(`: ${shown.map(([engine, number]) => `${engine} ${number}`).join(", ")}.`));
+  }
+  const png = fs.readFileSync(path.join(ROOT, "site/preview.png"));
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1200, 627]);
 });

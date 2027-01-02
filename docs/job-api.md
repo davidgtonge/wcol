@@ -334,7 +334,7 @@ END
 ```
 
 ```json
-{"jobId":"screens","kind":"model","state":"accepted"}
+{"jobId":"shared_screens","kind":"model","state":"accepted"}
 ```
 
 The job writes the model to `_models/screens/model.json` in the bucket. The options are `num_clusters` (32 unless set), `max_iterations` (100), `seed` (42) and `tolerance` (0.0001). Only Cloudflare trains models.

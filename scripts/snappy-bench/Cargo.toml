@@ -1,0 +1,23 @@
+[package]
+name = "snappy-bench"
+version = "0.0.0"
+edition = "2021"
+description = "wcol-snappy beside other Snappy libraries, on the pages of Parquet files"
+license = "MIT"
+publish = false
+
+# Its own workspace, so that no build of the engine takes the other libraries.
+[workspace]
+
+[dependencies]
+wcol-snappy = { path = "../../rust/wcol-snappy" }
+compact-parquet-thrift = "0.5"
+cpu-time = "1"
+minlz = { version = "1.2.3", default-features = false, features = ["s2"] }
+snap = "1.1.2"
+snappy_src = "0.2.7"
+
+# As the engine's.
+[profile.release]
+lto = "fat"
+codegen-units = 1

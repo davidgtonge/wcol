@@ -16,6 +16,7 @@ use wcol_predicate::CmpOp;
 
 use super::read_column;
 use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, MathFn, Ticks, Type};
+use crate::program::native::NativeHost;
 use crate::program::types::{float_order, round};
 
 /// The integers an integer column holds, at its physical width.
@@ -559,8 +560,9 @@ fn shortened(x: i64, power: i64) -> i64 {
 struct Kept<'a> {
     words: Option<&'a [u32]>,
     /// `words`, where they keep so few that going from one to the next costs less than a loop over
-    /// every row: of a batch whose joins drop most of it, each of its computed columns.
-    few: Option<&'a [u32]>,
+    /// every row: of a batch whose joins drop most of it, each of its computed columns. Only on a
+    /// native host, as each loop a second time is much of a Wasm module.
+    few: Option<(&'a [u32], NativeHost)>,
 }
 
 /// A loop over every row computes this many in the time it takes to find the next kept one and
@@ -572,7 +574,7 @@ impl<'a> Kept<'a> {
         let is_few = |words: &&[u32]| count(words) as usize * ROWS_FOR_EACH_KEPT < rows;
         Self {
             words,
-            few: words.filter(is_few),
+            few: words.filter(is_few).zip(NativeHost::HERE),
         }
     }
 
@@ -583,7 +585,7 @@ impl<'a> Kept<'a> {
     /// `compute` of each of `present`'s rows, or of the few kept, and then no other is present.
     fn each(self, present: &mut [u8], mut compute: impl FnMut(usize, &mut u8)) {
         match self.few {
-            Some(words) => {
+            Some((words, _)) => {
                 present.fill(0);
                 for_each_set(words, |row| compute(row, &mut present[row]));
             }
@@ -599,7 +601,7 @@ impl<'a> Kept<'a> {
         value: impl Fn(R) -> W,
     ) {
         match self.few {
-            Some(words) => {
+            Some((words, _)) => {
                 buffer.resize(read.len(), W::default());
                 for_each_set(words, |row| buffer[row] = value(read[row]));
             }

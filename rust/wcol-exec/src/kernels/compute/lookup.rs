@@ -1,22 +1,20 @@
-//! Rows of a small table that a scan's rows find by a key ([`Lookup`]): each one's place, and the
+//! Rows of a small table that a scan's rows find by a key ([`Lookup`](crate::program::lookup::Lookup)): each one's place, and the
 //! columns found there.
-
-use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
 use wcol_data::mask::each_row;
 use wcol_data::{DictRef, FloatValues, IntValues, WcolColumn};
 
-use crate::program::lookup::{Found, FoundValues, Lookup};
+use crate::program::lookup::{Found, FoundValues, Shared};
 
 /// The place in a lookup of each row of the last batch that has one.
 pub(super) struct Places {
-    of: Arc<Lookup>,
+    of: Shared,
     pub(super) values: Vec<i64>,
 }
 
 impl Places {
-    pub(super) fn new(of: &Arc<Lookup>, batch_rows: usize) -> Self {
+    pub(super) fn new(of: &Shared, batch_rows: usize) -> Self {
         Self {
             of: of.clone(),
             values: vec![0; batch_rows],
@@ -46,7 +44,7 @@ impl Places {
 
 /// A column found at the places another holds.
 pub(super) struct FoundColumn {
-    of: Arc<Lookup>,
+    of: Shared,
     column: u32,
     held: Held,
 }
@@ -63,7 +61,7 @@ enum Held {
 
 impl FoundColumn {
     /// Column `column` of `of`: `None` where there is none.
-    pub(super) fn new(of: &Arc<Lookup>, column: u32, batch_rows: usize) -> Option<Self> {
+    pub(super) fn new(of: &Shared, column: u32, batch_rows: usize) -> Option<Self> {
         let held = match of.column(column)?.values {
             FoundValues::Ints(_) => Held::Ints(vec![0; batch_rows]),
             FoundValues::Floats(_) => Held::Floats(vec![0.0; batch_rows]),

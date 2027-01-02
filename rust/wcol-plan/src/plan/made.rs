@@ -1,10 +1,8 @@
 //! What a job's host makes of a step's rows once, for each plan after it to read.
 
-use std::sync::Arc;
-
 use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
-use wcol_exec::program::lookup::{Lookup, LookupOf};
+use wcol_exec::program::lookup::{Lookup, LookupOf, Shared};
 use wcol_exec::tasks::scan::program::BitsOf;
 use wcol_predicate::Bits;
 
@@ -36,7 +34,7 @@ pub enum Nulls {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Made {
     /// `None` where no key tells the rows apart, or there is no room for them.
-    Lookup(Option<Arc<Lookup>>),
+    Lookup(Option<Shared>),
     /// The set as its readers take it: `None` where they do without it.
     Set(Option<Answer>),
 }
@@ -57,7 +55,7 @@ impl Make {
     /// What it makes of row frames `rows`.
     pub fn read(&self, rows: &[u8]) -> WcolResult<Made> {
         Ok(match self {
-            Self::Lookup(of) => Made::Lookup(Lookup::read(rows, of)?.map(Arc::new)),
+            Self::Lookup(of) => Made::Lookup(Lookup::read(rows, of)?.and_then(Shared::new)),
             Self::Set(of) => Made::Set(of.read(rows)?),
             &Self::Bits(of, nulls) => Made::Set(bits(rows, of, nulls)?.map(set_of)),
         })

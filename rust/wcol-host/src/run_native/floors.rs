@@ -3,9 +3,8 @@
 //! table sized to its share ([`reserve`]). The pool that holds what is reserved, and grants the
 //! rest, is [`memory`].
 
-use std::sync::Arc;
-
 use wcol_data::error::{ErrorClass, WcolError};
+use wcol_exec::program::lookup::Lookup;
 use wcol_exec::stream_pool::PoolPorts;
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
@@ -368,8 +367,8 @@ fn set_bytes(tasks: &[ExecutionTask]) -> u64 {
         TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) => &[],
     });
     let mut lookups: Vec<_> = computed.filter_map(|column| column.expr.lookup()).collect();
-    lookups.sort_unstable_by_key(|lookup| Arc::as_ptr(lookup));
-    lookups.dedup_by_key(|lookup| Arc::as_ptr(lookup));
+    lookups.sort_unstable_by_key(|lookup| std::ptr::from_ref::<Lookup>(lookup));
+    lookups.dedup_by_key(|lookup| std::ptr::from_ref::<Lookup>(lookup));
     sets + lookups
         .iter()
         .map(|lookup| lookup.bytes() as u64)

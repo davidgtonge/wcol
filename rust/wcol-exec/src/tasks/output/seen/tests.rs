@@ -1,6 +1,7 @@
 use wcol_predicate::Bits;
 
 use super::*;
+use crate::program::native::NativeHost;
 
 const LEAST: i64 = -40;
 
@@ -9,6 +10,7 @@ fn of(span: u64, most: u64) -> BitsOf {
         least: LEAST,
         span,
         most,
+        host: NativeHost::HERE.unwrap(),
     }
 }
 

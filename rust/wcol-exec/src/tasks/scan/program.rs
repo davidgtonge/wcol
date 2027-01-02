@@ -18,6 +18,7 @@ use wire::{push_var_ids, read_source};
 use std::mem::size_of_val;
 
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Value};
+use crate::program::native::NativeHost;
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, Window, CLAIM_SOURCE};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::scan::program::ingest::IngestGroup;
@@ -508,6 +509,7 @@ pub struct BitsOf {
     pub span: u64,
     /// The most of them that are of use: its scan ends past as many.
     pub most: u64,
+    pub host: NativeHost,
 }
 
 /// A row's low 32 bits are those of as many integers, and the rest how many such are before them.

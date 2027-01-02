@@ -3,12 +3,16 @@
 //! shares it.
 
 use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{DictEntries, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 use wcol_predicate::Bits;
+
+use super::native::NativeHost;
 
 /// Rows by an integer key that no two of them share. They lie in the order of their keys, so that a
 /// row's place is how many keys come before its own: the bits before its key's.
@@ -17,6 +21,25 @@ pub struct Lookup {
     /// The keys before each word of `keys`.
     before: Vec<u32>,
     columns: Vec<Found>,
+}
+
+/// A [`Lookup`] as every scan of a native host's job shares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shared(Arc<Lookup>, NativeHost);
+
+impl Shared {
+    /// `None` in a Wasm build, whose programs hold none.
+    pub fn new(rows: Lookup) -> Option<Self> {
+        NativeHost::HERE.map(|host| Self(Arc::new(rows), host))
+    }
+}
+
+impl Deref for Shared {
+    type Target = Lookup;
+
+    fn deref(&self) -> &Lookup {
+        &self.0
+    }
 }
 
 /// A column of a [`Lookup`], by place.

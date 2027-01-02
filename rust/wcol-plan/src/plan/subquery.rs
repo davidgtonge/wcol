@@ -34,6 +34,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, WcolBatch, WcolColumn};
 use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::lookup::LookupOf;
+use wcol_exec::program::native::NativeHost;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 use wcol_exec::tasks::scan::program::{BitsOf, Keep, RowSend, Rows, ScanOutput, INTEGERS_A_ROW};
@@ -422,7 +423,7 @@ fn answer_bits(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<Option<Option<Answer>>, Stop> {
-    let Some(memory) = &config.memory else {
+    let Some((memory, host)) = config.memory.as_ref().zip(NativeHost::HERE) else {
         return Ok(None);
     };
     let keyed = set_column(&set.query, sources)?
@@ -439,7 +440,12 @@ fn answer_bits(
         Err(error) if error.class() == ErrorClass::Refused => return Ok(Some(None)),
         step => step?,
     };
-    let of = BitsOf { least, span, most };
+    let of = BitsOf {
+        least,
+        span,
+        most,
+        host,
+    };
     if !gives_bits(&mut step.0, of, memory.set()) {
         return Ok(None);
     }

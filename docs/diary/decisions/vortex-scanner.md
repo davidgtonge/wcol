@@ -75,4 +75,4 @@ Under the feature `vortex` of `wcol-exec`, `wcol-plan` and `wcol`, a Vortex file
 
 The values themselves are lent where the dictionary takes over 2 MiB, which is what a scan's computed columns are given room for, and where the output keeps rows, as each batch kept would copy the whole dictionary. They are made after the filter, for the rows that pass.
 
-Not built: numbers lent as places in a dictionary, and a filter over a run's value. Dates, decimals and the compact writer's encodings are refused.
+Not built: numbers lent as places in a dictionary, and a filter over a run's value. Dates, decimals and the compact writer's encodings are refused. So are `vortex.alp` and `vortex.alprd`, in which the default writer put each of six kinds of `f64` column tried, and of `f32`: prices, whole numbers, coordinates and random ones. The survey's sample has no such column, so it did not show this.

@@ -18,7 +18,7 @@ use wcol_plan::plan::job::IcebergName;
 use wcol_remote::concurrent;
 use wcol_request::stop::{Stop, Watch};
 use wcol_tables::engine::Engine;
-use wcol_tables::remote::Remote;
+use wcol_tables::lake::Lake;
 use wcol_tables::tables::{Table, Version};
 
 /// Tables asked after at once.
@@ -164,7 +164,7 @@ impl Versions {
 
     /// Open the connections to the lake's store ahead of the queries; whether it is known yet where to.
     /// Where that fails, they open their own.
-    pub fn connect(&self, remote: &Remote) -> bool {
+    pub fn connect(&self, lake: &Lake) -> bool {
         let snapshot = |known: &Arc<Known>| match known.lock().found.version() {
             Some(Named(Version::Snapshot(snapshot), _)) => Some(snapshot.clone()),
             _ => None,
@@ -172,7 +172,7 @@ impl Versions {
         let Some(snapshot) = self.known().iter().find_map(snapshot) else {
             return false;
         };
-        let _ = remote.connect(&snapshot);
+        let _ = lake.connect(&snapshot);
         true
     }
 
@@ -408,8 +408,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use wcol_data::error::{ErrorClass, WcolError};
-    use wcol_lake::Snapshot;
     use wcol_plan::plan::job::IcebergName;
+    use wcol_tables::lake::Snapshot;
 
     use super::{Found, Known, Named, Next, Table, Version, Versions, AT_ONCE, LEARNED};
 

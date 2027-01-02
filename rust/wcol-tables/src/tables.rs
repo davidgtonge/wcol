@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use wcol::query;
-use wcol_lake::Snapshot;
-use wcol_plan::plan::job::{at_home, IcebergName};
+use wcol_plan::plan::job::IcebergName;
+
+use crate::lake::{self, Snapshot};
 
 /// A table under its name in the SQL.
 #[derive(Clone, Debug)]
@@ -38,10 +39,7 @@ impl Version {
     /// It under its name in the schema `home`. Files are in none.
     pub fn at(self, home: &[String]) -> Self {
         match self {
-            Self::Snapshot(snapshot) => Self::Snapshot(Snapshot {
-                name: at_home(home, &snapshot.name),
-                ..snapshot
-            }),
+            Self::Snapshot(snapshot) => lake::at(snapshot, home),
             Self::Files(files) => Self::Files(files),
         }
     }

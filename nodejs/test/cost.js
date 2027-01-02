@@ -6,6 +6,7 @@
 // process used on all of its threads, the query's included; the command's own is not in it.
 
 import { execFileSync } from 'node:child_process';
+import { RecordBatchReader } from 'apache-arrow';
 import { query } from '../index.js';
 import { wcol } from './command.js';
 import { HITS } from './files.js';
@@ -28,6 +29,14 @@ const read = {
     for await (const { rows, columns } of query({ hits: files }, sql, { threads }).columns()) {
       const { values } = columns.find(({ name }) => name === 'RegionID');
       for (let row = 0; row < rows; row++) sum += values[row];
+    }
+    return sum;
+  },
+  async arrow(sql) {
+    let sum = 0;
+    const answer = query({ hits: files }, sql, { threads }).arrow();
+    for await (const batch of await RecordBatchReader.from(answer)) {
+      for (const region of batch.getChild('RegionID').data[0].values) sum += region;
     }
     return sum;
   },

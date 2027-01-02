@@ -43,6 +43,21 @@ fn a_tables_scan_looks_up_those_of_one_row_a_key() {
     }
 }
 
+/// The side that is looked up is nested, which takes each name that reads it to have its table.
+#[test]
+fn a_join_stays_where_a_name_has_no_table() {
+    let names = Names::default();
+    let sql = "SELECT sn, COUNT(*) AS c, (SELECT MAX(pk) FROM part) AS most \
+               FROM lineitem, supplier WHERE ls = sk GROUP BY sn ORDER BY";
+    for (key, tree) in [
+        ("c + 1", "lineitem[supplier]"),
+        ("c + most", "lineitem * supplier"),
+    ] {
+        let sql = format!("{sql} {key}");
+        assert_eq!(looks_up(&arranged(&sql, &names)), tree, "{sql}");
+    }
+}
+
 #[test]
 fn a_join_stays_where_a_row_may_find_several() {
     let names = Names::default();

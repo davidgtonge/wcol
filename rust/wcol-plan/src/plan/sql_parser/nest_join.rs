@@ -95,6 +95,22 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
     nest_join(query, names)
 }
 
+/// Whether [`nest_join`] has every name in `query`, a JOIN's, that it needs to nest a side of it.
+pub(super) fn names_tables(query: &Written<'_>) -> bool {
+    let aliases: Vec<_> = (query.select.iter())
+        .filter_map(|item| item.alias)
+        .collect();
+    let is_bare = |expr: &Expr<'_>| reads(expr, &|expr| matches!(expr, Expr::Ident(_)));
+    let keys = (query.order_by.iter().map(|item| &item.expr))
+        .filter(|expr| !matches!(expr, Expr::Ident(name) if named(*name, &aliases)));
+    !(query.select.iter().map(|item| &item.expr))
+        .chain(&query.where_)
+        .chain(&query.group_by)
+        .chain(&query.having)
+        .chain(keys)
+        .any(is_bare)
+}
+
 /// Refuses a JOIN of a JOIN's rows, in `query` or a query in it, on no equality of its two sides:
 /// no hash join runs it, which planning it finds once steps wrote those rows. A name without a
 /// table may be of either side, and a `<>` negated is an equality.

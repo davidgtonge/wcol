@@ -95,13 +95,32 @@ fn an_alias_is_not_a_column() {
     // An aggregate reads columns alone.
     qualifies(
         "SELECT SUM(x) AS x FROM a, b HAVING SUM(x) > 1 AND x > 2 ORDER BY SUM(x), x",
-        "SELECT SUM(a.x) AS x FROM a, b HAVING SUM(a.x) > 1 AND x > 2 ORDER BY SUM(a.x), x",
+        "SELECT SUM(a.x) AS x FROM a, b HAVING SUM(a.x) > 1 AND SUM(a.x) > 2 ORDER BY SUM(a.x), x",
     );
     // GROUP BY names a column first, then an alias, which is its expression.
     qualifies(
         "SELECT x + 1 AS y, x + 2 AS n, COUNT(*) AS c FROM a, b GROUP BY y, n",
         "SELECT a.x + 1 AS y, a.x + 2 AS n, COUNT(*) AS c FROM a, b GROUP BY b.y, a.x + 2",
     );
+}
+
+/// What nests a JOIN's sides could not tell an alias from a column of theirs.
+#[test]
+fn an_alias_read_after_a_joins_groups_is_its_expression() {
+    // HAVING reads the alias before a column of its name, and a part of an ORDER BY key after.
+    qualifies(
+        "SELECT COUNT(*) AS n, SUM(x) AS y FROM a, b GROUP BY bk HAVING n > 1 AND y > 2 ORDER BY n + 1, -y",
+        "SELECT COUNT(*) AS n, SUM(a.x) AS y FROM a, b GROUP BY b.bk HAVING COUNT(*) > 1 AND SUM(a.x) > 2 \
+         ORDER BY COUNT(*) + 1, -b.y",
+    );
+    // A column that is a group's key is that key.
+    qualifies(
+        "SELECT COUNT(*) AS y FROM a, b GROUP BY b.y HAVING y > 1",
+        "SELECT COUNT(*) AS y FROM a, b GROUP BY b.y HAVING b.y > 1",
+    );
+    // A query is run once.
+    let query = "SELECT (SELECT MAX(z) FROM c) AS m FROM a, b ORDER BY m + 1";
+    qualifies(query, query);
 }
 
 /// A SEMI JOIN's right side gives its reader no columns, so a name both sides have is the left's.

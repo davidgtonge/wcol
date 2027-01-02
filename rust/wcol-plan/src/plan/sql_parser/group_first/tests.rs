@@ -61,6 +61,7 @@ fn groups_are_of_as_many_tables_as_only_aggregates_read() {
         "SELECT ck, n_name.nr, SUM(lw) FROM customer, orders, lineitem, nation AS n_name \
          WHERE ck = oc AND ok = lo AND od < 7 AND cn = nk GROUP BY ck, n_name.nr",
         "SELECT cn, SUM(od) FROM orders JOIN customer ON ck = oc GROUP BY cn",
+        "SELECT ck, COUNT(od) FROM customer JOIN nation ON cn = nk LEFT JOIN orders ON ck = oc GROUP BY ck",
     ] {
         assert!(groups_first(sql), "{sql}");
     }
@@ -94,7 +95,11 @@ fn groups_stay_after_a_join_they_do_not_add_up_over_or_spare_little() {
         "SELECT ck, SUM(COALESCE(od, 1)) FROM customer LEFT JOIN orders ON ck = oc GROUP BY ck",
         // One of both sides.
         "SELECT cn, SUM(od * ck) FROM orders, customer WHERE ck = oc GROUP BY cn",
-        // Both sides have their own columns in a group's name.
+        // A customer that fails the ON's test of its own side is padded, whatever its orders are.
+        "SELECT ck, COUNT(od) FROM customer JOIN nation ON cn = nk \
+         LEFT JOIN orders ON ck = oc AND cn = nr GROUP BY ck",
+        // Both sides have their own columns in a group's name, or the grouped one alone has.
+        "SELECT ow, COUNT(od) FROM customer LEFT JOIN orders ON ck = oc GROUP BY ow",
         "SELECT cn, od, SUM(ow) FROM orders, customer WHERE ck = oc GROUP BY cn, od",
         // A test drops the groups of most customers, or reads padded rows.
         "SELECT cn, SUM(od) FROM orders, customer WHERE ck = oc AND cn = 7 GROUP BY cn",

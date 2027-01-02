@@ -294,6 +294,14 @@ fn what_is_asked_of_a_joined_side_is_asked_of_its_rows() {
             format!("small.v, SUM(CAST(big.n AS BIGINT)) {by_group}"),
             format!("small.v, SUM(big.v) {by_group}"),
         ),
+        (
+            "small.v, COUNT(*) AS found FROM big JOIN small ON big.k = small.k GROUP BY small.v \
+             HAVING found > 1 ORDER BY found + 1, small.v"
+                .into(),
+            "small.v, COUNT(*) AS found FROM big JOIN small ON big.k = small.k GROUP BY small.v \
+             HAVING COUNT(*) > 1 ORDER BY COUNT(*) + 1, small.v"
+                .into(),
+        ),
     ] {
         let [asked, same] = [asked, same].map(|sql| format!("SELECT {sql}"));
         for memory in [1 << 30, 48 << 20] {
@@ -408,4 +416,11 @@ fn groups_made_before_a_join_add_up_to_those_of_its_rows() {
         );
         answers(&sql, &many.collect());
     }
+
+    // No row passes the ON's test of the left side alone, so each is padded, and finds no group.
+    let sql = "SELECT small.v, COUNT(big.v) FROM small JOIN small AS twin ON small.k = twin.k \
+               LEFT JOIN big ON small.k = big.k AND small.k = twin.v \
+               GROUP BY small.v ORDER BY small.v";
+    let none: Vec<_> = (0..10).map(|group| [group, 0]).collect();
+    assert_eq!(answer(&tables, sql, 1 << 30), serde_json::json!(none));
 }

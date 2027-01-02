@@ -47,7 +47,7 @@ use jobs::{
 };
 #[cfg(not(feature = "vortex"))]
 use temp::TempPath;
-use wcol::native_job::{run_job, run_job_on, Runner};
+use wcol::native_job::{run_job, run_job_within, Runner};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{

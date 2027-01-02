@@ -528,12 +528,12 @@ fn footers_statistics_are_none_of_an_iceberg_table() {
     let body = r#"{"sources":{"t":{"iceberg":{"catalog":"c","namespace":"db","table":"t"}}},"sql":"SELECT COUNT(*) FROM t","output":{"format":"json"}}"#;
     let files = [TableFile::Parquet(tiny())];
     let host = PlanRequest {
-        iceberg: vec![IcebergTable {
+        iceberg: vec![Arc::new(IcebergTable {
             columns: Vec::new(),
             files: 1,
             deleted: vec![vec![0]],
             partitioned: Vec::new(),
-        }],
+        })],
         statistics: vec![table_statistics("t", &files)],
         ..request(job_sources(body).unwrap().0, vec![tiny()], 1)
     };

@@ -81,10 +81,7 @@ fn rows_past_their_limit_are_no_failure() {
             answer,
             ..Runner::new(&sources, executor)
         };
-        let ran = run_job_on(&on, &request, &job, |exec, tables| {
-            on.run_graph(exec, tables)
-        });
-        ran.map(|ran| ran.map(drop))
+        run_job_within(&on, &request, &job).map(|ran| ran.map(drop))
     };
     for executor in executors() {
         assert_eq!(run(&file, u64::MAX, executor), Ok(Ok(())), "{executor:?}");

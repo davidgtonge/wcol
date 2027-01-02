@@ -19,8 +19,9 @@ use warehouse::TOKEN;
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_data::stop::Until;
-use wcol_server::engine::{Engine, Limits};
-use wcol_server::tables::{Table, Version};
+use wcol_server::query::{Limits, Opened};
+use wcol_tables::engine::Engine;
+use wcol_tables::tables::{Table, Version};
 
 const LIMITS: Limits = Limits {
     workers: 2,
@@ -46,8 +47,8 @@ fn files(name: &str, files: &[&Path]) -> Table {
 }
 
 fn rows(engine: &Engine, tables: &[Version], sql: &str) -> WcolResult<Value> {
-    let planned = engine.plan(tables, sql.into(), LIMITS, &Until::Never)?;
-    let answer = planned.run(LIMITS.workers)??;
+    let query = Opened::new(engine, tables, sql.into(), LIMITS, &Until::Never)?;
+    let answer = query.plan()?.run(LIMITS.workers, &Until::Never)??;
     let answer: Value = serde_json::from_str(&answer.json).unwrap();
     Ok(answer["rows"].clone())
 }
@@ -279,8 +280,9 @@ fn a_query_that_has_its_rows_waits_for_no_others() {
         ..LIMITS
     };
     let versions = [version];
-    let planned = (engine.plan(&versions, sql.into(), limits, &Until::Never)).unwrap();
-    planned.run(limits.workers).unwrap().unwrap();
+    let query = Opened::new(&engine, &versions, sql.into(), limits, &Until::Never).unwrap();
+    let ran = query.plan().unwrap().run(limits.workers, &Until::Never);
+    ran.unwrap().unwrap();
     assert!(began.elapsed() < SILENT / 2, "{:?}", began.elapsed());
 }
 

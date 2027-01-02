@@ -15,6 +15,9 @@ export { WcolError } from './error.js';
  *
  * A column of some of an answer's rows.
  * @typedef {{ column: Named, valid: Uint8Array, values: Parts[1], ends: Parts[2] }} Sent
+ *
+ * How an answer comes (`Answer` of `rust/wcol-nodejs/src/run.rs`).
+ * @typedef {'rows' | 'columns' | 'arrow'} Form
  */
 
 const ARRAYS = {
@@ -154,6 +157,17 @@ function batch(rows, columns) {
 }
 
 /**
+ * The bytes of an answer as an Arrow IPC stream, each batch's in an array of its own.
+ * @param {AsyncIterable<Answered>} events
+ */
+async function* pieces(events) {
+  for await (const event of events) {
+    const [, , bytes] = /** @type {['batch', rows: number, bytes: ArrayBuffer]} */ (event);
+    yield new Uint8Array(bytes);
+  }
+}
+
+/**
  * Rows one at a time out of batches of them. An async generator would do this in two lines, and
  * take twice as long to hand over a row.
  * @implements {AsyncIterableIterator<Row>}
@@ -187,6 +201,8 @@ class Rows {
 
   async #take() {
     while (this.#at >= this.#rows.length) {
+      // These are all read: let them go now, not once the next batch is here.
+      this.#rows = [];
       const { value, done } = await this.#batches.next();
       if (done) return { value: undefined, done };
       this.#rows = value;
@@ -207,12 +223,12 @@ class Query {
   #run;
   #read = false;
 
-  /** @param {(form: 'rows' | 'columns') => AsyncIterable<Answered>} run gives its events */
+  /** @param {(form: Form) => AsyncIterable<Answered>} run gives its events */
   constructor(run) {
     this.#run = run;
   }
 
-  #once(/** @type {'rows' | 'columns'} */ form) {
+  #once(/** @type {Form} */ form) {
     if (this.#read) throw new TypeError('This query was read before: call query() again.');
     this.#read = true;
     return this.#run(form);
@@ -231,22 +247,27 @@ class Query {
   columns() {
     return batches(this.#once('columns'), () => batch);
   }
+
+  arrow() {
+    return pieces(this.#once('arrow'));
+  }
 }
 
 /**
  * A query whose rows are `R`: its caller says what they are, and nothing here checks it.
  * @template R
- * @param {(form: 'rows' | 'columns') => AsyncIterable<Answered>} run
+ * @param {(form: Form) => AsyncIterable<Answered>} run
  * @returns {QueryOf<R>}
  */
 const queryOf = (run) => /** @type {QueryOf<R>} */ (new Query(run));
 
 /**
- * A connection to `tables`, as `index.d.ts` takes them.
+ * A connection to `tables`, as `index.d.ts` takes them, for `places` queries at once.
  * @param {Tables} tables
  * @param {Files} files
+ * @param {number} places
  */
-function opened(tables, { remote = false }) {
+function opened(tables, { remote = false }, places) {
   if (typeof remote !== 'boolean') throw new TypeError('remote must be true or false.');
   const named = Object.entries(tables).map(([name, given]) => {
     /** @type {Table} */
@@ -255,22 +276,32 @@ function opened(tables, { remote = false }) {
     return [name, [files].flat(), types];
   });
   if (named.length === 0) throw new TypeError('A query reads at least one table.');
-  return new Connection(named, remote);
+  return new Connection(named, remote, places);
 }
 
-/**
- * What a query runs within, as the add-on takes it: without `memory`, one of `parts` parts of what
- * the process may use.
- * @param {Limits} limits
- * @param {number} parts
- */
-function limitsOf({ threads, memory }, parts) {
-  for (const [name, value] of Object.entries({ threads, memory })) {
+/** Refuses any of `counts`, options by their names, that is not one. */
+function checkCounts(/** @type {{ [name: string]: number | undefined }} */ counts) {
+  for (const [name, value] of Object.entries(counts)) {
     if (value !== undefined && !(Number.isSafeInteger(value) && value > 0)) {
       throw new TypeError(`${name} must be a whole number above 0.`);
     }
   }
-  return { threads, memory: memory === undefined ? { part: parts } : { bytes: memory } };
+}
+
+/**
+ * What each of `places` queries at once runs within, as the add-on takes it: an even part of
+ * `threads`, if they are given, and of `memory`, or without that, of one of `parts` parts of what
+ * the process may use.
+ * @param {Limits} limits
+ * @param {number} parts
+ * @param {number} places
+ */
+function limitsOf({ threads, memory }, parts, places) {
+  checkCounts({ threads, memory });
+  return {
+    threads: threads && Math.max(1, Math.floor(threads / places)),
+    memory: memory === undefined ? { part: parts * places } : { bytes: Math.floor(memory / places) },
+  };
 }
 
 /**
@@ -322,10 +353,11 @@ function asked(sql, params = []) {
  * @param {ConnectOptions} [options]
  * @returns {Connected}
  */
-export function connect(tables, options = {}) {
-  const connection = opened(tables, options);
-  // Its queries never run together, so one may use more than each of `query`'s, which may.
-  const limits = limitsOf(options, 2);
+export function connect(tables, { concurrency = 1, ...options } = {}) {
+  checkCounts({ concurrency });
+  const connection = opened(tables, options, concurrency);
+  // No more of its queries run together, so they may use more than each of `query`'s.
+  const limits = limitsOf(options, 2, concurrency);
   return {
     query(sql, { params, signal } = {}) {
       const request = { ...asked(sql, params), ...limits };
@@ -343,8 +375,8 @@ export function connect(tables, options = {}) {
  * @returns {QueryOf<R>}
  */
 export function query(tables, sql, { params, signal, ...options } = {}) {
-  const connection = opened(tables, options);
-  const request = { ...asked(sql, params), ...limitsOf(options, 4) };
+  const connection = opened(tables, options, 1);
+  const request = { ...asked(sql, params), ...limitsOf(options, 4, 1) };
   return queryOf(async function* (form) {
     try {
       yield* connection.events({ ...request, form }, signal);

@@ -24,7 +24,7 @@ use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{HostAnswer, HostOp, RunParts};
 use wcol_host::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::job::{source_type, Job, PlannerHints};
+use wcol_plan::plan::job::{source_type, Job, PlannerHints, TableLocation};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
 use wcol_plan::plan::ExecutionPlan;
 
@@ -171,7 +171,7 @@ pub fn staged_tables_answer<'a>(
     };
     let named = |(name, paths): &(&'a str, Vec<PathBuf>)| NativeTable {
         name,
-        files: paths.len(),
+        location: TableLocation::Host { files: paths.len() },
         types: (types(name).iter())
             .map(|&(column, ty)| (column.into(), source_type(ty).expect("a source's type")))
             .collect(),

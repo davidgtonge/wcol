@@ -17,6 +17,7 @@ on:
       - rust/wcol-parquet/**
       - rust/wcol-plan/**
       - rust/wcol-predicate/**
+      - rust/wcol-snappy/**
       - rust/Cargo.toml
   pull_request:
     paths: *paths

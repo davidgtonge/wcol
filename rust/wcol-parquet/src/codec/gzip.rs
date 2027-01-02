@@ -5,7 +5,6 @@
 use miniz_oxide::inflate::core::{decompress as inflate, inflate_flags, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
 
-use super::{gather, Held};
 use crate::bytes::le;
 use crate::Malformed;
 
@@ -26,6 +25,13 @@ pub(super) enum Stage {
     Trailer { from: usize },
     /// Nothing, or another member.
     End,
+}
+
+/// The bytes of a header's or trailer's field cut by the end of a piece.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Held {
+    bytes: [u8; 10],
+    len: usize,
 }
 
 /// Take the next piece of the gzip members, `input`, into `out` after its first `*written` bytes.
@@ -189,6 +195,27 @@ fn inflate_piece(
         TINFLStatus::HasMoreOutput => Err(Malformed::PageSize),
         _ => Err(Malformed::Gzip),
     }
+}
+
+/// The next `n` bytes, at most 10, from `input` after any held from earlier pieces; `None`,
+/// holding them, when `input` ends first.
+fn gather(held: &mut Held, input: &mut &[u8], n: usize) -> Option<[u8; 10]> {
+    let mut bytes = [0; 10];
+    if held.len == 0 {
+        if let Some((first, rest)) = input.split_at_checked(n) {
+            bytes[..n].copy_from_slice(first);
+            *input = rest;
+            return Some(bytes);
+        }
+    }
+    let k = (n - held.len).min(input.len());
+    held.bytes[held.len..held.len + k].copy_from_slice(&input[..k]);
+    (held.len, *input) = (held.len + k, &input[k..]);
+    if held.len < n {
+        return None;
+    }
+    held.len = 0;
+    Some(held.bytes)
 }
 
 #[cfg(test)]

@@ -12,12 +12,13 @@ Each crate builds only on the WCOL crates listed beside it. `tests/architecture.
 wcol-data             nothing of WCOL's
 wcol-iceberg          nothing of WCOL's
 wcol-delta            wcol-iceberg, wcol-data
+wcol-snappy           nothing of WCOL's
 wcol-http             nothing of WCOL's
 wcol-remote           wcol-data (its errors)
 wcol-cache            wcol-data (its errors)
 wcol-aggregate        wcol-data (the WCS1 envelope only)
 wcol-predicate        wcol-data
-wcol-parquet          wcol-data, wcol-predicate
+wcol-parquet          wcol-data, wcol-predicate, wcol-snappy
 wcol-vortex           wcol-data
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg, wcol-delta
@@ -45,6 +46,8 @@ wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 **[`wcol-data`](../rust/wcol-data/)** holds the representations every other crate shares: batches and their column views, dictionaries, the selection mask's layout, the column catalog, dates, and the wire that data travels on (WCS1 frames, and the row-frame and dictionary-frame payloads). The error type and its classes, `WcolError` and `ErrorClass`, are here too (`src/error.rs`), and `Until`, which says how long work is wanted (`src/stop.rs`).
 
 **[`wcol-predicate`](../rust/wcol-predicate/)** is the predicate vocabulary (`Predicate`), its compilation, and the kernels that evaluate a predicate over a batch into a selection mask. The planner writes predicates and task programs carry them.
+
+**[`wcol-snappy`](../rust/wcol-snappy/)** compresses and decompresses raw Snappy blocks, in buffers that its caller gives. It allocates nothing and knows nothing of Parquet. `wcol-parquet` decompresses pages with it. The Parquet writer's pages are still compressed by `compact-parquet-thrift`, whose own copy of the compressor goes once it is built on this crate.
 
 **[`wcol-parquet`](../rust/wcol-parquet/)** is the scanner and the Parquet writer. It decodes column chunks into batches within one memory budget, sized when the scanner is built. It does no I/O: the host performs the reads it asks for. It also holds the footer reader and the footer plan that the planner reads. Its own notes are in `rust/wcol-parquet/docs/`.
 

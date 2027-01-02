@@ -1417,6 +1417,7 @@ dependencies = [
  "wcol-data",
  "wcol-parquet",
  "wcol-predicate",
+ "wcol-snappy",
  "xxhash-rust",
  "zstd-safe",
  "zstd-sys",
@@ -1519,6 +1520,10 @@ dependencies = [
  "wcol-remote",
  "wcol-request",
 ]
+
+[[package]]
+name = "wcol-snappy"
+version = "0.1.0"
 
 [[package]]
 name = "wcol-vortex"

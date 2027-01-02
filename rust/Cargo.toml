@@ -21,6 +21,7 @@ members = [
   "wcol-remote",
   "wcol-aggregate",
   "wcol-parquet",
+  "wcol-snappy",
   "wcol-iceberg",
   "wcol-delta",
   "wcol-predicate",
@@ -59,6 +60,8 @@ strip = true
 # Scanner v2's differential tests decode the hits subset with both scanners. At opt-level 1 they
 # finish in seconds rather than minutes, with overflow checks and debug assertions still on.
 [profile.dev.package.wcol-parquet]
+opt-level = 1
+[profile.dev.package.wcol-snappy]
 opt-level = 1
 [profile.dev.package.compact-parquet-thrift]
 opt-level = 1

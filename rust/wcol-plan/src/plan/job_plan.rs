@@ -691,7 +691,7 @@ pub struct PlanRequest {
     pub statistics: Vec<Option<Arc<ParquetMetadataCatalog>>>,
     /// The job's Iceberg tables, in the order it names them: their data files are among those
     /// objects, where the job names the table.
-    pub iceberg: Vec<IcebergTable>,
+    pub iceberg: Vec<Arc<IcebergTable>>,
     /// The Iceberg table the job appends to, if it does.
     pub append: Option<AppendTarget>,
     /// The planned bytes a scan is worth, in place of the planner's own.

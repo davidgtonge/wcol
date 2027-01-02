@@ -21,7 +21,9 @@ use wcol_lake::Lake;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::config::{Config, Credentials};
 use wcol_remote::s3::S3;
-use wcol_tables::engine::{Engine, Limits};
+use wcol_server::query::{Limits, Opened};
+use wcol_tables::engine::Engine;
+use wcol_tables::lake;
 use wcol_tables::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_tables::tables::Table;
 
@@ -49,7 +51,7 @@ fn main() {
             };
             run(&engine, 0);
             cold_mib =
-                engine.lake().expect("its lake").s3.usage().bytes as f64 / f64::from(1 << 20);
+                engine.lake().expect("its lake").s3().usage().bytes as f64 / f64::from(1 << 20);
 
             let (engine, file) = open(address);
             // What it reads is in the metadata and footers.
@@ -91,8 +93,8 @@ fn ask(engine: &Engine, sql: &str) -> Value {
         ahead: CACHE / 2,
     };
     let answer = (engine.locate(&hits, None, &Until::Never))
-        .and_then(|hits| engine.plan(&[hits], sql.into(), limits, &Until::Never))
-        .and_then(|planned| planned.run(WORKERS))
+        .and_then(|hits| Opened::new(engine, &[hits], sql.into(), limits, &Until::Never))
+        .and_then(|query| query.plan()?.run(WORKERS, &Until::Never))
         .expect(sql)
         .expect("an answer of any size");
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");
@@ -123,7 +125,7 @@ fn open(address: &str) -> (Engine, File) {
         ),
     };
     let lake = Lake::new(catalog, S3::new(config, STORE_REQUESTS));
-    let remote = Some(Remote::new(Some(lake), blocks));
+    let remote = Some(Remote::new(Some(lake::Lake::new(lake)), blocks));
     (Engine { remote }, file)
 }
 

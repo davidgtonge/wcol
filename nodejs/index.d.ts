@@ -129,6 +129,12 @@ export interface Query<R = Row> extends AsyncIterable<R> {
   all(): Promise<R[]>;
   /** The answer in batches of typed arrays. */
   columns(): AsyncIterableIterator<Batch>;
+  /**
+   * The answer as the bytes of an Arrow IPC stream, which `tableFromIPC` of `apache-arrow` reads,
+   * a batch in each array. The first has the schema too, also of an answer of no rows. What each
+   * type is there: https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md#types-of-an-answer
+   */
+  arrow(): AsyncIterable<Uint8Array>;
 }
 
 /**

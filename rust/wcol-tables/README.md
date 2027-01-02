@@ -1,6 +1,6 @@
 # wcol-tables
 
-Keeps tables open between queries, and answers queries over them. A table is of Parquet or CSV files
+Keeps tables open between queries, and opens them for each query. A table is of Parquet or CSV files
 on this machine, of Parquet files in S3 or at URLs, or an Iceberg one of a catalog's. What is read of
 files elsewhere goes through one cache on local disk. It is a crate of its own because that is the
 same for every program that stays up between queries, whether it is a server or not. It is internal to
@@ -8,11 +8,13 @@ WCOL, is not published, and promises no stable interface.
 
 ## Where to start
 
-- **`engine::Engine`** says what a table is now (`read`), and plans and runs a query over tables as
-  they were then, on [`wcol`](../wcol)'s native host.
+- **`engine::Engine`** says what a table is now (`read`), and opens tables as they were then for one
+  query (`open`). What it gives is a [`wcol`](../wcol) query's `Tables`, and `wcol` plans and runs it.
 - **`tables`** says what tables there are, and what one version of each is.
-- **`remote`** reads files elsewhere through the cache. `footers` keeps those of Iceberg tables' files
-  in memory.
+- **`remote`** reads files elsewhere through the cache.
+- **`lake`** opens the Iceberg tables of a catalog, and keeps the footers of their files in memory. It
+  needs the feature `iceberg`, which is off unless asked for: without it there is no such table, and
+  `no_lake.rs` is in its place.
 - **`prefetch.rs`** fetches ahead what a query's scans may read.
 
 It does nothing of its own between calls. Who uses it says when a table is looked at again, how many
@@ -27,7 +29,7 @@ it.
 From `rust/`:
 
 ```sh
-cargo test -p wcol-tables
+cargo test -p wcol-tables --features iceberg
 ```
 
 Most of what it does is tested with [`wcol-server`](../wcol-server), in its `tests/files.rs` and

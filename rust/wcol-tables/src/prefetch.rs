@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use wcol_cache::{blocks_of, runs, BLOCK_BYTES};
 use wcol_data::stop::{Switch, Until};
@@ -100,40 +101,49 @@ pub fn requests(exec: &ExecutionPlan, is_read: impl Fn(usize) -> bool, most: u64
     requests
 }
 
-/// What `work` gives, with `requests` fetched beside it for as long as it runs, also if it panics.
-pub fn beside<R: Sync, T>(
-    requests: &[R],
-    fetch: impl Fn(&R, &Until) + Sync,
-    work: impl FnOnce() -> T,
-) -> T {
-    let (next, ended) = (AtomicUsize::new(0), Ended::default());
-    let until = ended.0.until();
-    let fetches = || {
-        while !until.is_over() {
-            let Some(request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                break;
-            };
-            fetch(request, &until);
-        }
-    };
-    thread::scope(|scope| {
-        // Dropped before the scope waits for its threads.
-        let _ended = ended;
-        for _ in 0..PREFETCHES.min(requests.len()) {
-            // Without one, less is fetched ahead.
-            let _ = thread::Builder::new().spawn_scoped(scope, fetches);
-        }
-        work()
-    })
+/// Requests that are fetched, several at once, until this is dropped: none goes on after that.
+pub struct Fetching {
+    ended: Switch,
+    threads: Vec<JoinHandle<()>>,
 }
 
-/// Sets its switch when it is dropped.
-#[derive(Default)]
-struct Ended(Switch);
+impl Fetching {
+    /// Begin to `fetch` each of `requests`, in their order.
+    pub fn begin<R: Send + Sync + 'static>(
+        requests: Vec<R>,
+        fetch: impl Fn(&R, &Until) + Send + Sync + 'static,
+    ) -> Self {
+        let ended = Switch::default();
+        let count = PREFETCHES.min(requests.len());
+        let shared = Arc::new((requests, AtomicUsize::new(0), fetch));
+        let begin = |_| {
+            let (shared, until) = (Arc::clone(&shared), ended.until());
+            let fetches = move || {
+                let (requests, next, fetch) = &*shared;
+                while !until.is_over() {
+                    let Some(request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    fetch(request, &until);
+                }
+            };
+            // Without one, less is fetched ahead.
+            thread::Builder::new().spawn(fetches).ok()
+        };
+        Self {
+            threads: (0..count).filter_map(begin).collect(),
+            ended,
+        }
+    }
+}
 
-impl Drop for Ended {
+impl Drop for Fetching {
     fn drop(&mut self) {
-        self.0.set();
+        self.ended.set();
+        for thread in self.threads.drain(..) {
+            // Where one panicked, less was fetched ahead.
+            let _ = thread.join();
+        }
     }
 }
 
@@ -152,7 +162,7 @@ mod tests {
     use wcol_plan::plan::job_plan::{JobPlan, JsonGraph, PlanRequest};
     use wcol_plan::plan::ExecutionPlan;
 
-    use super::{beside, chunks, requests, BLOCK_BYTES};
+    use super::{chunks, requests, Fetching, BLOCK_BYTES};
 
     /// Two scans that may take each other's row groups both list all five, in the file's order,
     /// and begin at the fronts of their queues.
@@ -163,16 +173,16 @@ mod tests {
             "/../../data/hits_subset_500k.parquet"
         );
         let file = File::open(path).unwrap();
-        let table = NativeTable {
-            name: "hits",
-            files: 1,
-            types: Vec::new(),
-        };
         let sql = "SELECT URL, COUNT(*) FROM hits GROUP BY URL";
         let request = PlanRequest {
             max_nodes: 2,
             batch_rows: 8192,
-            job: json_job(&[table], sql, 10, PlannerHints::native(None)),
+            job: json_job(
+                &[NativeTable::one("hits")],
+                sql,
+                10,
+                PlannerHints::native(None),
+            ),
             files: vec![table_file(path.as_ref(), &file).unwrap()],
             iceberg: Vec::new(),
             append: None,
@@ -209,17 +219,18 @@ mod tests {
         for panics in [false, true] {
             let began = Instant::now();
             let (begun, fetching) = mpsc::channel();
-            let fetch = |_: &(), until: &Until| {
+            let fetch = move |_: &(), until: &Until| {
                 begun.send(()).unwrap();
                 while !until.is_over() && began.elapsed() < SILENT {
                     thread::sleep(Duration::from_millis(1));
                 }
             };
             let work = || {
+                let _fetching = Fetching::begin(vec![()], fetch);
                 fetching.recv().unwrap();
                 assert!(!panics, "a fault");
             };
-            let ran = catch_unwind(AssertUnwindSafe(|| beside(&[()], fetch, work)));
+            let ran = catch_unwind(AssertUnwindSafe(work));
             assert_eq!(ran.is_err(), panics);
             assert!(began.elapsed() < SILENT / 2, "{:?}", began.elapsed());
         }

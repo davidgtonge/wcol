@@ -4,15 +4,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use wcol_data::stop::Until;
-
 use crate::napi::Js;
 
 /// Batches a query makes before its reader has taken any: one to read and one on its way.
 const AHEAD: usize = 2;
 
 /// A batch as JavaScript gets it: its count of rows, then three values a column
-/// ([`column`](crate::values::column)).
+/// ([`column`](crate::values::column)), or the bytes of an Arrow IPC stream
+/// ([`arrow::stream`](crate::arrow::stream)), which has its columns in it.
 pub type Values = Vec<Js>;
 
 /// How far a query may run, and the batches its reader has not taken. It waits here before each
@@ -48,9 +47,9 @@ impl Gate {
         self.between.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What the run is wanted until.
-    pub fn until(&self) -> Until {
-        Until::from(Arc::clone(&self.stopped))
+    /// Set once nobody reads on: what the run is wanted until.
+    pub fn stopped(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stopped)
     }
 
     /// The first batch its reader has not taken, which makes room for another.

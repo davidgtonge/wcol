@@ -36,7 +36,7 @@ table is called `hits`. It can also read several tables and write Parquet files:
 
 ## Reading an answer
 
-Nothing runs until you read the answer. You can read it once, in one of three ways.
+Nothing runs until you read the answer. You can read it once, in one of four ways.
 
 ```js
 // A row at a time. The query waits for you, so a large answer does not fill memory.
@@ -50,12 +50,33 @@ for await (const { rows, columns } of query(tables, sql).columns()) {
   const { name, type, values, valid } = columns[0];
   // valid[i] is 0 where row i is NULL
 }
+
+// The bytes of an Arrow stream: see below.
+query(tables, sql).arrow();
 ```
 
 Leave the loop early, with `break` or an error, and the query stops.
 
 Between two batches Node.js has a turn for your timers and requests, whichever way you read. A batch
 has up to some 60,000 rows, which may take 50 ms to bring into JavaScript.
+
+### As Arrow
+
+`arrow()` gives the answer as an [Arrow](https://arrow.apache.org) IPC stream, in `Uint8Array`s, a
+batch of rows in each. Any Arrow library reads it, and for text it is many times as fast as rows:
+
+```js
+import { tableFromIPC } from 'apache-arrow'; // a package of its own, if you want it
+const table = await tableFromIPC(query(tables, sql).arrow());
+
+// Or into a file, or an HTTP response.
+await pipeline(query(tables, sql).arrow(), createWriteStream('answer.arrows'));
+```
+
+- **Types** are those of [this table](https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md#types-of-an-answer).
+- **A `SUM` of integers** is a decimal of 128 bits, which `apache-arrow` gives as four integers of 32.
+  `CAST(SUM(x) AS DOUBLE)` gives a `number`.
+- **An answer of no rows** still has its schema.
 
 ## Parameters
 
@@ -247,7 +268,7 @@ Node.js 22.12 or later, on:
 On x64 the CPU needs AVX2: Intel since 2013, AMD since 2015. Electron does not work, as it does not
 let an add-on share its memory.
 
-WCOL does not read from a `Buffer`, and it does not return Arrow yet.
+WCOL does not read from a `Buffer`.
 
 ## Licence
 

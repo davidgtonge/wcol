@@ -9,7 +9,7 @@ use super::lower::same_name;
 use super::nest_join::reads_only;
 use super::order_joins::{is_plain, keeps, JoinGraph, Leaf, Link};
 use super::walk::{children, exprs, exprs_mut, nested, nested_mut, visit_mut};
-use super::{Expr, Ident, KeyKind, MostValues, Source, Subquery, Written};
+use super::{Expr, Ident, KeyKind, MostValues, Source, Subquery, TableShape, Written};
 use std::ops::Range;
 
 /// The rows a set has to keep from the join for each row its steps read, beside what waiting for
@@ -170,15 +170,23 @@ pub(super) fn is_near(between: f64, leaf: &Leaf<'_, '_>) -> bool {
 /// What `expr` is as a join's key, and how many values there are from its least to its greatest where
 /// that is known, if it is a column of the table that `leaf` is.
 pub(super) fn key_column(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> Option<(KeyKind, Option<f64>)> {
-    let (Expr::Qualified { column, .. }, Some(shape)) = (expr, leaf.shape) else {
-        return None;
-    };
-    let named = |name: &&str| same_name(Ident(name), *column);
-    let at = shape.columns.iter().position(named)?;
+    let (shape, at) = column_of(expr, leaf)?;
     Some((
         (shape.key)(at)?,
         (shape.values)(at).map(|values| values as f64),
     ))
+}
+
+/// The table that `leaf` is, and the place of its column that `expr` is.
+pub(super) fn column_of<'s>(
+    expr: &Expr<'_>,
+    leaf: &Leaf<'_, 's>,
+) -> Option<(&'s TableShape<'s>, usize)> {
+    let (Expr::Qualified { column, .. }, Some(shape)) = (expr, leaf.shape) else {
+        return None;
+    };
+    let named = |name: &&str| same_name(Ident(name), *column);
+    Some((shape, shape.columns.iter().position(named)?))
 }
 
 /// [`Subquery::most`] of nested query `id` of `query`: `None` of one that no join implies.

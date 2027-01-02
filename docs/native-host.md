@@ -708,9 +708,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   it is over by (above), and else refused with its own sum. A count the job fixes (`hashReducers`)
   stays, and so does the count of scans.
   - **Steps that only save time are given up last:** the sets that joins imply, the small tables that
-    scans look rows up in, and groups made before a join. They take memory. A job that is refused
-    with them runs again from its first graph with none (`run_steps`): which steps a job has depends
-    on them, so the rows that steps gave with them fit no plan without.
+    scans look rows up in, and groups made before a join. They take memory, and may compute of rows
+    that the query's joins drop, where a text may be no number. A job that has a step fail for either
+    with them, or whose last graph has no room for its floors, runs again from its first graph with
+    none (`run_steps`): which steps a job has depends on them, so the rows that steps gave with them
+    fit no plan without. A last graph that runs out part-way is refused, as its rows may have been
+    given out: within a few MiB of the least memory, a query may need more with them.
   - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an
     unordered `LIMIT` keeps, the last digits of a sum of floats, and how many files an export to a
     folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.

@@ -1,5 +1,6 @@
 use super::super::{parse_query, KeyKind, Names, TableShape};
 use super::*;
+use wcol_data::catalog::PhysicalType;
 
 fn tables() -> Vec<TableShape<'static>> {
     let table = |name, columns: &[&'static str]| TableShape {
@@ -8,7 +9,7 @@ fn tables() -> Vec<TableShape<'static>> {
         #[cfg(feature = "trino")]
         alike: Vec::new(),
         key: Box::new(|_| Some(KeyKind::Integer)),
-        is_bytes: vec![false; columns.len()],
+        stored: vec![PhysicalType::Int64; columns.len()],
         rows: 1,
         values: Box::new(|_| None),
     };

@@ -1,8 +1,9 @@
 use super::super::{arrange, parse_query, KeyKind, Names, TableShape};
 use super::*;
+use wcol_data::catalog::PhysicalType;
 
 /// TPC-H's shapes, the rows of scale 1, each key's values those of the table it numbers, and a key
-/// drawn at random in `lineitem`, `orders` and `part`. Where keys are `repeated`, each has one value
+/// drawn at random in `lineitem`, `orders` and `part`, and `ls` again as an INT32. Where keys are `repeated`, each has one value
 /// fewer than the table it numbers has rows, so that no join looks those up.
 fn tables(repeated: bool) -> Vec<TableShape<'static>> {
     let spread = |values: u64| match values {
@@ -18,7 +19,12 @@ fn tables(repeated: bool) -> Vec<TableShape<'static>> {
             #[cfg(feature = "trino")]
             alike: Vec::new(),
             key: Box::new(|_| Some(KeyKind::Integer)),
-            is_bytes: vec![false; columns.len()],
+            stored: (columns.iter())
+                .map(|(name, _)| match *name {
+                    "li" => PhysicalType::Int32,
+                    _ => PhysicalType::Int64,
+                })
+                .collect(),
             rows,
             values: Box::new(move |at| Some(values[at])),
         }
@@ -32,6 +38,7 @@ fn tables(repeated: bool) -> Vec<TableShape<'static>> {
                 ("ls", 10_000),
                 ("lp", 300_000),
                 ("lw", 1 << 62),
+                ("li", 10_000),
             ],
         ),
         table(

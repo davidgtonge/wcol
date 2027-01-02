@@ -53,6 +53,8 @@ fn a_join_stays_where_a_row_may_find_several() {
         "lineitem, orders WHERE lw = ow",
         // An expression, whose values nothing tells.
         "lineitem, supplier WHERE ls = sk + 1",
+        // A narrower key, in whose type `sk * 100000` may have no room.
+        "lineitem, supplier WHERE li = sk",
         "lineitem LEFT JOIN supplier ON ls = sk",
     ] {
         let sql = format!("SELECT COUNT(*) FROM {from}");

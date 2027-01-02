@@ -333,6 +333,23 @@ fn an_exists_rows_are_tested_for_the_keys_it_is_asked_of() {
     implies_within(&sql, &[&test]);
 }
 
+/// What a query asks of a table that is not INNER JOINed by its own name is not asked of the
+/// subquery's table of that name.
+#[test]
+fn a_subquerys_table_is_not_the_outer_one_of_its_name() {
+    let test = "lineitem.lp IN (SELECT \"#o5\".pk FROM part AS \"#o5\" WHERE \"#o5\".pn = 7)";
+    for joined in [
+        "part, (SELECT oc, od FROM orders) AS orders WHERE orders.oc = pk",
+        "supplier LEFT JOIN orders ON oc = sk JOIN part ON pk = sk WHERE sn > 0",
+    ] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM {joined} AND orders.od = 1 AND pn = 7 \
+             AND EXISTS (SELECT * FROM lineitem, orders WHERE lo = ok AND lp = pk)"
+        );
+        implies_within(&sql, &[test]);
+    }
+}
+
 /// TPC-H's query 21: two EXISTS of one table gain the same test, names and all, as one read of it
 /// then still finds both's rows.
 #[test]

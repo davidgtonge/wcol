@@ -324,10 +324,10 @@ impl ParquetMetadataCatalog {
         columns.try_fold(0, |sum: u64, id| Some(sum.saturating_add(bytes(id)?)))
     }
 
-    /// A computed column's physical type (BYTE_ARRAY for text, DOUBLE for floats, else
-    /// INT64), its distinct bound and its range, from its inputs' among `computed`. Arithmetic
-    /// that may overflow has no range: the scan checks each row. A mapped text column has at
-    /// most its input's values, and a `CASE` its values' together.
+    /// A computed column's physical type (a looked-up one's own, BYTE_ARRAY for text, DOUBLE for
+    /// floats, else INT64), its distinct bound and its range, from its inputs' among `computed`.
+    /// Arithmetic that may overflow has no range: the scan checks each row. A mapped text column has
+    /// at most its input's values, and a `CASE` its values' together.
     fn computed_statistics(
         &self,
         expr: &ColumnExpr,
@@ -433,10 +433,15 @@ impl ParquetMetadataCatalog {
                 (parts.iter().try_fold(1, product), None)
             }
         };
-        let physical = match expr.ty() {
-            Type::Text => PhysicalType::ByteArray,
-            Type::Int => PhysicalType::Int64,
-            Type::Float => PhysicalType::Double,
+        let found = match expr {
+            ColumnExpr::Found { of, column, .. } => of.column(*column),
+            _ => None,
+        };
+        let physical = match (found, expr.ty()) {
+            (Some(found), _) => found.typed.physical,
+            (None, Type::Text) => PhysicalType::ByteArray,
+            (None, Type::Int) => PhysicalType::Int64,
+            (None, Type::Float) => PhysicalType::Double,
         };
         (physical, distinct, range)
     }

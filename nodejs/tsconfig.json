@@ -10,6 +10,8 @@
     "lib": ["es2023"],
     "types": ["node"]
   },
+  // `include` passes over a file that has its types beside it.
+  "files": ["index.js"],
   "include": ["*.js", "examples/*.js", "index.d.ts", "test/types.ts"],
   "exclude": ["pack.js"]
 }

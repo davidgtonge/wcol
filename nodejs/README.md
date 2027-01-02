@@ -237,6 +237,9 @@ query(tables, sql, {
 
 - `memory` is for one query. Five queries at once may use five times as much. A connection's is for
   [all its queries together](#several-queries-at-once), and so are its `threads`.
+- The process takes more than `memory`: up to 150 MiB more in our runs on Linux with 4 cores, about 60
+  of them for Node.js itself. In a container, leave 256 MiB beside it: 1,280 MiB in all for a `memory`
+  of 1 GiB. Rows that you keep come on top.
 - What queries have freed goes back to the system a second after the last one ends.
 - Past its memory, a query writes to temporary files. If it cannot, it is refused.
 - Integer columns that hold dates can be named:

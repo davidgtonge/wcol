@@ -73,20 +73,17 @@ pub struct NamedObject {
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobRequest {
     CreateModel {
-        idempotency_key: Option<String>,
         name: String,
         options: KMeansOptions,
         source: NamedObject,
         query_sql: String,
     },
     Json {
-        idempotency_key: Option<String>,
         sources: Vec<NamedObject>,
         sql: String,
         row_cap: u32,
     },
     Parquet {
-        idempotency_key: Option<String>,
         sources: Vec<NamedObject>,
         sql: Option<String>,
         to: ExportTo,
@@ -112,6 +109,8 @@ pub enum ExportFiles {
 /// A job: what it asks for, and its hints to the planner.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
+    /// The client's name for it: one it gives again is the same job.
+    pub idempotency_key: Option<String>,
     pub request: JobRequest,
     /// Its SQL's.
     pub dialect: Dialect,
@@ -199,20 +198,6 @@ impl JobRequest {
         }
     }
 
-    pub fn idempotency_key(&self) -> Option<&str> {
-        match self {
-            JobRequest::Json {
-                idempotency_key, ..
-            }
-            | JobRequest::CreateModel {
-                idempotency_key, ..
-            }
-            | JobRequest::Parquet {
-                idempotency_key, ..
-            } => idempotency_key.as_deref(),
-        }
-    }
-
     /// The tables the job reads, at least one, in the order their objects are listed to the host.
     pub fn sources(&self) -> &[NamedObject] {
         match self {
@@ -227,12 +212,20 @@ pub fn parse_job(body: &str) -> WcolResult<Job> {
     let value: Value =
         serde_json::from_str(body).map_err(|err| bad_input(format!("job json: {err}")))?;
     Ok(Job {
+        idempotency_key: parse_idempotency_key(value.get("idempotencyKey"))?,
         request: parse_request(&value)?,
         dialect: Dialect::default(),
         home: Vec::new(),
         now: parse_now(value.get("now"))?,
         hints: parse_hints(&value)?,
     })
+}
+
+fn parse_idempotency_key(key: Option<&Value>) -> WcolResult<Option<String>> {
+    match optional_string(key, "idempotencyKey")? {
+        Some(key) if key.is_empty() => Err(bad_input("idempotencyKey is empty")),
+        key => Ok(key),
+    }
 }
 
 /// The instant in a job body's `"now"`.
@@ -286,10 +279,6 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
     let obj = value
         .as_object()
         .ok_or_else(|| bad_input("job body must be an object"))?;
-    let idempotency_key = optional_string(obj.get("idempotencyKey"), "idempotencyKey")?;
-    if matches!(idempotency_key.as_deref(), Some("")) {
-        return Err(bad_input("idempotencyKey is empty"));
-    }
     let sql = optional_string(obj.get("sql"), "sql")?;
     let sql = sql.filter(|text| !text.trim().is_empty());
     let sources = parse_sources(obj.get("sources"))?;
@@ -328,7 +317,6 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
                 return Err(bad_input("invalid model name"));
             }
             return Ok(JobRequest::CreateModel {
-                idempotency_key,
                 name,
                 options,
                 source,
@@ -344,9 +332,9 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
         .and_then(Value::as_str)
         .ok_or_else(|| bad_input("output.format is required"))?;
     match format {
-        "json" => parse_json(idempotency_key, sql, sources, output),
-        "parquet" => parse_parquet(idempotency_key, sql, sources, output),
-        "iceberg" => parse_append(idempotency_key, sql, sources, output),
+        "json" => parse_json(sql, sources, output),
+        "parquet" => parse_parquet(sql, sources, output),
+        "iceberg" => parse_append(sql, sources, output),
         other => Err(bad_input(format!("unknown output format {other}"))),
     }
 }
@@ -388,7 +376,6 @@ pub(crate) fn bind_partition_columns(
 }
 
 fn parse_json(
-    idempotency_key: Option<String>,
     sql: Option<String>,
     sources: Vec<NamedObject>,
     output: &Value,
@@ -406,7 +393,6 @@ fn parse_json(
         Some(_) => return Err(bad_input("rowCap must be a whole number, 0 for no cap")),
     };
     Ok(JobRequest::Json {
-        idempotency_key,
         sources,
         sql,
         row_cap,
@@ -414,7 +400,6 @@ fn parse_json(
 }
 
 fn parse_parquet(
-    idempotency_key: Option<String>,
     sql: Option<String>,
     sources: Vec<NamedObject>,
     output: &Value,
@@ -461,13 +446,12 @@ fn parse_parquet(
             }
         };
     let to = ExportTo::Prefix { bucket, prefix };
-    export_request(idempotency_key, sql, sources, output, to, files)
+    export_request(sql, sources, output, to, files)
 }
 
 /// `{"format": "iceberg", "iceberg": {"catalog", "namespace", "table"}, "mode": "append"}`: the
 /// table is named as a source names one.
 fn parse_append(
-    idempotency_key: Option<String>,
     sql: Option<String>,
     sources: Vec<NamedObject>,
     output: &Value,
@@ -494,19 +478,11 @@ fn parse_append(
     }
     let name = parse_iceberg_name(&output["iceberg"], "output")?;
     let to = ExportTo::Append(name);
-    export_request(
-        idempotency_key,
-        sql,
-        sources,
-        output,
-        to,
-        ExportFiles::Partitioned,
-    )
+    export_request(sql, sources, output, to, ExportFiles::Partitioned)
 }
 
 /// An export to `to`, of files sized as `output` asks.
 fn export_request(
-    idempotency_key: Option<String>,
     sql: Option<String>,
     sources: Vec<NamedObject>,
     output: &Value,
@@ -527,7 +503,6 @@ fn export_request(
     let target_row_group_rows = u32::try_from(target_row_group_rows)
         .map_err(|_| bad_input("targetRowGroupRows does not fit"))?;
     Ok(JobRequest::Parquet {
-        idempotency_key,
         sources,
         sql,
         to,

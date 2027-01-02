@@ -64,7 +64,7 @@ fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "contents.css", "benchmarks.css", "docs.css", "walkthroughs.css", "walkthroughs.js", "theme.js", "copy.js", "contents.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const file of ["site.css", "nav.css", "contents.css", "benchmarks.css", "docs.css", "walkthroughs.css", "walkthroughs.js", "theme.js", "copy.js", "contents.js", "preview.png"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
 await esbuild.build({ entryPoints: [path.join(SITE, "run.ts")], outdir: DIST, bundle: true, format: "esm", target: "es2022", minify: true, logLevel: "warning" });
 for (const [file, to] of MOVED) {
   write(

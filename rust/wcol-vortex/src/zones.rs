@@ -56,6 +56,13 @@ impl Zones {
     /// What the `metadata` of a `vortex.zoned` layout says of its table, or `None` if the table is
     /// not one that is read.
     pub(crate) fn of(metadata: &[u8], ty: Type, segment: Span) -> WcolResult<Option<Self>> {
+        match Self::read(metadata, ty, segment) {
+            Err(why) if unread(&why) => Ok(None),
+            zones => zones,
+        }
+    }
+
+    fn read(metadata: &[u8], ty: Type, segment: Span) -> WcolResult<Option<Self>> {
         // A version, and the message.
         let Some((1, message)) = metadata.split_first() else {
             return Ok(None);
@@ -306,5 +313,13 @@ mod tests {
         assert_eq!(of(&metadata(2, 8192, &bounds), Type::Bool), None);
         assert_eq!(of(&metadata(1, 1000, &bounds), Type::Bool), None);
         assert_eq!(of(&[], Type::Bool), None);
+        // More aggregates than are read.
+        assert_eq!(
+            of(&metadata(1, 8192, &["vortex.min"; 40]), Type::Bool),
+            None
+        );
+        let cut = &metadata(1, 8192, &bounds)[..20];
+        let error = Zones::of(cut, Type::Bool, segment).expect_err("damage");
+        assert!(!unread(&error));
     }
 }

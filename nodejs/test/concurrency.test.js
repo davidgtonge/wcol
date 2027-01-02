@@ -80,6 +80,16 @@ test('memory and threads are for all of them together', async (t) => {
   ]);
 });
 
+test('with next to no memory for each, a query is refused for that', async () => {
+  const why = { code: 'WCOL_REFUSED', message: /^each query has \d+ bytes of memory, .*`memory`.*`concurrency`$/ };
+  const many = { concurrency: Number.MAX_SAFE_INTEGER };
+  for (const options of [{ concurrency: 4, memory: 3 }, { concurrency: 2000, memory: 2 ** 30 }, many]) {
+    const db = connect({ t: TINY }, options);
+    await assert.rejects(db.query('SELECT id FROM t').all(), why);
+    await db.close();
+  }
+});
+
 test('a query that fails, is left or is aborted gives its place to the next', async (t) => {
   const runs = noted(t);
   const db = connect({ t: HITS }, { concurrency: 2 });

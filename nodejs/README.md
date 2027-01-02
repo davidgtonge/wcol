@@ -76,6 +76,8 @@ await pipeline(query(tables, sql).arrow(), createWriteStream('answer.arrows'));
 - **Types** are those of [this table](https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md#types-of-an-answer).
 - **A `SUM` of integers** is a decimal of 128 bits, which `apache-arrow` gives as four integers of 32.
   `CAST(SUM(x) AS DOUBLE)` gives a `number`.
+- **Give each column a name of its own** for `apache-arrow`. Where two share one, its `table.schema` says
+  that both have the type of the last. `table.getChildAt(0).type` is right.
 - **An answer of no rows** still has its schema.
 
 ## Parameters
@@ -237,6 +239,9 @@ query(tables, sql, {
 
 - `memory` is for one query. Five queries at once may use five times as much. A connection's is for
   [all its queries together](#several-queries-at-once), and so are its `threads`.
+- The process takes more than `memory`: up to 150 MiB more in our runs on Linux with 4 cores, about 60
+  of them for Node.js itself. In a container, leave 256 MiB beside it: 1,280 MiB in all for a `memory`
+  of 1 GiB. Rows that you keep come on top.
 - What queries have freed goes back to the system a second after the last one ends.
 - Past its memory, a query writes to temporary files. If it cannot, it is refused.
 - Integer columns that hold dates can be named:

@@ -90,8 +90,9 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) -> f64 {
     order_nested(query, &scope);
     let is_joined = matches!(query.from.source, Source::Join(_));
     if is_joined {
+        let tables = tables_of(&query.from.source, None);
         let ons = ons_mut(&mut query.from.source);
-        ons.into_iter().chain(&mut query.where_).for_each(factor);
+        factor(ons.into_iter().chain(&mut query.where_).collect(), &tables);
     }
     if let Some((graph_rows, inner)) = scope.graph_rows.zip(as_inner(query)) {
         let joins = JoinGraph::of(&inner, &scope);
@@ -190,18 +191,61 @@ fn order_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'a, 's>) {
     }
 }
 
-/// `predicate`, where it is an OR, with the conjuncts each of its branches has taken out of it,
-/// `(k AND a) OR (k AND b)` as `k AND (a OR b)`: an equality of two tables among them joins them,
-/// and a test of one table is that table's.
-fn factor(predicate: &mut Expr<'_>) {
-    let mut branches = branches(predicate);
-    let ([first, others @ ..], true) = (&branches[..], matches!(predicate, Expr::Or(..))) else {
-        return;
+/// `conditions`, the ONs and the WHERE of a query that joins `tables`, each OR among their
+/// conjuncts with what each of its branches has taken out of it, `(k AND a) OR (k AND b)` as
+/// `k AND (a OR b)`: an equality of two tables joins them, and a test of one table is that table's.
+///
+/// An OR beside other conditions gives only an equality of columns of two tables that nothing else
+/// joins, as the query may have no other key for them. Any more would change queries that run
+/// without it: TPC-DS's 85 joins two tables to a third and compares them in an OR, and is slower
+/// where that comparison joins them.
+fn factor<'a>(conditions: Vec<&mut Expr<'a>>, tables: &[Ident<'a>]) {
+    let names: Vec<_> = tables.iter().map(std::slice::from_ref).collect();
+    // The set of joined tables each is in, named by one of them.
+    let mut sets: Vec<usize> = (0..tables.len()).collect();
+    let join = |sets: &mut Vec<usize>, one: &Expr<'a>| {
+        if let Some([(a, _), (b, _)]) = equates(one, &names) {
+            let (from, to) = (sets[a], sets[b]);
+            sets.iter_mut()
+                .filter(|set| **set == from)
+                .for_each(|set| *set = to);
+        }
     };
-    let shared = |one: &&Expr<'_>| others.iter().all(|branch| branch.contains(one));
+    for condition in &conditions {
+        (conjuncts((**condition).clone()).iter()).for_each(|one| join(&mut sets, one));
+    }
+    for condition in conditions {
+        let is_whole = matches!(condition, Expr::Or(..));
+        let mut made = Vec::new();
+        for one in conjuncts(condition.clone()) {
+            let taken = take_shared(one, |shared| {
+                is_whole
+                    || equates(shared, &names).is_some_and(|sides| {
+                        let [(a, _), (b, _)] = sides;
+                        let is_column = |(_, side)| matches!(side, &Expr::Qualified { .. });
+                        sets[a] != sets[b] && sides.into_iter().all(is_column)
+                    })
+            });
+            taken.iter().for_each(|one| join(&mut sets, one));
+            made.extend(taken);
+        }
+        if let Some(made) = conjunction(made) {
+            *condition = made;
+        }
+    }
+}
+
+/// The conjuncts that `one` is, where it is an OR, with those that each of its branches has, and
+/// `takes` is true of, taken out of it.
+fn take_shared<'a>(one: Expr<'a>, takes: impl Fn(&Expr<'a>) -> bool) -> Vec<Expr<'a>> {
+    let mut branches = branches(&one);
+    let ([first, others @ ..], true) = (&branches[..], matches!(one, Expr::Or(..))) else {
+        return vec![one];
+    };
+    let shared = |one: &&Expr<'a>| others.iter().all(|branch| branch.contains(one)) && takes(one);
     let shared: Vec<_> = first.iter().filter(shared).cloned().collect();
     if shared.is_empty() {
-        return;
+        return vec![one];
     }
     for branch in &mut branches {
         branch.retain(|one| !shared.contains(one));
@@ -211,9 +255,7 @@ fn factor(predicate: &mut Expr<'_>) {
     let either = rest.and_then(|rest| {
         (rest.into_iter()).reduce(|left, right| Expr::Or(Box::new(left), Box::new(right)))
     });
-    if let Some(factored) = conjunction(shared.into_iter().chain(either).collect()) {
-        *predicate = factored;
-    }
+    shared.into_iter().chain(either).collect()
 }
 
 /// The conjuncts of each branch of `expr`, an OR, or of `expr` alone.
@@ -663,8 +705,19 @@ fn flatten<'a: 's, 's>(
     }
 }
 
-/// The two of `leaves` that `predicate` equates, a side of each, and [`Link::values`].
+/// The two of `leaves` that `predicate` equates, and [`Link::values`].
 fn link(predicate: &Expr<'_>, leaves: &[Leaf<'_, '_>]) -> Option<([usize; 2], f64)> {
+    let names: Vec<_> = leaves.iter().map(|leaf| &leaf.names[..]).collect();
+    let [(a, left), (b, right)] = equates(predicate, &names)?;
+    let values = values(left, &leaves[a]).min(values(right, &leaves[b]));
+    Some(([a, b], values))
+}
+
+/// The two of `tables`, the names of each, that `predicate` equates, and its side of each.
+fn equates<'e, 'a>(
+    predicate: &'e Expr<'a>,
+    tables: &[&[Ident<'a>]],
+) -> Option<[(usize, &'e Expr<'a>); 2]> {
     let (Expr::Compare {
         op: CmpOp::Eq,
         left,
@@ -679,13 +732,12 @@ fn link(predicate: &Expr<'_>, leaves: &[Leaf<'_, '_>]) -> Option<([usize; 2], f6
         return None;
     };
     let of = |expr: &Expr<'_>| {
-        let at = leaves.iter().position(|leaf| reads_only(expr, &leaf.names));
-        // An expression of no column is of every leaf.
+        let at = tables.iter().position(|names| reads_only(expr, names));
+        // An expression of no column is of every table.
         at.filter(|_| !reads_only(expr, &[]))
     };
     let (a, b) = (of(left)?, of(right)?);
-    let values = values(left, &leaves[a]).min(values(right, &leaves[b]));
-    (a != b).then_some(([a, b], values))
+    (a != b).then_some([(a, &**left), (b, &**right)])
 }
 
 /// At most how many values `expr`, of `leaf` alone, has.

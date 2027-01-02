@@ -48,6 +48,7 @@ mod ranks;
 mod result_types;
 mod scalar;
 mod series;
+mod settle;
 mod split;
 mod tested;
 #[cfg(test)]
@@ -82,6 +83,7 @@ use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
 pub use series::{name_unnested, Series};
+pub use settle::{settle, AsWritten};
 pub use tested::tested;
 #[cfg(feature = "trino")]
 pub use trino::{from_trino, Alike};
@@ -154,24 +156,32 @@ pub enum KeyKind {
     Other,
 }
 
-/// `query`, as parsed, of `tables`: each column named with its table ([`qualify`]) and its JOINs
-/// in the order they run ([`order_joins`]), and tested for the sets they imply where that repays
-/// the graphs it takes, each worth `graph_rows` rows ([`implied`]). The names it makes up are kept
-/// in `names`.
+/// `query`, as parsed, of `tables`: its names settled ([`settle`]), each column named with its
+/// table ([`qualify`]) and its JOINs in the order they run ([`order_joins`]), and tested for the
+/// sets they imply where that repays the graphs it takes, each worth `graph_rows` rows
+/// ([`implied`]). The names it makes up are kept in `names`.
 pub fn arrange<'a>(
     query: &mut Written<'a>,
     tables: &[TableShape<'_>],
     names: &'a Names,
     graph_rows: Option<u64>,
 ) -> Result<(), PlanError> {
+    settle(query);
     qualify::qualify(query, tables, names)?;
     order_joins::order_joins(query, tables, names, graph_rows);
     Ok(())
 }
 
 #[cfg(test)]
-pub fn parse_query(input: &str) -> PResult<Written<'_>> {
+pub fn parse(input: &str) -> PResult<Written<'_>> {
     Parser::new(input, InSchema::Refused, Bound::default())?.parse_query()
+}
+
+#[cfg(test)]
+pub fn parse_query(input: &str) -> PResult<Written<'_>> {
+    let mut query = parse(input)?;
+    settle(&mut query);
+    Ok(query)
 }
 
 /// `sql`, whose tables are all in the schema `home`, parsed: each is called by its name there

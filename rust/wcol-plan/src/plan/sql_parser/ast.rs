@@ -2,6 +2,7 @@
 
 use super::lexer::number;
 use super::looked_up::FoundColumn;
+use super::AsWritten;
 use super::Function;
 use super::NumberKind;
 use super::Param;
@@ -278,14 +279,7 @@ pub struct SelectItem<'a> {
 impl<'a> SelectItem<'a> {
     /// The name it answers to, if any: its alias, else its column's.
     pub(in crate::plan) fn name(&self) -> Option<Ident<'a>> {
-        match (self.alias, &self.expr) {
-            (Some(alias), _) => Some(alias),
-            (
-                None,
-                Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }),
-            ) => Some(*name),
-            (None, _) => None,
-        }
+        self.alias.or_else(|| self.expr.column())
     }
 }
 
@@ -424,6 +418,8 @@ impl Number<'_> {
 /// What a name in an expression is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Name<'a> {
+    /// What the parser read, until [`super::settle`].
+    AsWritten(AsWritten<'a>),
     /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
     /// it names a side's column.
     Column { table: Ident<'a>, column: Ident<'a> },
@@ -581,6 +577,14 @@ pub enum Expr<'a> {
 impl<'a> Expr<'a> {
     pub(super) fn bare(name: Ident<'a>) -> Self {
         Self::Name(Name::Bare(name))
+    }
+
+    /// The column it is, if it is a name, of whichever table.
+    pub(in crate::plan) fn column(&self) -> Option<Ident<'a>> {
+        match self {
+            Self::Name(name) => Some(name.column()),
+            _ => None,
+        }
     }
 
     pub(super) fn binary(op: BinOp, left: Self, right: Self) -> Self {

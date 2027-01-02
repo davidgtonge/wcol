@@ -5,8 +5,7 @@ use super::unnest::reads;
 use super::values::written;
 use super::walk::{children, children_mut, visit_mut, visit_queries};
 use super::{
-    CastKind, Expr, Ident, MadeRows, Name, Names, PlanError, SelectItem, Source, Stem, Value,
-    Written,
+    CastKind, Expr, Ident, MadeRows, Names, PlanError, SelectItem, Source, Stem, Value, Written,
 };
 use wcol_data::date::{days_from_text, shift};
 
@@ -150,7 +149,7 @@ fn take<'a>(expr: &mut Expr<'a>) -> Option<Series<'a>> {
     if let Some(series) = Series::of(expr).filter(|series| series.name.0 == "unnest") {
         let call = Some(output_name(expr));
         let name = Stem::Unnest.name();
-        *expr = Expr::Name(Name::Bare(name));
+        *expr = Expr::written(None, name);
         return Some(Series {
             name,
             call,
@@ -163,7 +162,7 @@ fn take<'a>(expr: &mut Expr<'a>) -> Option<Series<'a>> {
 /// Name, in `names`, each SELECT item of `query` and of those it nests that [`Series::take`] made
 /// read a column, and that has no alias, as DuckDB names what the query wrote.
 pub fn name_unnested<'a>(query: &mut Written<'a>, names: &'a Names) {
-    let is_column = |expr: &Expr<'_>| *expr == Expr::Name(Name::Bare(Stem::Unnest.name()));
+    let is_column = |expr: &Expr<'_>| expr.word() == Some(Stem::Unnest.name());
     visit_queries(query, &mut |query| {
         let Source::Nested { query: made, .. } = &query.from.source else {
             return;
@@ -180,7 +179,7 @@ pub fn name_unnested<'a>(query: &mut Written<'a>, names: &'a Names) {
                 let mut written = item.expr.clone();
                 visit_mut(&mut written, &mut |expr| {
                     if is_column(expr) {
-                        *expr = Expr::Name(Name::Bare(call));
+                        *expr = Expr::written(None, call);
                     }
                     true
                 });
@@ -193,12 +192,12 @@ pub fn name_unnested<'a>(query: &mut Written<'a>, names: &'a Names) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::sql_parser::parse_query;
+    use crate::plan::sql_parser::parse;
 
     /// The series that `SELECT call` takes from it, if it does.
     fn taken(call: &str) -> Option<String> {
         let sql = format!("SELECT {call}");
-        let query = parse_query(&sql).ok()?;
+        let query = parse(&sql).ok()?;
         let made = format!("{:?}", query.from);
         made.contains("Series(")
             .then(|| format!("{:?}", query.select))
@@ -206,7 +205,7 @@ mod tests {
 
     fn values(call: &str) -> Result<Vec<i64>, PlanError> {
         let sql = format!("SELECT {call}");
-        let query = parse_query(&sql).unwrap();
+        let query = parse(&sql).unwrap();
         let series = Series::of(&query.select[0].expr).unwrap();
         Ok(series.values()?.1.take(5).collect())
     }
@@ -240,7 +239,7 @@ mod tests {
             assert_eq!(values(call), counted, "{call}");
         }
         // UNNEST takes a list, and one has given its values as rows.
-        let nested = parse_query("SELECT UNNEST(UNNEST(range(3)))").unwrap();
+        let nested = parse("SELECT UNNEST(UNNEST(range(3)))").unwrap();
         assert_eq!(Series::of(&nested.select[0].expr), None);
         for call in [
             "range(1, 2, 0)",
@@ -261,7 +260,7 @@ mod tests {
     fn an_unnest_without_from_names_its_items_as_duckdb_does() {
         let of = |sql| {
             let names = Box::leak(Box::default());
-            let mut query = parse_query(sql).unwrap();
+            let mut query = parse(sql).unwrap();
             name_unnested(&mut query, names);
             query.select[0].alias.map(|alias| alias.0)
         };
@@ -290,7 +289,7 @@ mod tests {
     /// DuckDB computes aggregates and windows over the one row, before it unnests.
     #[test]
     fn an_unnest_without_from_is_its_items_column() {
-        let items = |sql: &str| Some(format!("{:?}", parse_query(sql).unwrap().select));
+        let items = |sql: &str| Some(format!("{:?}", parse(sql).unwrap().select));
         assert_eq!(
             taken("CAST(UNNEST(range(3)) AS DOUBLE) AS a, 7 AS b"),
             items("SELECT CAST(\"#unnest\" AS DOUBLE) AS a, 7 AS b")

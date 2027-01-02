@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use super::lower::same_name;
 use super::plan::{decimal_literal, expr_to_literal, expression, output_name, result_scale};
 use super::{
-    AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, MadeRows, Name, PlanError, QuantileOf,
+    AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, MadeRows, PlanError, QuantileOf,
     Source, TruthsOf, Written,
 };
 use wcol_data::catalog::TimeUnit;
@@ -246,9 +246,9 @@ impl<'a> Scope<'_, 'a> {
     fn of(&self, expr: &Expr<'a>) -> Result<Typed, PlanError> {
         Ok(Some(match expr {
             Expr::Null => return Ok(None),
-            Expr::Name(Name::Bare(name)) => return self.column(None, *name),
-            Expr::Name(Name::Column { table, column }) => {
-                return self.column(Some(*table), *column)
+            Expr::Name(name) => {
+                let (table, column) = name.settled()?;
+                return self.column(table, column);
             }
             Expr::Int(value) => literal(*value),
             Expr::Number(_) => Float64,

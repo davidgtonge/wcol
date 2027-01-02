@@ -13,7 +13,7 @@ use wcol_data::error::WcolResult;
 
 use crate::plan::output_plan::{TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
 use crate::plan::sql_parser::{
-    bind, inline, parse_statement, sql_reads_clock, unnest, KMeansOptions, Names, Statement,
+    bind, inline, parse_statement, settle, sql_reads_clock, unnest, KMeansOptions, Names, Statement,
 };
 
 pub use crate::plan::sql_parser::{at_home, Dialect, JobTime, Params, Sql, Value as ParamValue};
@@ -295,7 +295,7 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
         if let Statement::CreateModel {
             name,
             options,
-            query,
+            mut query,
             query_sql,
             // Classed and worded as a query the parser stops at is (`parse_arranged`).
         } = parse_statement(sql_text)?
@@ -305,6 +305,7 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
             }
             let [source] = <[NamedObject; 1]>::try_from(sources)
                 .map_err(|_| bad_input("CREATE MODEL reads one source table"))?;
+            settle(&mut query);
             // A query the planner does not read is refused as planning refuses it.
             if let Ok((query, _)) =
                 unnest(*query, &[], &names).and_then(|query| inline(&query, &[]))

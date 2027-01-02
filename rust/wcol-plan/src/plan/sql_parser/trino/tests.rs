@@ -1,4 +1,4 @@
-use super::super::{parse_query, Names};
+use super::super::{parse, Names};
 use super::{by_all, read, Alike, SPACES};
 
 const COLUMNS: [(&str, Alike); 6] = [
@@ -13,9 +13,9 @@ const COLUMNS: [(&str, Alike); 6] = [
 /// `sql` of Trino's is `expected` of WCOL's own.
 fn means(sql: &str, expected: &str) {
     let made_up = Names::default();
-    let mut query = parse_query(sql).unwrap();
+    let mut query = parse(sql).unwrap();
     assert_eq!(read(&mut query, &COLUMNS, &made_up), Ok(()), "{sql}");
-    assert_eq!(query, parse_query(expected).unwrap(), "{sql}");
+    assert_eq!(query, parse(expected).unwrap(), "{sql}");
 }
 
 #[test]
@@ -31,7 +31,7 @@ fn a_group_or_order_by_all_is_told_from_a_column_in_quotes() {
 }
 
 fn refused(sql: &str, columns: &[(&str, Alike)]) -> Result<(), &'static str> {
-    read(&mut parse_query(sql).unwrap(), columns, &Names::default())
+    read(&mut parse(sql).unwrap(), columns, &Names::default())
 }
 
 #[test]
@@ -206,10 +206,10 @@ fn names_columns_by_their_places() {
         ),
     ] {
         let made_up = Names::default();
-        let mut query = parse_query(sql).unwrap();
+        let mut query = parse(sql).unwrap();
         let alike = [("id", Alike::Yes), ("url", Alike::Yes)];
         assert_eq!(read(&mut query, &alike, &made_up), Ok(()), "{sql}");
-        assert_eq!(query, parse_query(expected).unwrap(), "{sql}");
+        assert_eq!(query, parse(expected).unwrap(), "{sql}");
     }
 }
 

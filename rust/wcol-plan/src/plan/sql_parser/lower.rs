@@ -548,8 +548,10 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         Ok(lowered)
     };
     Ok(match expr {
-        Expr::Name(Name::Bare(name)) => names.resolve(None, *name)?,
-        Expr::Name(Name::Column { table, column }) => names.resolve(Some(*table), *column)?,
+        Expr::Name(name) => {
+            let (table, column) = name.settled()?;
+            names.resolve(table, column)?
+        }
         Expr::Star
         | Expr::StarBut(_)
         | Expr::Int(_)

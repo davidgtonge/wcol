@@ -1,0 +1,150 @@
+//! A column's layout tree, flattened to its chunks in row order: which segment holds each, and
+//! which holds the dictionary its array's codes are of.
+//!
+//! Zone maps are passed over: nothing is skipped by them yet.
+
+use wcol_data::error::WcolResult;
+
+use crate::flat::Table;
+use crate::proto::Message;
+use crate::types::{PType, Type};
+use crate::{damaged, refused};
+
+/// Deeper than a writer nests a column's layouts.
+const MAX_DEPTH: u32 = 16;
+
+pub struct Column {
+    pub name: String,
+    pub ty: Type,
+    pub nullable: bool,
+    pub(crate) chunks: Vec<Chunk>,
+    pub(crate) dictionaries: Vec<Dictionary>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Chunk {
+    pub rows: u64,
+    pub segment: usize,
+    /// The dictionary of [`Column::dictionaries`] whose codes the segment holds.
+    pub dictionary: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Dictionary {
+    pub segment: usize,
+    pub len: u64,
+    pub codes: PType,
+}
+
+pub(crate) struct Layouts<'a> {
+    /// The file's layout IDs, which a node names by index.
+    pub ids: Vec<&'a str>,
+    pub segments: usize,
+    /// The nodes that may still be visited.
+    pub budget: usize,
+}
+
+impl<'a> Layouts<'a> {
+    pub fn id(&mut self, node: Table<'a>) -> WcolResult<&'a str> {
+        self.budget = self
+            .budget
+            .checked_sub(1)
+            .ok_or_else(|| damaged("a layout of too many nodes"))?;
+        let index = usize::from(node.u16(0)?);
+        self.ids
+            .get(index)
+            .copied()
+            .ok_or_else(|| damaged("a layout of an unlisted ID"))
+    }
+
+    fn segment(&self, node: Table<'a>) -> WcolResult<usize> {
+        let segments = node.vector(4, 4)?;
+        if segments.len != 1 || node.vector(3, 4)?.len != 0 {
+            return Err(damaged("a flat layout of other than one segment"));
+        }
+        let segment = u32::from_le_bytes(segments.record(0)?) as usize;
+        if segment >= self.segments {
+            return Err(damaged("a layout of an unlisted segment"));
+        }
+        // An array's tree held here and not in its segment is a writer's experiment.
+        if !node.bytes(2)?.is_empty() {
+            return Err(refused("a flat layout with an array tree of its own"));
+        }
+        Ok(segment)
+    }
+
+    /// Adds `node`'s chunks to `column`. Returns its rows.
+    pub fn chunks(
+        &mut self,
+        node: Table<'a>,
+        column: &mut Column,
+        dictionary: Option<usize>,
+        depth: u32,
+    ) -> WcolResult<u64> {
+        if depth > MAX_DEPTH {
+            return Err(damaged("layouts nested too deep"));
+        }
+        let id = self.id(node)?;
+        let rows = node.u64(1)?;
+        let children = node.vector(3, 4)?;
+        let child = |i: usize| {
+            if i < children.len {
+                children.table(i)
+            } else {
+                Err(damaged("a layout lacks a child"))
+            }
+        };
+        let held = match id {
+            "vortex.flat" => {
+                let segment = self.segment(node)?;
+                if rows > 0 {
+                    column.chunks.push(Chunk {
+                        rows,
+                        segment,
+                        dictionary,
+                    });
+                }
+                rows
+            }
+            "vortex.chunked" => {
+                let mut held = 0u64;
+                for i in 0..children.len {
+                    let of = self.chunks(child(i)?, column, dictionary, depth + 1)?;
+                    held = held
+                        .checked_add(of)
+                        .ok_or_else(|| damaged("too many rows"))?;
+                }
+                held
+            }
+            // The data, then the zone maps. `vortex.stats` is the older ID of the same.
+            "vortex.zoned" | "vortex.stats" => {
+                self.chunks(child(0)?, column, dictionary, depth + 1)?
+            }
+            "vortex.dict" => {
+                if dictionary.is_some() {
+                    return Err(refused("a dictionary layout within another"));
+                }
+                let codes = PType::from_code(Message(node.bytes(2)?).uint(1)?)?;
+                if !codes.is_unsigned() {
+                    return Err(refused("a dictionary layout of signed codes"));
+                }
+                let values = child(0)?;
+                if self.id(values)? != "vortex.flat" {
+                    return Err(refused("a dictionary in more than one segment"));
+                }
+                column.dictionaries.push(Dictionary {
+                    segment: self.segment(values)?,
+                    len: values.u64(1)?,
+                    codes,
+                });
+                let of = column.dictionaries.len() - 1;
+                self.chunks(child(1)?, column, Some(of), depth + 1)?
+            }
+            _ => return Err(refused(format_args!("the layout {id}"))),
+        };
+        if held != rows {
+            return Err(damaged("a layout's children do not hold its rows"));
+        }
+        Ok(rows)
+    }
+}

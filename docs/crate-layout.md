@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with twenty-four crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with twenty-five crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -18,6 +18,7 @@ wcol-cache            wcol-data (its errors)
 wcol-aggregate        wcol-data (the WCS1 envelope only)
 wcol-predicate        wcol-data
 wcol-parquet          wcol-data, wcol-predicate
+wcol-vortex           wcol-data
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg, wcol-delta
 wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data
@@ -46,6 +47,8 @@ wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 **[`wcol-predicate`](../rust/wcol-predicate/)** is the predicate vocabulary (`Predicate`), its compilation, and the kernels that evaluate a predicate over a batch into a selection mask. The planner writes predicates and task programs carry them.
 
 **[`wcol-parquet`](../rust/wcol-parquet/)** is the scanner and the Parquet writer. It decodes column chunks into batches within one memory budget, sized when the scanner is built. It does no I/O: the host performs the reads it asks for. It also holds the footer reader and the footer plan that the planner reads. Its own notes are in `rust/wcol-parquet/docs/`.
+
+**[`wcol-vortex`](../rust/wcol-vortex/)** reads Vortex files without the Vortex library: the footer, and a scanner that does no I/O and lends the batches Parquet's does. It reads what the default writer gives for ClickBench, of the frozen edition `core2026.08.1`, and refuses other layouts, arrays and types by their IDs. Nothing is built on it yet and it is not published, so no program and no Wasm build holds it ([design](diary/decisions/vortex-scanner.md)).
 
 **[`wcol-aggregate`](../rust/wcol-aggregate/)** is the reducer: the group table, the aggregates and sketches, the combiner a scan uses for partial aggregation, partial frames, and spill and merge. It is a step function from an event to an action, and the host does its I/O. Of `wcol-data` it uses only the WCS1 envelope. Its own notes are in `rust/wcol-aggregate/docs/`.
 

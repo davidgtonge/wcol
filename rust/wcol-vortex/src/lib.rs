@@ -20,11 +20,13 @@ mod proto;
 mod scanner;
 mod segment;
 mod types;
+mod zones;
 
 pub use footer::{open, Footer, Opening};
 pub use layout::{Chunk, Column, Dictionary, Span};
 pub use scanner::{Action, Batch, Config, Counters, Event, Filter, Scanner};
 pub use types::{PType, Type};
+pub use zones::Zones;
 
 use wcol_data::error::{ErrorClass, WcolError};
 

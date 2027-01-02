@@ -150,7 +150,7 @@ impl<'a> Decoder<'a> {
         self.segment.root(self.ids)
     }
 
-    fn child(self, node: Node<'a>, i: usize) -> WcolResult<Node<'a>> {
+    pub fn child(self, node: Node<'a>, i: usize) -> WcolResult<Node<'a>> {
         node.child(i, self.ids)
     }
 
@@ -206,7 +206,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// The validity of `range`, if `node` has a validity child at `i`.
-    fn validity(
+    pub fn validity(
         self,
         node: Node<'a>,
         i: usize,

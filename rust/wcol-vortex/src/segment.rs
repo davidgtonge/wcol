@@ -28,6 +28,8 @@ pub(crate) enum Encoding {
     VarBinView,
     Fsst,
     OnPair,
+    /// Of a zone map alone: a column of structs is refused by its type.
+    Struct,
 }
 
 impl Encoding {
@@ -47,6 +49,7 @@ impl Encoding {
             "vortex.varbinview" => Self::VarBinView,
             "vortex.fsst" => Self::Fsst,
             "vortex.onpair" => Self::OnPair,
+            "vortex.struct" => Self::Struct,
             _ => return None,
         })
     }

@@ -202,6 +202,7 @@ fn read(file_len: u64, dtype: &[u8], layout: &[u8], footer: &[u8]) -> WcolResult
             nullable,
             chunks: Vec::new(),
             dictionaries: Vec::new(),
+            zones: None,
         };
         let held = layouts
             .chunks(children.table(i)?, &mut column, None, 0)

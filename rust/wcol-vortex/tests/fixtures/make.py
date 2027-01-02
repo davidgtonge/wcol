@@ -162,6 +162,35 @@ def long(rng):
     )
 
 
+def zones(rng):
+    """Five zones of 8,192 rows, and 1,000 more: what each holds lies apart from the others'."""
+    zone = 8192
+    rows = 5 * zone + 1000
+    at = [i // zone for i in range(rows)]
+    long = "a text longer than the 64 bytes that a bound of it is cut to, and the same in each zone "
+    return pa.table(
+        {
+            "number": pa.array([1000 * z + rng.randrange(8) - 2500 for z in at], pa.int32()),
+            "big": pa.array([2**40 * z + rng.randrange(8) for z in at], pa.int64()),
+            "unsigned": pa.array([2**31 + 1000 * z + rng.randrange(8) for z in at], pa.uint32()),
+            # No value in the third zone, and in the fourth some.
+            "nulls": pa.array(
+                [None if z == 2 or (z == 3 and rng.random() < 0.5) else z * 10 + rng.randrange(8) for z in at], pa.int64()
+            ),
+            "flag": pa.array([z >= 3 for z in at], pa.bool_()),
+            "float": pa.array([float("nan") if rng.random() < 0.01 else z + rng.randrange(8) / 8 for z in at], pa.float64()),
+            "text": pa.array([f"{z}{rng.randrange(8)}" for z in at], pa.string()),
+            "long": pa.array([None if z == 2 else f"{long}{z}{rng.randrange(8)}" for z in at], pa.string()),
+            "cut": pa.array([f"{z} {long}{rng.randrange(8)}" for z in at], pa.string()),
+            # No bytes of 64 are above the greatest of the second zone.
+            "binary": pa.array(
+                [bytes([255] * 70) if z == 1 and rng.random() < 0.1 else bytes([z, rng.randrange(9)]) for z in at],
+                pa.binary(),
+            ),
+        }
+    )
+
+
 def write(here, name, table, edition=EDITION, keep=False):
     """`keep`: the rows as Parquet too, for the queries that `wcol`'s tests ask of both."""
     import vortex.io
@@ -193,6 +222,7 @@ def main():
         small = small.append_column(f"text_{name}", text[name])
     write(here, "small", small, keep=True)
     write(here, "long", long(random.Random(7)), keep=True)
+    write(here, "zones", zones(random.Random(8)), keep=True)
     write(here, "empty", numbers(random.Random(3)).slice(0, 0))
     write(here, "one_row", strings(random.Random(4)).slice(0, 1))
 

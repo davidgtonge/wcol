@@ -98,6 +98,66 @@ fn queries_answer_as_over_parquet_in_little_memory() {
     }
 }
 
+/// A condition on `zones`, whose columns' values rise from zone to zone, at times of others joined.
+/// Not `unsigned`, whose values over Parquet are refused. Literals lie about the ends of zones, and its texts are longer than a zone's bounds.
+fn condition(random: &mut impl FnMut(usize) -> usize, depth: usize) -> String {
+    if depth > 0 && random(3) > 0 {
+        let (left, right) = (condition(random, depth - 1), condition(random, depth - 1));
+        return match random(4) {
+            0 => format!("NOT ({left})"),
+            1 => format!("({left} OR {right})"),
+            _ => format!("({left} AND {right})"),
+        };
+    }
+    let (zone, more) = (random(7) as i64 - 1, random(10) as i64 - 1);
+    let long =
+        "a text longer than the 64 bytes that a bound of it is cut to, and the same in each zone ";
+    let (column, value) = match random(7) {
+        0 => ("number", (1000 * zone + more - 2500).to_string()),
+        1 => ("big", ((zone << 40) + more).to_string()),
+        2 => ("nulls", (10 * zone + more).to_string()),
+        3 => ("float", format!("{}.5", zone.max(0))),
+        4 => ("text", format!("'{zone}{more}'")),
+        5 => ("long", format!("'{long}{zone}{more}'")),
+        _ => ("cut", format!("'{zone} {long}{more}'")),
+    };
+    let text = value.trim_matches('\'');
+    let not = ["", "NOT "][random(2)];
+    match random(10) {
+        0 => format!("{column} IS {not}NULL"),
+        1 => format!("{column} {not}IN ({value}, {value})"),
+        2 if value.starts_with('\'') => {
+            let cut = &text[..random(text.len() + 1)];
+            format!("{column} {not}LIKE '{cut}%'")
+        }
+        3 if value.starts_with('\'') => format!("{column} {not}LIKE '%{more}'"),
+        _ => {
+            let op = ["=", "<>", "<", "<=", ">", ">="][random(6)];
+            format!("{column} {op} {value}")
+        }
+    }
+}
+
+/// A zone passed over though a row of it passes would be rows lost, and no error.
+#[test]
+fn random_filters_over_zones_answer_as_over_parquet() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    for _ in 0..300 {
+        let wanted = condition(&mut random, 2);
+        let sql = format!(
+            "SELECT COUNT(*), COUNT(nulls), SUM(number), MIN(big), MAX(big), MAX(cut) FROM t \
+             WHERE {wanted}"
+        );
+        assert_same("zones", &sql, &untyped(1));
+    }
+}
+
 /// Every encoding and type that is read, each with NULLs and without.
 #[test]
 fn every_column_reads_as_over_parquet() {

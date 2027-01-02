@@ -6,7 +6,7 @@ use std::sync::Arc;
 use wcol_data::catalog::PhysicalType;
 use wcol_parquet::{Budgets, FusionPlan};
 use wcol_predicate::Predicate;
-use wcol_vortex::{Chunk, Column, Dictionary, Footer, PType, Span, Type};
+use wcol_vortex::{Chunk, Column, Dictionary, Footer, PType, Span, Type, Zones};
 
 use super::vec_bytes;
 use crate::program::codec::{push_option, push_str, push_var, push_var_list};
@@ -55,11 +55,14 @@ pub fn batch_rows(columns: usize, most: u32) -> u32 {
 
 /// The room a scan of `file` is given for what its footer does not tell: in each text column a
 /// batch's text and a dictionary's, and in each of numbers the dictionary that a segment may hold,
-/// of as many values as its rows or its type have.
+/// of as many values as its rows or its type have. And for its zone maps twice what they take, as
+/// the scanner gives them half of its room at most.
 pub fn values_room(file: &Footer) -> usize {
     const MOST_TEXT: usize = 32 << 20;
     let (mut text, mut numbers) = (0, 0_usize);
     for column in &file.columns {
+        let zones = column.zones.map_or(0, |zones| zones.held_bytes(column.ty));
+        numbers = numbers.saturating_add(zones.saturating_mul(2));
         match column.ty {
             Type::Utf8 | Type::Binary => text += text_room(column),
             Type::Number(ptype) => {
@@ -153,6 +156,21 @@ fn push_column(out: &mut Vec<u8>, column: &Column) {
         push_var(out, dictionary.len);
         push_ptype(out, dictionary.codes);
     });
+    push_option(out, column.zones, |out, zones| {
+        push_span(out, zones.segment);
+        push_var(out, u64::from(zones.rows));
+        out.extend([zones.columns, zones.min, zones.max]);
+    });
+}
+
+fn read_zones(cur: &mut Cursor<'_>) -> Result<Zones, Malformed> {
+    Ok(Zones {
+        segment: read_span(cur)?,
+        rows: cur.var_u32()?,
+        columns: cur.u8()?,
+        min: cur.u8()?,
+        max: cur.u8()?,
+    })
 }
 
 fn read_column(cur: &mut Cursor<'_>) -> Result<Column, Malformed> {
@@ -182,6 +200,7 @@ fn read_column(cur: &mut Cursor<'_>) -> Result<Column, Malformed> {
                 codes: read_ptype(cur)?,
             })
         })?,
+        zones: cur.option("whether a Vortex column has a zone map", read_zones)?,
     })
 }
 
@@ -259,6 +278,13 @@ mod tests {
                 len: 70_000,
                 codes: PType::U16,
             }],
+            zones: (id % 3 == 0).then_some(Zones {
+                segment: segment(700, 2332),
+                rows: 8192,
+                columns: 3,
+                min: 1,
+                max: 0,
+            }),
         };
         let numbers = (0..11).map(|tag| read_ptype(&mut Cursor::new(&[tag])).unwrap());
         let types = [Type::Bool, Type::Utf8, Type::Binary];
@@ -307,6 +333,7 @@ mod tests {
                 dictionary: None,
             }],
             dictionaries: Vec::new(),
+            zones: None,
         };
         let room = |columns| {
             values_room(&Footer {

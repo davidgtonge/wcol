@@ -31,8 +31,13 @@ split. A chunk that is cut is read by both scans, and each decodes only its own 
 rows that the tests before it left, and numbers before text. The other columns are decoded for the
 rows that passed, and where a batch has none they are neither decoded nor read. An `OR` or a regular
 expression is tested afterwards, on all its columns. `ORDER BY` a number with `LIMIT` drops in the same way
-the rows that are past the worst kept so far. The file's statistics are not used, so the first column
-tested is decoded whole. `COUNT(*)` alone reads only the footer.
+the rows that are past the worst kept so far. `COUNT(*)` alone reads only the footer.
+
+**Zones that cannot match are passed over.** The default writer says of each 8,192 rows of a column
+what its least and greatest values are. Where they show that no row passes a comparison, an `IN` or a
+`LIKE 'begins with%'`, those rows are decoded in no column, and a chunk of only such rows is not
+read. Of floats, of zones without a value, and of bounds the file does not know or keeps in an encoding
+that is not read, they show nothing, and the rows are tested one by one.
 
 **A segment is held whole** while its rows are read, one for each column. So a scan needs the
 largest segment of each column that it reads, and room to decode into. If `--memory` has less, the

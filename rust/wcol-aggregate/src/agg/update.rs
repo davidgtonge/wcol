@@ -63,11 +63,9 @@ pub(crate) fn fold(
         Input::Int { values, present } => {
             let narrow = !matches!(values, IntRows::I64(_));
             by_width!(IntRows, values, |v| {
-                fold_runs(runs, folds, |rows| {
-                    let raw = v;
-                    let values = Values { present, all, raw };
-                    fold_needed(need, narrow, runs, rows, values, |&v| i64::from(v))
-                })
+                let raw = v;
+                let values = Values { present, all, raw };
+                fold_values((need, narrow), runs, values, |&v| i64::from(v), folds)
             })
         }
         Input::IntDict {
@@ -77,16 +75,40 @@ pub(crate) fn fold(
         } => {
             let narrow = !matches!(entries, IntEntries::Int64(_));
             by_width!(IntEntries, entries, |entry| {
-                fold_runs(runs, folds, |rows| {
-                    let raw = ids;
-                    let values = Values { present, all, raw };
-                    fold_needed(need, narrow, runs, rows, values, |&id| entry(id as usize))
-                })
+                let raw = ids;
+                let values = Values { present, all, raw };
+                fold_values(
+                    (need, narrow),
+                    runs,
+                    values,
+                    |&id| entry(id as usize),
+                    folds,
+                )
             })
         }
         _ => return Err(AggError::Mismatch),
     }
     Ok(())
+}
+
+/// The [`Ints`] of `values` over each of `runs`, of listed rows or not, which is settled once
+/// for them all: a run may be a row.
+#[inline(always)]
+fn fold_values<T: Copy>(
+    needed: (Need, bool),
+    runs: Runs,
+    values: Values<T>,
+    value: impl Fn(&T) -> i64,
+    folds: &mut [(usize, Ints)],
+) {
+    match runs.kept {
+        Kept::Listed { .. } => fold_runs(runs, folds, |rows| {
+            fold_needed::<true, T>(needed, runs, rows, values, &value)
+        }),
+        Kept::All | Kept::Bits(_) => fold_runs(runs, folds, |rows| {
+            fold_needed::<false, T>(needed, runs, rows, values, &value)
+        }),
+    }
 }
 
 /// Each of `runs`' group and `fold` of its rows, into `folds`.
@@ -140,9 +162,8 @@ struct Values<'a, T> {
 
 /// [`fold_ints`] of what `need` says, of a run's `rows`. Values `narrow`, of at most 32 bits,
 /// sum within an `i64` over fewer than 2^32 rows, so their sum is an `i64` until the run's end.
-fn fold_needed<T>(
-    need: Need,
-    narrow: bool,
+fn fold_needed<const LISTED: bool, T>(
+    (need, narrow): (Need, bool),
     runs: Runs,
     rows: Range<usize>,
     values: Values<T>,
@@ -151,11 +172,11 @@ fn fold_needed<T>(
     let narrow = narrow && u32::try_from(rows.len()).is_ok();
     let (r, v) = (runs, values);
     match (need.sum, need.min_max, narrow) {
-        (true, false, false) => fold_ints::<true, false, false, T>(r, rows, v, value),
-        (true, false, true) => fold_ints::<true, false, true, T>(r, rows, v, value),
-        (false, _, _) => fold_ints::<false, true, false, T>(r, rows, v, value),
-        (true, true, false) => fold_ints::<true, true, false, T>(r, rows, v, value),
-        (true, true, true) => fold_ints::<true, true, true, T>(r, rows, v, value),
+        (true, false, false) => fold_ints::<true, false, false, LISTED, T>(r, rows, v, value),
+        (true, false, true) => fold_ints::<true, false, true, LISTED, T>(r, rows, v, value),
+        (false, _, _) => fold_ints::<false, true, false, LISTED, T>(r, rows, v, value),
+        (true, true, false) => fold_ints::<true, true, false, LISTED, T>(r, rows, v, value),
+        (true, true, true) => fold_ints::<true, true, true, LISTED, T>(r, rows, v, value),
     }
 }
 
@@ -184,16 +205,18 @@ pub(crate) fn all_present(present: &[u8]) -> bool {
 /// The [`Ints`] of a run's `rows` of `values`, `value(&raw[i])` its row `i`'s: the count, the
 /// sum if `SUM` (an `i64` one if `NARROW`), the least and greatest if `MIN_MAX`. A run whose
 /// every row is kept is read in order, and if every row is present too, without testing a row.
-fn fold_ints<const SUM: bool, const MIN_MAX: bool, const NARROW: bool, T>(
+fn fold_ints<const SUM: bool, const MIN_MAX: bool, const NARROW: bool, const LISTED: bool, T>(
     runs: Runs,
     rows: Range<usize>,
     values: Values<T>,
     value: impl Fn(&T) -> i64,
 ) -> Ints {
-    if let Kept::Listed { rows: listed, .. } = runs.kept {
-        return fold_listed::<SUM, MIN_MAX, NARROW, T>(&listed[rows], values, value);
+    let Values { present, all, raw } = values;
+    if let (true, Kept::Listed { rows: listed, .. }) = (LISTED, runs.kept) {
+        let rows = listed[rows].iter().map(|&r| r as usize);
+        let rows = rows.map(|r| (all || present[r] != 0, &raw[r]));
+        return fold_kept::<SUM, MIN_MAX, NARROW, _>(rows, value);
     }
-    let Values { present, raw, .. } = values;
     if !runs.all_kept(rows.clone()) {
         let kept = runs.kept_rows(rows).map(|r| (present[r] != 0, &raw[r]));
         return fold_kept::<SUM, MIN_MAX, NARROW, _>(kept, value);
@@ -206,20 +229,6 @@ fn fold_ints<const SUM: bool, const MIN_MAX: bool, const NARROW: bool, T>(
             fold_kept::<SUM, MIN_MAX, NARROW, _>(rows, value)
         }
     }
-}
-
-/// [`fold_ints`] of `listed` rows.
-// Not inlined, which leaves the folds of rows in order as the compiler makes them alone.
-#[inline(never)]
-fn fold_listed<const SUM: bool, const MIN_MAX: bool, const NARROW: bool, T>(
-    listed: &[u32],
-    values: Values<T>,
-    value: impl Fn(&T) -> i64,
-) -> Ints {
-    let Values { present, all, raw } = values;
-    let rows = listed.iter().map(|&r| r as usize);
-    let rows = rows.map(|r| (all || present[r] != 0, &raw[r]));
-    fold_kept::<SUM, MIN_MAX, NARROW, _>(rows, value)
 }
 
 /// The count of `rows` that are kept, and the sum and the least and greatest of their values.

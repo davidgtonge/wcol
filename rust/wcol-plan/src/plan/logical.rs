@@ -56,8 +56,9 @@ pub enum Having {
     Bound(Bound),
     /// Those whose computed value of this index is true, once their values are final.
     Truth(u32),
-    /// A bound beside a COUNT(DISTINCT), whose partials are pairs that no bound is for: the truth of it, `truth`, keeps their groups, and `bound` those of the reducers'
-    /// output, where each group is one row ([`Aggregate::folded`]).
+    /// A bound beside a COUNT(DISTINCT), whose partials are pairs that no bound is for: the truth
+    /// of it, `truth`, keeps their groups, and `bound` those of the reducers' output, where each
+    /// group is one row ([`Aggregate::folded`]).
     BoundOfPairs { bound: Bound, truth: u32 },
 }
 

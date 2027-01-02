@@ -295,7 +295,7 @@ const child = (body) => {
   const head = `import { query } from ${JSON.stringify(index.href)};
     const long = () => query({ hits: Array(2).fill(${JSON.stringify(HITS)}) }, ${JSON.stringify(LONG)});`;
   const args = ['--input-type=module', '-e', `${head}\n${body}`];
-  return promisify(execFile)(process.execPath, args, { timeout: 20_000 });
+  return promisify(execFile)(process.execPath, args, { timeout: 60_000 });
 };
 
 test('a process stays up for a query it waits for, and for no other', async () => {

@@ -86,7 +86,7 @@ fn a_feature_that_is_not_known_refuses_the_table_naming_where_it_is_asked_for() 
     let of = |features: &[&str]| read(&[&[protocol(), metadata(&["a"])], &[asks(features)]]);
     assert!(of(&["deletionVectors"]).unwrap().deletion_vectors);
     for feature in ["typeWidening", "catalogManaged", "somethingNew"] {
-        let why = format!("unsupported Delta table: commit 1, line 1: the table feature {feature}");
+        let why = format!("unsupported Delta table: the actions of version 1, line 1: the table feature {feature}");
         let refused = of(&["deletionVectors", feature]).unwrap_err();
         assert_eq!(refused.to_string(), why);
     }

@@ -6,13 +6,17 @@ use std::collections::BTreeMap;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 pub use wcol_delta::LOG;
-use wcol_delta::{commit_name, commits, Commit, DataFile, Error, FoundBy, Stored, Table};
+use wcol_delta::{
+    commit_name, log, Checkpoint, Commit, DataFile, Error, FoundBy, Log, Stored, Table,
+};
 use wcol_iceberg::{bitmap_rows, vector_rows, ColumnType, Room};
 use wcol_parquet::footer_plan::Plan;
 
 use crate::plan::iceberg_table::MetadataFile;
 use crate::plan::lake_files::{data_files, footers, refused, without_rows};
 use crate::plan::TableFile;
+
+mod checkpoint;
 
 /// What a table's log, as far as it was read, says to do.
 #[derive(Debug, PartialEq)]
@@ -26,30 +30,45 @@ pub enum DeltaRead {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeltaTable {
     table: Table,
-    version: u64,
+    log: Log,
     files: Vec<DataFile>,
     /// The deleted rows of each data file, by their index in it, ascending.
     deleted: Vec<Vec<u64>>,
 }
 
-/// The table whose log's folder holds `names`, and whose commits, then files of deleted rows, in the
-/// order asked for, are `read`, as far as they were read.
+/// The table whose log's folder holds `names`, and whose checkpoint, commits, then files of deleted
+/// rows, in the order asked for, are `read`, as far as they were read.
 pub fn read_table(names: &[String], read: &[&[u8]]) -> WcolResult<DeltaRead> {
-    let versions = commits(names.iter().map(String::as_str), None).map_err(classed)?;
+    let log = log(names.iter().map(String::as_str), None).map_err(classed)?;
+    let parts = log
+        .checkpoint
+        .as_ref()
+        .map_or_else(Vec::new, Checkpoint::names);
     if read.is_empty() {
-        let commit = |&version: &u64| MetadataFile {
-            path: format!("{LOG}/{}", commit_name(version)),
+        let in_log = |name: String| MetadataFile {
+            path: format!("{LOG}/{name}"),
             range: None,
         };
-        return Ok(DeltaRead::Next(versions.iter().map(commit).collect()));
+        let commits = log.commits.clone().map(commit_name);
+        return Ok(DeltaRead::Next(
+            parts.into_iter().chain(commits).map(in_log).collect(),
+        ));
     }
-    let Some((log, vectors)) = read.split_at_checked(versions.len()) else {
-        return Err("a table's commits were not all read".into());
-    };
-    let commits: Vec<Commit<'_>> = (versions.iter().zip(log))
-        .map(|(&version, &bytes)| Commit { version, bytes })
-        .collect();
+    let not_read = || "a table's log was not all read";
+    let (saved, read) = read.split_at_checked(parts.len()).ok_or_else(not_read)?;
+    let (commits, vectors) = read
+        .split_at_checked(log.commits.clone().count())
+        .ok_or_else(not_read)?;
     let mut room = Room::WHOLE;
+    let parts = parts.iter().map(String::as_str).zip(saved.iter().copied());
+    let saved = checkpoint::actions(parts, &mut room)?;
+    let saved = log
+        .checkpoint
+        .map(|checkpoint| (checkpoint.version, saved.as_bytes()));
+    let commits: Vec<Commit<'_>> = (saved.into_iter())
+        .chain(log.commits.clone().zip(commits.iter().copied()))
+        .map(|(version, bytes)| Commit { version, bytes })
+        .collect();
     let table = Table::read(&commits, &mut room).map_err(classed)?;
     let files = (table.files(&commits, &[], &mut room)).map_err(classed)?;
     let in_files: Vec<MetadataFile> = files.iter().filter_map(vector_file).collect();
@@ -60,7 +79,7 @@ pub fn read_table(names: &[String], read: &[&[u8]]) -> WcolResult<DeltaRead> {
         return Err("a table's deleted rows were not all read".into());
     }
     Ok(DeltaRead::Whole(DeltaTable {
-        version: versions.len() as u64 - 1,
+        log,
         deleted: deleted_rows(&files, vectors)?,
         table,
         files,
@@ -107,14 +126,17 @@ impl DeltaTable {
         self.files.iter().map(|file| file.path.as_str())
     }
 
-    /// The commit this version is of, within the table's folder.
-    pub fn commit(&self) -> String {
-        format!("{LOG}/{}", commit_name(self.version))
+    /// A file of the log that this version was read from, within the table's folder.
+    pub fn log_file(&self) -> String {
+        let saved = self.log.checkpoint.filter(|_| self.log.commits.is_empty());
+        let saved = saved.and_then(|checkpoint| checkpoint.names().pop());
+        let name = saved.unwrap_or_else(|| commit_name(self.log.version()));
+        format!("{LOG}/{name}")
     }
 
     /// The commit that will make the next version: once it is there, this one is not the newest.
     pub fn next_commit(&self) -> String {
-        format!("{LOG}/{}", commit_name(self.version + 1))
+        format!("{LOG}/{}", commit_name(self.log.version() + 1))
     }
 
     /// The footer of this table when it has no files.

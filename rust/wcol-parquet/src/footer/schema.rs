@@ -13,13 +13,37 @@ pub(super) fn schema(
     value: &[u8],
     budget: usize,
 ) -> Result<(Vec<Leaf>, Vec<Option<i32>>), FooterError> {
+    leaves(field, value, budget, |_| {})
+}
+
+/// For each of the leaves that [`schema`] gives, the definition level from which each group above
+/// it, outermost first, is there rather than NULL; for a repeated one, from which it has an entry.
+pub(crate) fn group_levels(
+    field: Field,
+    value: &[u8],
+    budget: usize,
+) -> Result<Vec<Vec<u8>>, FooterError> {
+    let mut levels = Vec::new();
+    // The root, a row, is always there.
+    let below_root = |open: &[Group]| open.iter().skip(1).map(|group| group.def).collect();
+    leaves(field, value, budget, |open| levels.push(below_root(open)))?;
+    Ok(levels)
+}
+
+/// [`schema`], also giving `groups` those that each leaf is in, as the walk comes to it.
+fn leaves(
+    field: Field,
+    value: &[u8],
+    budget: usize,
+    groups: impl FnMut(&[Group]),
+) -> Result<(Vec<Leaf>, Vec<Option<i32>>), FooterError> {
     field.expect(WireType::List)?;
     let mut reader = Reader::new(value);
     let list = reader.list_header()?;
     if list.element != WireType::Struct {
         return Err(FooterError::Schema);
     }
-    let leaves = flatten(&mut reader, list.len, budget)?;
+    let leaves = flatten(&mut reader, list.len, budget, groups)?;
     if leaves.0.is_empty() {
         return Err(FooterError::Schema);
     }
@@ -30,7 +54,7 @@ pub(super) fn schema(
 /// row group names each leaf's path again in its chunks' metadata, so a file's paths fit in
 /// its metadata; a file of no row groups gets 1 MiB. Past that, a schema nesting many leaves
 /// deep would cost the square of its size.
-pub(super) fn path_budget(len: usize) -> usize {
+pub(crate) fn path_budget(len: usize) -> usize {
     len.max(1 << 20)
 }
 
@@ -52,6 +76,7 @@ fn flatten(
     reader: &mut Reader<'_>,
     elements: u32,
     budget: usize,
+    mut groups: impl FnMut(&[Group]),
 ) -> Result<(Vec<Leaf>, Vec<Option<i32>>), FooterError> {
     let (mut leaves, mut field_ids) = (Vec::new(), Vec::new());
     let mut open: Vec<Group> = Vec::new();
@@ -100,6 +125,7 @@ fn flatten(
             }
             leaves.push(leaf(&element, path.clone(), def, rep)?);
             field_ids.push(element.field_id);
+            groups(&open);
             path.truncate(before);
         }
         while let Some(group) = open.pop_if(|group| group.left == 0) {

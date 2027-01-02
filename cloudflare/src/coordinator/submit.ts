@@ -274,13 +274,14 @@ async function planReducers(
   const wasm = await ctx.wasm.load();
   const planFor = (choice: ReducerChoice) =>
     planPinned(wasm, ctx.settings, choice.runtime === "container" ? withContainerReducers(request, choice.instance) : request, pinned);
+  const containers = ctx.env.WCOL_REDUCER_CONTAINER !== undefined;
   if (request.reducers.runtime !== "auto") {
-    const reducers = chooseReducers(request.reducers, false);
+    const reducers = chooseReducers(request.reducers, { hashed: false, containers });
     return { prepared: await planFor(reducers), reducers };
   }
   const nodePlan = await planPinned(wasm, ctx.settings, request, pinned);
   const hashed = nodeTasks(nodePlan.plan).some((task) => task.kind === "reducer");
-  const reducers = chooseReducers(request.reducers, hashed);
+  const reducers = chooseReducers(request.reducers, { hashed, containers });
   return { prepared: reducers.runtime === "container" ? await planFor(reducers) : nodePlan, reducers };
 }
 

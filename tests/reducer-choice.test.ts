@@ -22,13 +22,17 @@ describe("reducer choice", () => {
   });
 
   it("starts containers for hash reducers, and nothing for a job without them", () => {
-    assert.equal(chooseReducers(auto, false).runtime, "node");
-    assert.deepEqual(chooseReducers(auto, true), { runtime: "container", instance: "basic", reason: "the plan has hash reducers" });
+    assert.equal(chooseReducers(auto, { hashed: false, containers: true }).runtime, "node");
+    assert.deepEqual(chooseReducers(auto, { hashed: true, containers: true }), { runtime: "container", instance: "basic", reason: "the plan has hash reducers" });
+  });
+
+  it("keeps hash reducers on Durable Objects where the deployment has no containers", () => {
+    assert.deepEqual(chooseReducers(auto, { hashed: true, containers: false }), { runtime: "node", reason: "this deployment has no containers" });
   });
 
   it("honours an explicit runtime whatever the plan", () => {
-    assert.equal(chooseReducers({ runtime: "node", instance: "basic" }, true).runtime, "node");
-    assert.equal(chooseReducers({ runtime: "container", instance: "basic" }, false).runtime, "container");
+    assert.equal(chooseReducers({ runtime: "node", instance: "basic" }, { hashed: true, containers: true }).runtime, "node");
+    assert.equal(chooseReducers({ runtime: "container", instance: "basic" }, { hashed: false, containers: true }).runtime, "container");
   });
 
   it("plans container reducers with the instance's budget and the measured count", () => {

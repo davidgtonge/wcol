@@ -33,18 +33,20 @@ export function parseReducerRequest(row: Record<string, unknown>): ReducerReques
   return { runtime, instance };
 }
 
-/** `hashed`: whether the job has hash reducers as planned for nodes, which only `auto` asks. */
-export function chooseReducers(request: ReducerRequest, hashed: boolean): ReducerChoice {
-  const { runtime, instance } = request;
+/** What `auto` decides by: whether the job has hash reducers as planned for nodes, and whether this deployment has containers, which `wrangler dev` has not. */
+export type ReducerFacts = { readonly hashed: boolean; readonly containers: boolean };
+
+export function chooseReducers({ runtime, instance }: ReducerRequest, { hashed, containers }: ReducerFacts): ReducerChoice {
   switch (runtime) {
     case "node":
       return { runtime, reason: "requested node reducers" };
     case "container":
       return { runtime, instance, reason: `requested container reducers (${instance})` };
     case "auto":
-      return hashed
+      if (!hashed) return { runtime: "node", reason: "the plan has no hash reducers" };
+      return containers
         ? { runtime: "container", instance, reason: "the plan has hash reducers" }
-        : { runtime: "node", reason: "the plan has no hash reducers" };
+        : { runtime: "node", reason: "this deployment has no containers" };
   }
 }
 

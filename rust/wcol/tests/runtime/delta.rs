@@ -1,5 +1,6 @@
 //! Delta tables in folders on this machine: a query of one answers as the same query of the rows
-//! that its log says it has. The logs are written here by hand, and the data files by WCOL.
+//! that its log says it has. Most logs are written here by hand, and their data files by WCOL;
+//! `tests/fixtures/delta` has tables that Spark wrote.
 
 use std::fs;
 use std::path::PathBuf;
@@ -280,6 +281,68 @@ fn a_table_that_cannot_be_read_whole_is_refused() {
     fs::remove_dir_all(log).unwrap();
     let why: WcolError = folder.json("SELECT id FROM t").unwrap_err();
     assert_eq!(why.class(), ErrorClass::BadInput);
+}
+
+const WRITTEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/delta");
+
+/// The tables that Spark wrote and WCOL reads whole, each with how many rows it has.
+const READ: [(&str, usize); 8] = [
+    ("basic-with-inserts-deletes-checkpoint", 41),
+    ("basic-with-inserts-merge", 140),
+    ("basic-with-inserts-updates", 100),
+    ("data-reader-primitives", 11),
+    ("log-replay-dv-key-cases", 47),
+    ("log-replay-special-characters", 0),
+    ("multi-part-checkpoint", 31),
+    ("only-checkpoint-files", 25),
+];
+
+/// The others, each with what its refusal names.
+const NOT_READ: [(&str, &str); 8] = [
+    ("data-reader-partition-values", "leaves to its partition"),
+    ("data-reader-timestamp_ntz", "leaves to its partition"),
+    ("dv-partitioned-with-checkpoint", "leaves to its partition"),
+    ("dv-with-columnmapping", "leaves to its partition"),
+    ("kernel-timestamp-int96", "leaves to its partition"),
+    // Their timestamps are INT96.
+    ("table-with-columnmapping-mode-id", "column TimestampType"),
+    ("table-with-columnmapping-mode-name", "column TimestampType"),
+    ("versions-not-contiguous", "lacks commit 1"),
+];
+
+/// `rows` in an order that does not depend on which file a row came from.
+fn sorted(ran: &Value) -> Vec<String> {
+    let rows = ran["rows"].as_array().unwrap();
+    let mut rows: Vec<String> = rows.iter().map(Value::to_string).collect();
+    rows.sort_unstable();
+    rows
+}
+
+#[test]
+fn a_table_that_spark_wrote_has_the_rows_that_come_with_it() {
+    for (name, count) in READ {
+        let folder = PathBuf::from(WRITTEN).join(name);
+        let all = |files| json_of(vec![Table::new("t", files)], "SELECT * FROM t").unwrap();
+        let read = all(vec![folder.join("delta")]);
+        let expected = fs::read_dir(folder.join("expected")).unwrap();
+        let expected = all(expected.map(|file| file.unwrap().path()).collect());
+        assert_eq!(read["columns"], expected["columns"], "{name}");
+        assert_eq!(sorted(&read), sorted(&expected), "{name}");
+        assert_eq!(sorted(&read).len(), count, "{name}");
+    }
+}
+
+#[test]
+fn a_table_that_spark_wrote_and_wcol_cannot_read_is_refused() {
+    for (name, says) in NOT_READ {
+        let folder = PathBuf::from(WRITTEN).join(name).join("delta");
+        let why = json_of(
+            vec![Table::new("t", vec![folder])],
+            "SELECT COUNT(*) FROM t",
+        );
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains(says), "{name}: {why}");
+    }
 }
 
 #[test]

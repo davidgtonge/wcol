@@ -2,7 +2,7 @@
 
 import { quickstart } from "./docs.ts";
 import { GITHUB, LATEST } from "./pages.ts";
-import { type BenchRun, bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME, type Published, totalSeconds } from "./results.ts";
+import { type AgainstAthena, athenaTotal, type BenchRun, bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME, type Published, totalSeconds } from "./results.ts";
 
 const DOWNLOADS = [
   ["wcol-linux-x86_64.tar.gz", "Linux x64"],
@@ -30,7 +30,7 @@ const race = (title: string, cells: readonly Cell[], longest: number) =>
     longest,
   );
 
-export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid, published: readonly Published[], engineBytes: number): string {
+export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid, published: readonly Published[], athena: AgainstAthena, engineBytes: number): string {
   const speedup = Math.min(...[x86, arm].map((run) => seconds(run, "duckdbMs") / seconds(run, "wcolMs")));
   const startup = (engine: Engine) => (middleStartup(grid.cells, engine) / 1000).toFixed(2);
   if (bestScored(grid.cells, "wcol", "with startup").length !== grid.cells.length / ENGINES.length) throw new Error("WCOL's cold score is no longer the best at every size: change the text on starting up");
@@ -70,10 +70,10 @@ ${[
     "Startup and cold times",
   ),
   point(
-    "Runs on Cloudflare",
-    "One query spreads over many Durable Objects and reads Parquet straight from R2. Nothing runs between queries. This is the newest part, and still experimental.",
-    "/docs/deploy/",
-    "Deploy it",
+    "Faster than Athena, on Cloudflare",
+    `One query spreads over many Durable Objects and reads Parquet straight from R2. ClickBench's 43 queries, one at a time, took ${athenaTotal(athena, "repeat").toFixed(0)}&nbsp;s, against ${athenaTotal(athena, "athenaRepeat").toFixed(0)}&nbsp;s in its published results for Amazon Athena. This is the newest part, and still experimental. <a href="/docs/deploy/">Deploy it</a>, or`,
+    "/benchmarks/#athena",
+    "see every query",
   ),
   point(
     "Runs in a browser tab",
@@ -134,5 +134,5 @@ ${quickstart()}
 </ol>
 <p><a href="/how-it-works/">How it works</a> walks through the code and the architecture in more detail.</p>
 <p>Find a bug or missing a feature? Please <a href="${GITHUB}/issues">raise an issue</a> (or a PR).</p>
-<p class="small">WCOL is young. All times here are from our own runs.</p>`;
+<p class="small">WCOL is young. The times here are from our own runs, except those from ClickBench's published results.</p>`;
 }

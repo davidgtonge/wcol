@@ -1,6 +1,6 @@
 # Deploy to Cloudflare
 
-WCOL can run on your own Cloudflare account. A query then spreads over many small servers that Cloudflare starts on demand, and reads Parquet files from R2, Cloudflare's file storage. Nothing runs between queries.
+WCOL can run on your own Cloudflare account. A query then spreads over many small servers that Cloudflare starts on demand, and reads Parquet files from R2, Cloudflare's file storage. Between queries only containers wait, for [as long as you set](#settings).
 
 This is the newest part of WCOL, and still experimental. There is no hosted service to sign up for.
 

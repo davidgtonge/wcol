@@ -4,7 +4,7 @@ What each release changed for the people who use it. [The releases](https://gith
 
 ## Not released yet
 
-- **Cloudflare: a query that follows another does not wait for containers to start.** Queries one after another use the same containers, which wait 5 minutes for the next query before they stop. [`WCOL_CONTAINER_IDLE_SECONDS`](deploy.md#settings) sets the time, and waiting containers cost money: `0` stops them with their query, as before. A query that overlaps another has objects of its own. As containers now wait, every query that groups by more than a few values uses them, where before only the largest did. **The id in an answer may now start with `shared_`.** Your own id finds the job as well.
+- **Cloudflare: a query that follows another does not wait for containers to start.** Queries one after another use the same containers, which wait 5 minutes for the next query before they stop. [`WCOL_CONTAINER_IDLE_SECONDS`](deploy.md#settings) sets the time, and waiting containers cost money: `0` stops them with their query, as before. A query that overlaps another has objects of its own. As containers now wait, every query that groups by more than a few values uses them, where before only the largest did. **The id in an answer may now start with `shared_`.** Your own id finds the job as well. One at a time, ClickBench's 43 queries took 76 s repeated, against 98 s in ClickBench's [published results for Amazon Athena](https://wcol.dev/benchmarks/#athena).
 
 ## v0.4.0
 

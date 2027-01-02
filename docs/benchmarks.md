@@ -361,23 +361,39 @@ Expressions a query groups or aggregates by, such as Q35's `ClientIP - 1`, Q42's
 
 Known gaps:
 
-- On Cloudflare, the runs below are of `f28ebf9` (2026-12-16), from when `main` ran 39 of the queries. 37 of them ran there ([below](#on-cloudflare)). Q9 and Q17 failed: for a JSON answer, the coordinator's finaliser took at most 8 MiB of groups from all the reducers together, and theirs sent more. `main` has since raised that budget to 1 MiB per reducer, and 8 MiB at least (`src/runtime/coordinator/task-errors.ts`), and runs Q21, Q22, Q28 and Q39 as well. None of that has been deployed or run on Cloudflare yet.
+- On Cloudflare, all 43 run ([below](#on-cloudflare)). The older runs there are of `f28ebf9` (2026-12-16), from when `main` ran 39 of the queries. 37 of them ran there. Q9 and Q17 failed: for a JSON answer, the coordinator's finaliser took at most 8 MiB of groups from all the reducers together, and theirs sent more. `main` has since raised that budget to 1 MiB per reducer, and 8 MiB at least (`src/runtime/coordinator/task-errors.ts`), and runs Q21, Q22, Q28 and Q39 as well.
 - At 2 GiB on 16 cores, `a2a62a3` refused Q24 to Q26 before starting, because their scans' floors exceeded the budget. `fb9ece7` has since cut those floors, but they have not been rerun at 2 GiB on full hits. They run at 8 GiB, and at 12 GiB on CI.
 
 ## On Cloudflare
 
-The runs in this section are older than CI's, from 2026-12-14 and 2026-12-16, and are of the builds named beside them. Later builds have been deployed since.
-
 ### Against Athena
 
-ClickBench publishes results for Amazon Athena reading the same single Parquet file. The baseline here is its Athena (single) result of 2026-11-16: per query, the faster of its second and third runs, as ClickBench reports hot times. Athena's times are what its client saw, so WCOL's are too: from `POST /jobs` to the answer, on hosted Workers against full hits in R2. Both WCOL runs used the planner's default choice of reducers. As the warm runs recorded it, 14 queries needed none, 6 used reducer Durable Objects and 17 used containers. The runs are in [docs/results/cloudflare-vs-athena-cold.csv](results/cloudflare-vs-athena-cold.csv) and [docs/results/cloudflare-vs-athena-hot.csv](results/cloudflare-vs-athena-hot.csv).
+On 2027-01-02, `efed9474c` ran all 43 queries on hosted Workers against full hits in R2, each three times in a row, one query at a time. Athena's times are ClickBench's published Athena (single) result of 2026-11-16, for the same single Parquet file. We did not run Athena. Both are what the client saw: for WCOL, from `POST /jobs` to the answer.
+
+| All 43 queries | WCOL | Athena | WCOL / Athena |
+|---|--:|--:|--:|
+| First try | 93.6 s | 111.0 s | 0.84 |
+| The faster of the second and third | 75.6 s | 97.7 s | 0.77 |
+
+- Repeated, WCOL was faster on 35 of 43, and its geometric mean is 0.64 of Athena's. Athena was faster on Q12, Q18, Q20, Q21, Q22, Q32, Q33 and Q34. WCOL loses the most on Q22, at 7.1 s against 3.3 s.
+- Against ClickBench's Athena (partitioned), which reads the same data cut into 100 files, WCOL with its one file took 93.6 s against 92.1 s for the first tries, and 75.6 s against 83.2 s repeated.
+- All 129 runs finished on their first attempt. 42 queries matched DuckDB's answers. Q17 has many right answers and was not checked.
+- The planner used reducer containers for 29 queries and Durable Objects alone for 12. Q0 and Q6 need only the file's footer.
+- The deployment was about 6 minutes old, and had answered only Q4. The queries used one set of Durable Objects and containers, which a job leaves for the next: containers wait 5 minutes. So these first tries are not cold starts.
+- Queries that overlap, and what a query costs, were not compared.
+
+The runs are in [docs/results/cloudflare-vs-athena-efed947.csv](results/cloudflare-vs-athena-efed947.csv).
+
+### Against Athena, in December 2026
+
+These runs are of older builds, which started fresh Durable Objects and containers for every job. The baseline here is its Athena (single) result of 2026-11-16: per query, the faster of its second and third runs, as ClickBench reports hot times. Athena's times are what its client saw, so WCOL's are too: from `POST /jobs` to the answer, on hosted Workers against full hits in R2. Both WCOL runs used the planner's default choice of reducers. As the warm runs recorded it, 14 queries needed none, 6 used reducer Durable Objects and 17 used containers. The runs are in [docs/results/cloudflare-vs-athena-cold.csv](results/cloudflare-vs-athena-cold.csv) and [docs/results/cloudflare-vs-athena-hot.csv](results/cloudflare-vs-athena-hot.csv).
 
 | WCOL | Date | Queries | WCOL | Athena, hot | WCOL / Athena | Geometric mean | WCOL faster on |
 |---|---|--:|--:|--:|--:|--:|--:|
 | `f28ebf9` as deployed, cold: the faster of two passes | 2026-12-16 | 37 | 144.3 s | 78.7 s | 1.83 | 1.75 | 3 of 37 |
 | `f28ebf9` with a warm pool, hot: the fastest of runs 2 and 3 in either of two passes | 2026-12-16 | 37 | 110.7 s | 78.7 s | 1.41 | 1.31 | 6 of 37 |
 
-As deployed, every job starts fresh Durable Objects and containers, and production stays that way by design. The warm build (`5bd2945`) adds to `f28ebf9` only a pool that keeps node Durable Objects and reducer containers warm between jobs, to time hot runs the way ClickBench does. It was a measurement build and was never on `main`.
+As deployed then, every job started fresh Durable Objects and containers. The warm build (`5bd2945`) adds to `f28ebf9` only a pool that keeps node Durable Objects and reducer containers warm between jobs, to time hot runs the way ClickBench does. It was a measurement build and was never on `main`.
 
 The hot figures take each query's fastest of four runs, runs 2 and 3 in each of two passes, where Athena's take the fastest of two. The first pass was much slower than the second: on its own it took 2.40 times Athena's total and 2.05 by geometric mean. The second pass alone took 1.37 times and 1.29, over the 35 queries it finished.
 

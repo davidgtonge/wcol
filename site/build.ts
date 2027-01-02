@@ -12,7 +12,7 @@ import { benchmarks } from "./benchmarks.ts";
 import { docsPages } from "./docs.ts";
 import { home } from "./home.ts";
 import { howItWorks, page, playground } from "./pages.ts";
-import { latestRun, readGrid, readInLittleMemory, readLowMemory, readPublished } from "./results.ts";
+import { latestRun, readAgainstAthena, readGrid, readInLittleMemory, readLowMemory, readPublished } from "./results.ts";
 import { security } from "./security.ts";
 import { walkthroughs } from "./walkthroughs/index.ts";
 import { record } from "./walkthroughs/record.ts";
@@ -48,15 +48,16 @@ fs.rmSync(DIST, { recursive: true, force: true });
 const run = latestRun(path.join(ROOT, "docs/results"));
 const grid = readGrid(path.join(ROOT, "docs/results/scaling-grid.csv"));
 const published = readPublished(path.join(ROOT, "docs/results/clickbench-published.csv"));
+const athena = readAgainstAthena(path.join(ROOT, "docs/results/cloudflare-vs-athena-efed947.csv"));
 /** What a visitor downloads of the engine: its Wasm, compressed as the site's host sends it. */
 const engineBytes = fs
   .readdirSync(APP)
   .filter((file) => file.endsWith(".wasm"))
   .reduce((sum, file) => sum + gzipSync(fs.readFileSync(path.join(APP, file))).length, 0);
-write("index.html", page("/", "WCOL: SQL on Parquet, CSV and Iceberg", home(run, grid, published, engineBytes)));
+write("index.html", page("/", "WCOL: SQL on Parquet, CSV and Iceberg", home(run, grid, published, athena, engineBytes)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
 for (const { route, title, body } of walkthroughs(await record(fs.readFileSync(path.join(ROOT, SAMPLE))))) write(`${route.slice(1)}index.html`, page("/how-it-works/", title, body));
-write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid, published, readLowMemory(path.join(ROOT, "docs/results/low-memory-5a0c1e4.csv")), readInLittleMemory(path.join(ROOT, "docs/results/engines-in-96mb.csv")))));
+write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid, published, readLowMemory(path.join(ROOT, "docs/results/low-memory-5a0c1e4.csv")), readInLittleMemory(path.join(ROOT, "docs/results/engines-in-96mb.csv")), athena)));
 for (const { route, title, body } of docsPages()) write(`${route.slice(1)}index.html`, page("/docs/", title, body));
 write("security/index.html", page("/security/", "Security", security()));
 

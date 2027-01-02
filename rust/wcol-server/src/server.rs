@@ -44,6 +44,7 @@ use crate::background::Cores;
 use crate::callers::Callers;
 use crate::heavy_texts::HeavyTexts;
 use crate::rest::Rest;
+use crate::trino;
 use crate::versions::Versions;
 
 /// Each has a thread, and at most one query that runs or waits.
@@ -369,6 +370,10 @@ impl Server {
 
     /// `answer` if there is room for it, before its query gives up its turn.
     fn with_room(&self, answer: Answer, waited: Duration) -> Result<Answered, Failed> {
+        let answer = Answer {
+            json: trino::named_in(self.settings.dialect, answer.json)?,
+            ..answer
+        };
         let mut share = self.room.share();
         share.grow(answer.json.len() as u64, Duration::ZERO)?;
         Ok(Answered {

@@ -18,4 +18,5 @@ mod heavy_texts;
 pub mod open_files;
 mod rest;
 pub mod server;
+pub mod trino;
 mod versions;

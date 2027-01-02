@@ -13,6 +13,7 @@ use warehouse::{Served, TOKEN};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_data::stop::Until;
 use wcol_plan::plan::job::{Dialect, Sql};
+use wcol_server::trino;
 use wcol_tables::engine::{Engine, Limits};
 use wcol_tables::tables::{Table, Version};
 
@@ -33,7 +34,8 @@ fn answer_on(lake: &Engine, tables: &[Table], sql: Sql, workers: usize) -> WcolR
     let answer = lake
         .plan(&tables, sql, limits, &Until::Never)?
         .run(workers)??;
-    Ok(serde_json::from_str(&answer.json).unwrap())
+    let json = trino::named_in(sql.dialect, answer.json)?;
+    Ok(serde_json::from_str(&json).unwrap())
 }
 
 fn rows_on(lake: &Engine, tables: &[Table], sql: &str, workers: usize) -> WcolResult<Value> {

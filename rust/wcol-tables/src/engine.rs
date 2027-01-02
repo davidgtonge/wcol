@@ -13,7 +13,7 @@ use wcol_data::stop::Until;
 use wcol_host::run_native::{Source, Threads};
 use wcol_lake::{Lake, Snapshot};
 use wcol_plan::plan::job::{
-    check_table_names, Dialect, Job, JobRequest, NamedObject, PlannerHints, Sql, TableLocation,
+    check_table_names, Job, JobRequest, NamedObject, PlannerHints, Sql, TableLocation,
 };
 use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
@@ -355,10 +355,7 @@ impl Planned<'_> {
             Ok(_) | Err(_) => return Ok(Err(TooLarge(most))),
         };
         Ok(Ok(Answer {
-            json: match self.request.job.dialect {
-                Dialect::DuckDb => ran.json,
-                Dialect::Trino => in_lower_case(&ran.json)?,
-            },
+            json: ran.json,
             types: answer_types(&self.request, &ran.columns)?,
             files: self.request.files.len(),
             times: Times {
@@ -409,21 +406,6 @@ fn misplaced() -> WcolError {
     WcolError::new(ErrorClass::Bug, why)
 }
 
-/// `answer` with its columns named in lower case, as Trino names them.
-fn in_lower_case(answer: &str) -> WcolResult<String> {
-    const HEAD: &str = "{\"columns\":";
-    let wrong = || WcolError::new(ErrorClass::Bug, "an answer without columns");
-    let rest = answer.strip_prefix(HEAD).ok_or_else(wrong)?;
-    // Its rows, which may be many, are not parsed.
-    let mut names = serde_json::Deserializer::from_str(rest).into_iter::<Vec<String>>();
-    let Some(Ok(columns)) = names.next() else {
-        return Err(wrong());
-    };
-    let rows = &rest[names.byte_offset()..];
-    let columns: Vec<String> = columns.iter().map(|name| name.to_lowercase()).collect();
-    Ok(format!("{HEAD}{}{rows}", serde_json::json!(columns)))
-}
-
 struct Clock(Instant);
 
 impl Clock {
@@ -440,7 +422,7 @@ mod tests {
     use wcol_data::error::ErrorClass;
     use wcol_data::stop::Until;
 
-    use super::{in_lower_case, Engine, Limits, Open};
+    use super::{Engine, Limits, Open};
     use crate::tables::Table;
 
     /// Files that are not those of the plan are a fault, and never read as each other.
@@ -479,13 +461,5 @@ mod tests {
             let failed = planned.run(1).err().unwrap();
             assert_eq!(failed.class(), ErrorClass::Bug, "{failed}");
         }
-    }
-
-    #[test]
-    fn names_columns_in_lower_case() {
-        let answer = r#"{"columns":["URL","_col1"],"rows":[["A]",1]]}"#;
-        let named = r#"{"columns":["url","_col1"],"rows":[["A]",1]]}"#;
-        assert_eq!(in_lower_case(answer).unwrap(), named);
-        assert!(in_lower_case("{}").is_err());
     }
 }

@@ -110,7 +110,7 @@ wcol-exec/src/
 
 **[`wcol-reducer-server`](../rust/wcol-reducer-server/)** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol-host` and has no reduction, scheduling or spill logic of its own.
 
-**[`wcol-server`](../rust/wcol-server/)** answers SQL over HTTP, of files on its machine, in S3 and at URLs, and of Iceberg tables ([server.md](server.md)). `wcol-tables` keeps the tables open and runs the queries, of which the server lets a bounded number run at once. It looks every few seconds at whether each table changed. With `--athena`, and only then, `wcol-athena` stands beside it ([athena.md](athena.md)). It and `wcol-tables` alone turn on `wcol-plan`'s `trino` feature.
+**[`wcol-server`](../rust/wcol-server/)** answers SQL over HTTP, of files on its machine, in S3 and at URLs, and of Iceberg tables ([server.md](server.md)). `wcol-tables` keeps the tables open and runs the queries, of which the server lets a bounded number run at once. It looks every few seconds at whether each table changed. With `--athena`, and only then, `wcol-athena` stands beside it ([athena.md](athena.md)). It alone turns on `wcol-plan`'s `trino` feature.
 
 **[`wcol-nodejs`](../rust/wcol-nodejs/)** is the native add-on of the `@wcol/node` npm package (`nodejs/`). All of its `unsafe` is in `src/napi.rs`.
 

@@ -1529,7 +1529,6 @@ version = "0.1.0"
 name = "wcol-tables"
 version = "0.1.0"
 dependencies = [
- "serde_json",
  "wcol",
  "wcol-cache",
  "wcol-data",

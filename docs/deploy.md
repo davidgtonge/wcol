@@ -124,7 +124,7 @@ WCOL is free, and Cloudflare bills you for what it uses. These are the kinds of 
 
 <a id="after-a-query"></a>
 
-Queries that come one after another share one set of Durable Objects. Cloudflare hibernates those when they are idle, and wakes them for the next query. If a query used containers, they wait 5 minutes for another one, which then does not wait for containers to start. Each query restarts the 5 minutes, and a waiting container costs its memory and disk. `WCOL_CONTAINER_IDLE_SECONDS` sets the time. A query that comes while another runs has Durable Objects and containers of its own, which stop with it.
+Queries that come one after another share one set of Durable Objects. Cloudflare hibernates those when they are idle, and wakes them for the next query. If a query used containers, they wait 5 minutes for another one, which then does not wait for containers to start. Each query restarts the 5 minutes, and a waiting container costs its memory and disk. `WCOL_CONTAINER_IDLE_SECONDS` sets the time. A query that comes while another runs has Durable Objects and containers of its own, which stop with it. So has a query that is tried again.
 
 Once the containers have stopped and no query runs, only storage and the plan cost anything. The records in `_jobs/` stay until you delete them. This rule deletes them after 30 days:
 

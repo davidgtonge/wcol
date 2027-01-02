@@ -169,9 +169,11 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
     this.become({ kind: "idle" });
   }
 
-  /** How long a container let go now is kept: only the shared objects have a next job. */
+  /** How long a container let go now is kept: only the shared objects have a next job, and it starts on those of a first attempt. */
   private idleMs(): number {
-    return this.serving && isSharedJob(this.serving.jobId) ? 1000 * wholeSetting(this.env, "WCOL_CONTAINER_IDLE_SECONDS", 300, 0) : 0;
+    const { serving } = this;
+    const hasNext = serving !== undefined && isSharedJob(serving.jobId) && serving.executionAttempt === 1;
+    return hasNext ? 1000 * wholeSetting(this.env, "WCOL_CONTAINER_IDLE_SECONDS", 300, 0) : 0;
   }
 
   private become(next: Reducer): void {

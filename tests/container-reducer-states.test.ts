@@ -355,8 +355,8 @@ describe("a container reducer's deadline alarm", () => {
 });
 
 /** Run `jobId`'s one reducer on `reducer` to its end, and let what follows it settle. */
-async function runJob(reducer: WcolReducer, run: () => Run | undefined, jobId: string): Promise<void> {
-  const { body } = await reducer.prepareTask(prepare(undefined, { jobId, executionAttempt: 1 }));
+async function runJob(reducer: WcolReducer, run: () => Run | undefined, jobId: string, executionAttempt = 1): Promise<void> {
+  const { body } = await reducer.prepareTask(prepare(undefined, { jobId, executionAttempt }));
   run()?.finish();
   await new Response(body).arrayBuffer();
   await new Promise((resolve) => setTimeout(resolve, 30));
@@ -404,11 +404,11 @@ describe("a container of the shared objects", () => {
     assert.deepEqual([container.running, runs.length], [true, 1]);
   });
 
-  it("is stopped with its reducer where the deployment keeps none, and for a job with objects of its own", async () => {
-    for (const [idle, jobId] of [["0", "shared_a"], ["300", "own"]] as const) {
+  it("is stopped with its reducer where the deployment keeps none, for a job with objects of its own, and for a retry", async () => {
+    for (const [idle, jobId, executionAttempt] of [["0", "shared_a", 1], ["300", "own", 1], ["300", "shared_a", 2]] as const) {
       const { reducer, container, runs, io } = containerReducer(idle);
-      await runJob(reducer, latest(runs), jobId);
-      assert.deepEqual([container.running, io.alarm, asked(runs[0], "/restart")], [false, null, []], jobId);
+      await runJob(reducer, latest(runs), jobId, executionAttempt);
+      assert.deepEqual([container.running, io.alarm, asked(runs[0], "/restart")], [false, null, []], `${jobId}, attempt ${executionAttempt}`);
     }
   });
 

@@ -10,7 +10,7 @@ for the `wcol` command.
 
 ```toml
 [dependencies]
-wcol-engine = { version = "0.3", default-features = false, features = ["zstd"] }
+wcol-engine = { version = "0.4", default-features = false, features = ["zstd"] }
 ```
 
 It needs Rust 1.94.

@@ -6,7 +6,7 @@ and gives its answers as them, without a copy.
 
 ```toml
 [dependencies]
-wcol-arrow = "0.3"
+wcol-arrow = "0.4"
 ```
 
 - **`record_batches`** runs a query, and gives its answer as a `RecordBatchReader`.

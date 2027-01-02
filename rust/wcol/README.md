@@ -9,7 +9,7 @@ project's.
 
 ```toml
 [dependencies]
-wcol-engine = { version = "0.3", default-features = false, features = ["zstd"] }
+wcol-engine = { version = "0.4", default-features = false, features = ["zstd"] }
 ```
 
 ```rust,no_run

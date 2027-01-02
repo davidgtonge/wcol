@@ -2,6 +2,12 @@
 
 What each release changed for the people who use it. [The releases](https://github.com/davidgtonge/wcol/releases) on GitHub have the programs, and longer notes on the older versions. WCOL is still experimental.
 
+## Not released yet
+
+### More SQL
+
+- **Two tables joined by an equality inside an `OR`,** where every branch has it and the `OR` stands beside other conditions, as in `a.day = 1 AND ((a.k = b.k AND b.x = 2) OR (a.k = b.k AND b.y = 3))`. It ran only where the `OR` was the whole `WHERE` or `ON`. TPC-DS's queries 13 and 48 are written so.
+
 ## v0.3.0
 
 1 January 2027. WCOL's engine is on crates.io, for programs in Rust. This release also puts right a wrong answer that v0.2.4 can give with little memory, so move to it if you use v0.2.4. Two kinds of query that were refused now run.

@@ -304,9 +304,15 @@ unsafe extern "C" fn deliver(
 /// `call`'s result, `what` of which it writes to where it is told.
 fn given<T>(what: &str, call: impl FnOnce(*mut T) -> sys::napi_status) -> Result<T, String> {
     let mut result = MaybeUninit::uninit();
-    match call(result.as_mut_ptr()) {
-        // SAFETY: Node-API writes the result of a call that it says is done.
-        sys::Status::napi_ok => Ok(unsafe { result.assume_init() }),
+    done(what, call(result.as_mut_ptr()))?;
+    // SAFETY: Node-API writes the result of a call that it says is done.
+    Ok(unsafe { result.assume_init() })
+}
+
+/// Whether a call that was to give `what` did, by its `status`.
+fn done(what: &str, status: sys::napi_status) -> Result<(), String> {
+    match status {
+        sys::Status::napi_ok => Ok(()),
         status => Err(format!("Node-API did not give {what}: status {status}")),
     }
 }
@@ -371,7 +377,10 @@ unsafe fn list(env: napi_env, values: Vec<Js>) -> Result<napi_value, String> {
         })?;
         for (at, value) in (0..).zip(values) {
             let value = js(env, value)?;
-            sys::napi_set_element(env, array, at, value);
+            done(
+                "an array's value",
+                sys::napi_set_element(env, array, at, value),
+            )?;
         }
         Ok(array)
     }

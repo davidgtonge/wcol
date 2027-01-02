@@ -12,10 +12,9 @@ use super::{
 };
 use wcol_predicate::CmpOp;
 
-/// Why a JOIN is refused that no hash join runs.
-pub(crate) const UNEQUATED: &str =
-    "a JOIN but on an equality of a column of each side, or a CROSS JOIN \
-                                    but with one, or with a query of one row";
+/// Why a JOIN of a JOIN's rows is refused that equates no column of a side with one of the other.
+const UNEQUATED: &str = "a JOIN on no equality of a column of each side, where a side is itself a \
+                         JOIN or a query of one: name that side in a WITH";
 
 /// `query`'s FROM, where it is a JOIN of a JOIN, or of two, with each such side a nested query, of
 /// each column of its tables that `query` reads, all named by `names`, as `#j0`. A conjunct of the

@@ -187,6 +187,15 @@ impl<'a> TableFiles<'a> {
         }
     }
 
+    /// The most rows it can have: of a Parquet file, or a table that a step wrote, those it has.
+    pub fn most_rows(&self) -> u64 {
+        match self {
+            #[cfg(feature = "csv")]
+            Self::Csv(csv) => csv.most_rows(),
+            files => files.rows(),
+        }
+    }
+
     /// About the bytes of the columns `read`, once decompressed: of a CSV file, by their share of
     /// its columns.
     pub fn uncompressed_bytes(&self, read: impl Fn(u32) -> bool) -> u64 {

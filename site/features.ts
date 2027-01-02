@@ -49,7 +49,8 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
         EVERYWHERE,
       ],
       ["Joins of several files", ["yes", "soon", "yes"], "What does not fit in memory goes to disk, or to R2 on Cloudflare."],
-      ["Joins with no equality in <code>ON</code>, and <code>NATURAL JOIN</code>", NOWHERE],
+      ["<code>CROSS JOIN</code>, and joins with no equality in <code>ON</code>", EVERYWHERE, "Of two tables whose rows make at most 10 million pairs."],
+      ["<code>NATURAL JOIN</code>", NOWHERE],
     ],
   },
   {

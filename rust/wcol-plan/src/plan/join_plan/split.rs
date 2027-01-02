@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::refusal::refused;
-use crate::plan::sql_parser::{JoinKind as Kind, JoinOn, UNEQUATED};
+use crate::plan::sql_parser::{JoinKind as Kind, JoinOn, OnKey};
 use wcol_data::error::WcolResult;
-use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_exec::program::compute::{ColumnExpr, Computed, Value};
 use wcol_exec::program::types::{SortTarget, Window};
 use wcol_exec::tasks::join::Renamed;
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -169,6 +169,40 @@ impl Joining<'_> {
     }
 }
 
+/// Gives `logical`'s join a key where it has none ([`keys`]): the NULL-safe equalities of an INNER
+/// JOIN's WHERE, or else one that every pair of rows has, the number 1, which each side computes.
+/// Whether it is that one.
+pub(super) fn pair_every_row(
+    logical: &mut WcolLogicalPlan,
+    on: &mut JoinOn,
+    kind: Kind,
+    widths: [u32; 2],
+) -> bool {
+    let joining = Joining {
+        widths,
+        computed: &logical.computed,
+    };
+    if !keys(&joining, logical, on, kind).is_empty() {
+        return false;
+    }
+    if kind == Kind::Inner && !on.where_keys.is_empty() {
+        on.keys.append(&mut on.where_keys);
+        return false;
+    }
+    // Past the tables' columns, a row id's place, and the columns computed.
+    let next = joining.base() + 1 + logical.computed.len() as u32;
+    let columns = [next, next + 1];
+    logical.computed.extend(columns.map(|id| Computed {
+        id,
+        expr: ColumnExpr::Constant(Value::Int(1)),
+    }));
+    on.keys.push(OnKey {
+        columns,
+        null_safe: false,
+    });
+    true
+}
+
 /// `logical`, a query of the columns of two sides, tables `tables` `widths` wide, left then
 /// right, joined by `kind` on `on`, split: its key ([`keys`]); each predicate where it runs
 /// ([`place`]); what the joined rows need of each side; and each side's scan ([`side`]).
@@ -184,9 +218,6 @@ pub(super) fn split(
         computed: &logical.computed,
     };
     let keys = keys(&joining, logical, on, kind);
-    if keys.is_empty() {
-        return Err(refused(UNEQUATED));
-    }
     let Placed {
         sides: [left, right],
         residual,

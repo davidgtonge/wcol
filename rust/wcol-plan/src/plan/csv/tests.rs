@@ -215,3 +215,28 @@ fn a_file_has_at_most_so_many_splits() {
     assert_eq!(csv.bytes(), 1 << 40);
     assert_eq!(csv.rows(), 1 << 38);
 }
+
+/// The estimate of a file's rows is by its first ones, so one whose long rows come first may have a
+/// thousand times as many. The bound holds however it is laid out, and is the rows of a small file.
+#[test]
+fn a_file_has_no_more_rows_than_its_bytes_have_room_for() {
+    let long = format!("{},1\n", "x".repeat(4_093));
+    let (longs, shorts) = (HEAD_BYTES as usize / long.len(), 1_000_000);
+    let text = long.repeat(longs) + &"x,1\n".repeat(shorts);
+    let csv = cut(text.as_bytes(), SPLIT_BYTES).unwrap();
+    let rows = (longs + shorts) as u64;
+    assert!(csv.rows() * 400 < rows, "{}", csv.rows());
+    assert!(
+        (rows..=2 * rows).contains(&csv.most_rows()),
+        "{}",
+        csv.most_rows()
+    );
+
+    for (text, rows) in [("a,b\n1,x\n2,y\n", 3), ("1,2\n3,4", 2), ("1\n\n3\n", 3)] {
+        assert_eq!(
+            cut(text.as_bytes(), SPLIT_BYTES).unwrap().most_rows(),
+            rows,
+            "{text}"
+        );
+    }
+}

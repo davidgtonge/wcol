@@ -48,6 +48,7 @@ pub struct CsvFile {
     splits: Vec<Split>,
     /// The bytes of a row, by the file's first.
     row_bytes: u64,
+    most_rows: u64,
 }
 
 impl CsvFile {
@@ -99,6 +100,9 @@ impl CsvFile {
                 .filter(|split| split.start < split.end)
                 .collect(),
             row_bytes: head.row_bytes,
+            most_rows: head.rows
+                + (file_bytes.saturating_sub(head.rows_end))
+                    .div_ceil(u64::from(head.dialect.columns).max(1)),
         })
     }
 
@@ -120,6 +124,12 @@ impl CsvFile {
     /// The rows it may have.
     pub fn rows(&self) -> u64 {
         self.splits().map(|(_, rows)| rows).sum()
+    }
+
+    /// The most rows it can have, its titles among them: those of its first bytes, and of the rest
+    /// one for each byte a column, as a row has a delimiter or an end after each of its fields.
+    pub fn most_rows(&self) -> u64 {
+        self.most_rows
     }
 
     pub fn bytes(&self) -> u64 {
@@ -174,6 +184,9 @@ struct Head {
     /// Where its rows start, after a byte order mark and the titles.
     rows_at: u64,
     row_bytes: u64,
+    /// The whole rows of its first bytes, and where they end.
+    rows: u64,
+    rows_end: u64,
 }
 
 impl Head {
@@ -213,6 +226,8 @@ impl Head {
             kinds,
             rows_at: (start + if titled { first_bytes } else { 0 }) as u64,
             row_bytes: (whole.bytes / whole.rows.max(1)).max(1) as u64,
+            rows: whole.rows as u64,
+            rows_end: (start + whole.bytes) as u64,
         })
     }
 }

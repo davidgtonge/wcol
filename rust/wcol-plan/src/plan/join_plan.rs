@@ -4,7 +4,7 @@
 //! JOIN builds the side taken to send less once filtered; a SEMI or ANTI JOIN its right side, and
 //! probes with the left, whose rows it keeps.
 
-use crate::plan::column_types::key_kind;
+use crate::plan::column_types::{check_read, key_kind, narrowest};
 use crate::plan::execution_graph::{build_join_graph, ExecutionGraph, ExecutionPlan, SentKeys};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
@@ -16,6 +16,7 @@ use crate::plan::query_dispatch::{
     computed_catalog_column, leaf_columns, lower_rows, node_programs, row_id_catalog_column,
     shape_graph, sql_error, NodeProgram, Table, COMBINER_BYTES,
 };
+use crate::plan::refusal::refused;
 use crate::plan::result::result_columns;
 use crate::plan::scans::scan_output;
 use crate::plan::sources::{SourceTable, Sources, StepColumns};
@@ -40,11 +41,15 @@ use wcol_predicate::Predicate;
 /// that, either.
 const MOST_SENT: f64 = 0.75;
 
+/// The most pairs of rows that a join on no equality may have to test, by its tables' rows: one
+/// task tests them all, in seconds.
+const MAX_PAIRS: u64 = 10_000_000;
+
 mod kept;
 mod split;
 use kept::kept_part;
 pub(super) use kept::known_part;
-use split::{split, Split, Typed};
+use split::{pair_every_row, split, Split, Typed};
 
 /// A JOIN of two of a job's tables, planned but for where it runs and what takes its rows.
 pub(crate) struct PlannedJoin<'s> {
@@ -54,6 +59,9 @@ pub(crate) struct PlannedJoin<'s> {
     /// The columns the whole query computes, those of its sides' keys too.
     computed: Vec<Computed>,
     split: Split,
+    /// Whether it pairs every row of a side with every row of the other, as no equality joins them:
+    /// every row then has the one key.
+    pairs_every_row: bool,
     /// Its result columns, as its SQL names them.
     pub output: Vec<OutputItem>,
 }
@@ -80,17 +88,22 @@ pub(crate) fn plan_join<'s>(
             leaf_columns(leaves, table.numbers()).into_iter().map(named)
         })
         .collect();
-    let (logical, output, on) = plan_lowered_join(query, written, &columns).map_err(sql_error)?;
-    let logical = break_ties_at_limit(logical, &output).map_err(sql_error)?;
-    let split = split(
-        &logical,
-        &on,
-        kind,
-        catalog_widths(&tables),
-        sides.map(|(table, _)| table.0),
-    )?;
-    for (side, table) in split.sides.iter().zip(&tables) {
-        crate::plan::column_types::check_read(&side.plan.columns, &table.files)?;
+    let (logical, output, mut on) =
+        plan_lowered_join(query, written, &columns).map_err(sql_error)?;
+    let mut logical = break_ties_at_limit(logical, &output).map_err(sql_error)?;
+    let widths = catalog_widths(&tables);
+    let pairs_every_row = pair_every_row(&mut logical, &mut on, kind, widths);
+    if pairs_every_row {
+        check_pairs(tables.each_ref().map(|table| table.files.most_rows()))?;
+    }
+    let names = sides.map(|(table, _)| table.0);
+    let mut split = split(&logical, &on, kind, widths, names)?;
+    for (side, table) in split.sides.iter_mut().zip(&tables) {
+        if side.plan.columns.is_empty() {
+            // Only its rows count.
+            side.plan.columns.extend(narrowest(&table.files)?);
+        }
+        check_read(&side.plan.columns, &table.files)?;
     }
     Ok(PlannedJoin {
         kind,
@@ -98,8 +111,23 @@ pub(crate) fn plan_join<'s>(
         tables,
         computed: logical.computed,
         split,
+        pairs_every_row,
         output,
     })
+}
+
+/// Refuses a join on no equality of two tables that have up to `rows` past [`MAX_PAIRS`]. It counts
+/// what the tables have, not what a filter keeps, as no plan knows that.
+fn check_pairs(rows: [u64; 2]) -> WcolResult<()> {
+    let [left, right] = rows;
+    if left.saturating_mul(right) <= MAX_PAIRS {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "a JOIN on no equality of a column of each side, where its tables have more than \
+         {MAX_PAIRS} pairs of rows, here up to {left} rows and {right}: join them on an equality, \
+         or make a side smaller in a query of its own, with DISTINCT, GROUP BY or LIMIT"
+    )))
 }
 
 /// Which side of a join its tasks hold the rows of, and which they probe those with: 0 the
@@ -163,11 +191,14 @@ impl PlannedJoin<'_> {
             [0, 1].map(|at| kept_part(&split.sides[at].plan.filter, tables[at].files.objects()));
         let kept = [0, 1].map(|at| (bytes[at] as f64 * parts[at]) as u64);
         let roles = Roles::of(self.kind, kept);
-        let tasks = join_task_count(
-            bytes[roles.build],
-            rows[roles.probe],
-            &config.hash_aggregate,
-        );
+        let tasks = match self.pairs_every_row {
+            true => 1,
+            false => join_task_count(
+                bytes[roles.build],
+                rows[roles.probe],
+                &config.hash_aggregate,
+            ),
+        };
 
         let catalog = self.joined_catalog()?;
         let metadata = joined_metadata(tables, catalog_widths(tables));
@@ -231,6 +262,10 @@ impl PlannedJoin<'_> {
         let host = NativeHost::HERE?;
         // Of files that come from afar, waiting to read costs more than it spares.
         config.graph_rows?;
+        // A key that every row has drops none.
+        if self.pairs_every_row {
+            return None;
+        }
         match join_kind(self.kind, roles) {
             JoinKind::Inner | JoinKind::Semi | JoinKind::Outer(Side::Build) => {}
             JoinKind::Outer(Side::Probe) | JoinKind::Full | JoinKind::Anti => return None,

@@ -91,6 +91,8 @@ const QUERIES: Record<string, string> = {
   exists: "SELECT o.id FROM orders o WHERE o.amount > 80 AND EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer AND c.code <> o.code)",
   absent: "SELECT COUNT(*) AS n FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer AND c.code = o.code)",
   correlated: "SELECT o.id FROM orders o WHERE o.id > (SELECT MAX(p.id) - 5000 FROM orders p WHERE p.customer = o.customer)",
+  pairs: "SELECT c.id, b.amount FROM customers c LEFT JOIN (SELECT amount, COUNT(*) AS n FROM orders GROUP BY amount) b ON b.amount > c.id AND b.n > 412",
+  crossed: "SELECT b.code, COUNT(*) AS n, MAX(c.name) AS last FROM customers c CROSS JOIN (SELECT code, COUNT(*) AS n FROM orders GROUP BY code) b GROUP BY b.code",
   empty: "SELECT c.name, COUNT(*) AS n FROM orders o JOIN customers c ON o.customer = c.id WHERE o.id < 0 GROUP BY c.name",
 };
 

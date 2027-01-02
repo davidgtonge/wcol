@@ -345,12 +345,81 @@ fn workers_run_a_join_on_the_coordinator_or_on_nodes_of_its_own() {
 }
 
 #[test]
-fn a_join_but_on_an_equality_of_integers_or_text_is_refused() {
-    for on in ["a.n < b.n", "a.f = b.f", "a.n = b.f"] {
+fn a_join_on_an_equality_of_floats_alone_is_refused() {
+    for on in ["a.f = b.f", "a.n = b.f"] {
         let sql = format!("SELECT COUNT(*) FROM hits a JOIN hits b ON {on}");
         let refused = plan(&sql, tiny(), CrossSlot::Thread).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused, "{on}");
     }
+}
+
+/// A JOIN on no equality, of any kind, pairs every row of a side with every row of the other in
+/// one task, and tests the rest of its ON there.
+#[test]
+fn a_join_on_no_equality_pairs_every_row_in_one_task() {
+    for (join, kind, residual) in [
+        ("JOIN hits b ON a.n < b.n", JoinKind::Inner, 0),
+        ("CROSS JOIN hits b", JoinKind::Inner, 0),
+        (
+            "LEFT JOIN hits b ON a.n < b.n",
+            JoinKind::Outer(Side::Probe),
+            1,
+        ),
+        ("FULL JOIN hits b ON a.n < b.n", JoinKind::Full, 1),
+        ("SEMI JOIN hits b ON a.n < b.n", JoinKind::Semi, 1),
+        ("ANTI JOIN hits b ON a.n < b.n", JoinKind::Anti, 1),
+        ("JOIN hits b ON a.n = b.n OR a.g = b.g", JoinKind::Inner, 0),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM hits a {join}");
+        let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
+        let [(_, program)] = joins(&exec)[..] else {
+            panic!("one join task: {sql}");
+        };
+        assert_eq!(
+            (program.kind, program.residual.len()),
+            (kind, residual),
+            "{sql}"
+        );
+        assert_eq!(program.keys().unwrap().len(), 1, "{sql}");
+    }
+}
+
+/// The limit is on the rows of the one side times those of the other, whatever that comes to, and
+/// before any filter. The refusal says what to do.
+#[test]
+fn a_join_on_no_equality_past_the_limit_of_pairs_is_refused() {
+    let of = |rows: u64, on: &str| {
+        let sql = format!("SELECT COUNT(*) FROM hits a JOIN hits b ON {on} WHERE a.id = 1");
+        plan(&sql, Plan { rows, ..tiny() }, CrossSlot::Thread)
+    };
+    assert!(of(3_162, "a.n < b.n").is_ok());
+    // The square of the last is 0 in 64 bits.
+    for rows in [3_163, 1 << 32] {
+        let refused = of(rows, "a.n < b.n").unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused);
+        let message = refused.to_string();
+        for part in [
+            &rows.to_string(),
+            "10000000",
+            "an equality",
+            "a query of its own",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+    }
+    assert!(of(1 << 32, "a.n = b.n").is_ok());
+}
+
+/// A key that every row has tells the probe side nothing, so its scans do not wait for it.
+#[test]
+fn a_join_on_no_equality_sends_no_keys() {
+    let keys = |on: &str| {
+        let sql = format!("SELECT COUNT(*) FROM few a JOIN few b ON {on} AND b.id < 2");
+        sent_keys(&sql, large(), None)
+    };
+    assert_eq!(keys("a.n < b.n"), None);
+    let sql = "SELECT COUNT(*) FROM hits a CROSS JOIN few b WHERE b.id < 2";
+    assert_eq!(sent_keys(sql, tiny(), None), None);
 }
 
 /// A LEFT JOIN whose left side sends more bytes builds its right side, as a SEMI or ANTI JOIN does
@@ -559,6 +628,36 @@ fn each_equality_of_each_side_is_a_key_part() {
             assert_eq!(keys, &[4, 5, 1]);
         }
     }
+}
+
+/// A NULL-safe equality of an INNER JOIN's WHERE is its key where it has no other: beside another
+/// it is a filter alone. An outer join's WHERE gives no key, as it drops rows of no match.
+#[test]
+fn a_null_safe_equality_of_the_where_is_the_key_of_an_inner_join_without_one() {
+    let keys = |sql: &str| {
+        let sql = format!("SELECT a.id FROM hits a {sql}");
+        let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
+        let keys = joins(&exec)[0].1.keys.iter();
+        keys.map(|key| (key.build.min(key.probe), key.null_safe))
+            .collect::<Vec<_>>()
+    };
+    let constant = (2 * tiny().leaves.len() + 1) as u32;
+    for (sql, expected) in [
+        (", hits b WHERE a.g IS NOT DISTINCT FROM b.g", &[(5, true)][..]),
+        (
+            ", hits b WHERE a.id < b.id AND b.n IS NOT DISTINCT FROM a.n AND NOT a.g IS DISTINCT FROM b.g",
+            &[(1, true), (5, true)],
+        ),
+        (", hits b WHERE a.n = b.n AND a.g IS NOT DISTINCT FROM b.g", &[(1, false)]),
+        ("FULL JOIN hits b ON a.n = b.n WHERE a.g IS NOT DISTINCT FROM b.g", &[(1, false)]),
+    ] {
+        assert_eq!(keys(sql), expected, "{sql}");
+    }
+    let outer = keys("LEFT JOIN hits b ON a.n < b.n WHERE a.g IS NOT DISTINCT FROM b.g");
+    assert!(
+        matches!(outer[..], [(key, false)] if key >= constant),
+        "{outer:?}"
+    );
 }
 
 /// The columns that the build side's scans tell of and the probe side's test, of `sql`'s join of

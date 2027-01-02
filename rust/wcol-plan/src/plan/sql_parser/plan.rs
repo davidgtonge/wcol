@@ -40,7 +40,7 @@ mod window;
 
 use aggregate::{group_operand, plan_having};
 use columns::{column_id, Columns};
-use filter::collect_filters;
+use filter::{collect_filters, terms};
 use guard::Rows;
 use output::{group_items, row_items};
 use scaled::Groups;
@@ -298,6 +298,9 @@ pub struct JoinOn {
     pub keys: Vec<OnKey>,
     /// The rest of it.
     pub predicates: Vec<Predicate>,
+    /// The query's WHERE's NULL-safe equalities of a table column of each side, which its filter
+    /// has too.
+    pub where_keys: Vec<OnKey>,
 }
 
 /// An equality of two table columns, each of another side, and whether two NULLs are equal.
@@ -316,10 +319,13 @@ pub fn plan_lowered_join<'a>(
     let query = &settled(query, columns);
     let limit = row_limit(query)?;
     let mut cols = Columns::new(columns);
-    let on = match &query.from {
+    let mut on = match &query.from {
         Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
         Reads::Table(_) | Reads::Made(_) => JoinOn::default(),
     };
+    let wheres = query.where_.as_ref().map_or_else(Vec::new, terms);
+    let where_keys = wheres.into_iter().filter_map(|one| on_key(one, &cols));
+    on.where_keys = where_keys.filter(|key| key.null_safe).collect();
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),

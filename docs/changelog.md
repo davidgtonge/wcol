@@ -2,6 +2,12 @@
 
 What each release changed for the people who use it. [The releases](https://github.com/davidgtonge/wcol/releases) on GitHub have the programs, and longer notes on the older versions. WCOL is still experimental.
 
+## Not released yet
+
+### More SQL
+
+- **Joins on no equality, and `CROSS JOIN`,** of two tables whose rows make at most 10 million pairs. So a table can be joined to a short list, or to price bands as `ON v.price >= r.least AND v.price < r.most`, by every kind of join. ([#950](https://github.com/davidgtonge/wcol/issues/950))
+
 ## v0.4.0
 
 2 January 2027. Some sorted queries came back in the wrong order in v0.2.4 and v0.3.0, with no error, so move to this version if you use either. `@wcol/node` takes parameters, reads S3, runs several queries at once and gives Arrow. Joins are much faster.

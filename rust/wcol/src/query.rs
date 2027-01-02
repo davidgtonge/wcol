@@ -15,8 +15,12 @@ use std::sync::Arc;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
 use wcol_data::OwnedColumn;
+#[cfg(feature = "iceberg")]
+use wcol_parquet::footer_plan::Plan;
+use wcol_plan::plan::iceberg_table::IcebergTable;
 use wcol_plan::plan::job::{
-    check_table_names, Dialect, Job, JobTime, NamedObject, Params, PlannerHints,
+    check_table_names, Dialect, IcebergName, Job, JobTime, NamedObject, Params, PlannerHints,
+    TableLocation,
 };
 use wcol_plan::plan::job_plan::{answer_types, table_statistics, JobPlan, PlanRequest};
 use wcol_plan::plan::physical_plan::ParquetMetadataCatalog;
@@ -27,13 +31,13 @@ use crate::delta::DeltaFolder;
 use crate::export::{self, parquet_job, write_export, Exported, Progress, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    clock, default_scans, json_job, plan, remote_scans, run_job_within, JobRun, NativeTable,
+    clock, default_scans, json_job, plan, remote_scans, run_job_within, Ahead, JobRun, NativeTable,
     Runner, LOCAL_GRAPH_ROWS, NEVER,
 };
 #[doc(hidden)]
 pub use crate::open_file::{check_written_here, is_elsewhere, Lent, RemoteVersion};
 use crate::open_file::{OpenFile, Place, ToOpen};
-use wcol_host::run_native::{Executor, Source, Threads, IO_PLACES};
+use wcol_host::run_native::{Executor, RangeRead, Source, Threads, IO_PLACES};
 
 pub use rows::Planned;
 
@@ -94,7 +98,17 @@ impl Limits {
 /// Tables of files, open and what planning needs of them read, and tables in memory, for any
 /// number of queries.
 pub struct Tables {
-    tables: Vec<Named>,
+    /// Shared with the tables of single queries over them ([`Tables::joined`]).
+    tables: Vec<Arc<Named>>,
+    through: Option<Arc<dyn Through>>,
+}
+
+/// What reads those of a query's files that are elsewhere, in place of the files themselves, and
+/// reads ahead of its scans. It is one query's own.
+#[doc(hidden)]
+pub trait Through: Ahead + Send {
+    /// What reads the file at `source` among the query's, if it is elsewhere.
+    fn file(&self, source: usize) -> Option<&dyn RangeRead>;
 }
 
 /// A table as a job names it.
@@ -107,6 +121,8 @@ struct Named {
     statistics: Option<Arc<ParquetMetadataCatalog>>,
     /// Of a Delta table, the file whose being there says that it has a newer version than this.
     newer: Option<PathBuf>,
+    /// Of an Iceberg table, its name in its catalog, and its metadata as planning takes it.
+    iceberg: Option<(IcebergName, Arc<IcebergTable>)>,
 }
 
 /// A query. It may run more than once. Each run ends with an error if one of its files was written
@@ -259,25 +275,76 @@ impl Tables {
                 files = delta.data_files(files)?;
             }
             let read: Vec<TableFile> = files.iter().map(|open| open.read.clone()).collect();
-            Ok(Named {
+            Ok(Arc::new(Named {
                 statistics: table_statistics(&table.name, &read),
                 files,
                 name: table.name,
                 types: table.types,
                 newer: delta.map(|delta| delta.next_commit()),
-            })
+                iceberg: None,
+            }))
         };
         let tables = tables.into_iter().zip(deltas).map(named);
         Ok(Self {
             tables: tables.collect::<WcolResult<_>>()?,
+            through: None,
         })
+    }
+
+    /// The Iceberg table `name`, which its catalog has as `of`: its metadata and its data files, as
+    /// they were found for one query, each with its footer.
+    #[cfg(feature = "iceberg")]
+    #[doc(hidden)]
+    pub fn of_iceberg(
+        name: String,
+        of: IcebergName,
+        table: IcebergTable,
+        files: impl Iterator<Item = (Arc<dyn RemoteVersion>, Arc<Plan>)>,
+    ) -> Self {
+        let files = files.map(|(file, footer)| OpenFile {
+            read: TableFile::Parquet(footer),
+            from: Place::Elsewhere(file),
+        });
+        Self {
+            tables: vec![Arc::new(Named {
+                name,
+                files: files.collect(),
+                types: Vec::new(),
+                // A footer counts the rows that the table deleted, too.
+                statistics: None,
+                newer: None,
+                iceberg: Some((of, Arc::new(table))),
+            })],
+            through: None,
+        }
+    }
+
+    /// The tables of all `parts`, for a query over them.
+    #[doc(hidden)]
+    pub fn joined(parts: &[Arc<Self>]) -> WcolResult<Self> {
+        let tables = parts.iter().flat_map(|part| part.tables.iter().cloned());
+        let tables: Vec<Arc<Named>> = tables.collect();
+        check_table_names(tables.iter().map(|table| table.name.as_str()))?;
+        Ok(Self {
+            tables,
+            through: None,
+        })
+    }
+
+    /// These, for the one query whose files elsewhere are read `through` that.
+    #[doc(hidden)]
+    pub fn read_through(self, through: Arc<dyn Through>) -> Self {
+        Self {
+            through: Some(through),
+            ..self
+        }
     }
 
     /// These and `table`, as `name`: an Arrow table, whose columns queries read where they lie.
     /// What it holds is not of a query's memory.
     pub fn with_arrow(mut self, name: impl Into<String>, table: ArrowTable) -> WcolResult<Self> {
         let (file, held) = table.into_parts();
-        self.tables.push(Named {
+        self.tables.push(Arc::new(Named {
             name: name.into(),
             files: vec![OpenFile {
                 read: TableFile::Held(Arc::new(file)),
@@ -286,7 +353,8 @@ impl Tables {
             types: Vec::new(),
             statistics: None,
             newer: None,
-        });
+            iceberg: None,
+        }));
         check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
         Ok(self)
     }
@@ -314,7 +382,7 @@ impl Tables {
                     let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
                     now.is_ok_and(|now| now == *version)
                 }
-                Place::Elsewhere { .. } | Place::Memory(_) => true,
+                Place::Elsewhere(_) | Place::Memory(_) => true,
             })
     }
 
@@ -327,25 +395,29 @@ impl Tables {
             .map(|open| &open.from)
         {
             Some(Place::Here { path, .. }) => why.context(path.display()),
-            Some(Place::Elsewhere { name, .. }) => why.context(name),
+            Some(Place::Elsewhere(file)) => why.context(file.name()),
             Some(Place::Memory(_)) | None => why,
         }
     }
 
-    /// Whether any file is not on this machine.
+    /// Each file, if it is not on this machine, table by table.
+    #[doc(hidden)]
+    pub fn elsewhere(&self) -> impl Iterator<Item = Option<&Arc<dyn RemoteVersion>>> {
+        self.open_files().map(|open| match &open.from {
+            Place::Elsewhere(file) => Some(file),
+            Place::Here { .. } | Place::Memory(_) => None,
+        })
+    }
+
     #[doc(hidden)]
     pub fn any_elsewhere(&self) -> bool {
-        self.open_files()
-            .any(|open| matches!(open.from, Place::Elsewhere { .. }))
+        self.elsewhere().any(|file| file.is_some())
     }
 
     /// What a query of them has left of `memory` bytes, beside what is kept there of files elsewhere.
     #[doc(hidden)]
     pub fn memory_beside(&self, memory: u64) -> u64 {
-        let held = self.open_files().map(|open| match &open.from {
-            Place::Elsewhere { file, .. } => file.held_bytes(),
-            Place::Here { .. } | Place::Memory(_) => 0,
-        });
+        let held = self.elsewhere().flatten().map(|file| file.held_bytes());
         memory.saturating_sub(held.sum())
     }
 
@@ -379,15 +451,6 @@ impl Tables {
         self.tables.iter().map(|table| table.statistics.clone())
     }
 
-    /// What is open of each file elsewhere.
-    #[cfg(feature = "remote")]
-    pub(crate) fn elsewhere(&self) -> impl Iterator<Item = &dyn RemoteVersion> {
-        self.open_files().filter_map(|open| match &open.from {
-            Place::Elsewhere { file, .. } => Some(&**file),
-            Place::Here { .. } | Place::Memory(_) => None,
-        })
-    }
-
     /// The tables as a job names them.
     #[doc(hidden)]
     pub fn named_objects(&self) -> impl Iterator<Item = NamedObject> + '_ {
@@ -395,12 +458,49 @@ impl Tables {
     }
 
     fn named(&self) -> Vec<NativeTable<'_>> {
+        let location = |table: &Named| match &table.iceberg {
+            Some((of, _)) => TableLocation::Iceberg(of.clone()),
+            None => TableLocation::Host {
+                files: table.files.len(),
+            },
+        };
         let tables = self.tables.iter().map(|table| NativeTable {
             name: &table.name,
-            files: table.files.len(),
+            location: location(table),
             types: table.types.clone(),
         });
         tables.collect()
+    }
+
+    /// What reads `open`, the file at `at` of theirs.
+    fn source<'a>(&'a self, at: usize, open: &'a OpenFile) -> WcolResult<Source<'a>> {
+        match (&self.through, &open.from) {
+            (Some(through), Place::Elsewhere(_)) => {
+                let none = || WcolError::new(ErrorClass::Bug, "nothing reads a query's file");
+                through.file(at).map(Source::Remote).ok_or_else(none)
+            }
+            _ => Ok(open.source()),
+        }
+    }
+
+    /// What `read` makes of their files, which are given as sources here alone. What was made of a
+    /// file that was written to since it was opened, answer or failure, is refused, as some of it
+    /// may be the old file's and some the new one's: the error is of that source. Each read of one
+    /// that is elsewhere has said so itself, in the same words.
+    fn read<T>(&self, read: impl FnOnce(&[Source]) -> WcolResult<T>) -> WcolResult<T> {
+        let files = || self.open_files().enumerate();
+        let sources = files().map(|(at, open)| self.source(at, open));
+        let made = read(&sources.collect::<WcolResult<Vec<_>>>()?);
+        for (at, open) in files() {
+            if open.is_written_to() {
+                let why = WcolError::new(ErrorClass::Retryable, "it changed while a query read it");
+                return Err(match u16::try_from(at) {
+                    Ok(at) => why.of_source(at),
+                    Err(_) => why,
+                });
+            }
+        }
+        made
     }
 }
 
@@ -439,20 +539,22 @@ impl Query {
             params: self.params.clone(),
             ..job
         };
+        let tables = || self.tables.tables.iter();
+        let iceberg = tables().filter_map(|table| table.iceberg.as_ref());
         PlanRequest {
             max_nodes: self.limits.scans,
             batch_rows,
             job,
             files: self.tables.files().cloned().collect(),
-            statistics: self.tables.statistics().collect(),
-            iceberg: Vec::new(),
+            statistics: tables().map(|table| table.statistics.clone()).collect(),
+            iceberg: iceberg.map(|(_, table)| Arc::clone(table)).collect(),
             append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         }
     }
 
-    /// What `run` plans and gives of its files, [`read`] on `executor` until `stop` is set. A
+    /// What `run` plans and gives of its files, read on `executor` until `stop` is set. A
     /// failure is led by the name of the file it is about.
     fn run<T>(
         &self,
@@ -471,12 +573,13 @@ impl Query {
         stop: &AtomicBool,
         run: impl FnOnce(&Runner) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        read(&[&self.tables], |files| {
-            let sources: Vec<Source> = files.iter().map(|file| file.source()).collect();
+        let through = self.tables.through.as_deref();
+        self.tables.read(|sources| {
             run(&Runner {
                 memory: self.memory(),
                 stop,
-                ..Runner::new(&sources, executor)
+                ahead: through.map(|through| through as &dyn Ahead),
+                ..Runner::new(sources, executor)
             })
         })
     }

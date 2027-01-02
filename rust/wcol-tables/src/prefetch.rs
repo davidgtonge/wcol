@@ -173,16 +173,16 @@ mod tests {
             "/../../data/hits_subset_500k.parquet"
         );
         let file = File::open(path).unwrap();
-        let table = NativeTable {
-            name: "hits",
-            files: 1,
-            types: Vec::new(),
-        };
         let sql = "SELECT URL, COUNT(*) FROM hits GROUP BY URL";
         let request = PlanRequest {
             max_nodes: 2,
             batch_rows: 8192,
-            job: json_job(&[table], sql, 10, PlannerHints::native(None)),
+            job: json_job(
+                &[NativeTable::one("hits")],
+                sql,
+                10,
+                PlannerHints::native(None),
+            ),
             files: vec![table_file(path.as_ref(), &file).unwrap()],
             iceberg: Vec::new(),
             append: None,

@@ -217,11 +217,11 @@ pub struct JobRun {
     pub graphs: Vec<GraphRun>,
 }
 
-/// A table of a native job: its name, how many files it has, and its columns read as other
-/// types. A job's files are listed table by table, in the tables' order.
+/// A table of a native job: its name, where its files are, and its columns read as other types. A
+/// job's files are listed table by table, in the tables' order.
 pub struct NativeTable<'a> {
     pub name: &'a str,
-    pub files: usize,
+    pub location: TableLocation,
     pub types: Vec<(String, Logical)>,
 }
 
@@ -230,7 +230,7 @@ impl<'a> NativeTable<'a> {
     pub fn one(name: &'a str) -> Self {
         Self {
             name,
-            files: 1,
+            location: TableLocation::Host { files: 1 },
             types: Vec::new(),
         }
     }
@@ -239,7 +239,7 @@ impl<'a> NativeTable<'a> {
     pub(crate) fn source(&self) -> NamedObject {
         NamedObject {
             table: self.name.into(),
-            location: TableLocation::Host { files: self.files },
+            location: self.location.clone(),
             types: self.types.clone(),
         }
     }

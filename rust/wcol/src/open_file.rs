@@ -40,19 +40,18 @@ pub(crate) enum Place {
     /// A read of it, but for what is kept of the version that was opened, fails if its server no
     /// longer has that version.
     #[cfg_attr(
-        not(feature = "remote"),
-        expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
+        not(any(feature = "remote", feature = "iceberg")),
+        expect(dead_code, reason = "only these features open a file elsewhere")
     )]
-    Elsewhere {
-        name: String,
-        file: Arc<dyn RemoteVersion>,
-    },
+    Elsewhere(Arc<dyn RemoteVersion>),
     /// In memory, which nothing writes to while it is held.
     Memory(Arc<dyn HeldTable>),
 }
 
 /// One version of a file elsewhere.
 pub trait RemoteVersion: RangeRead {
+    /// What a message calls it.
+    fn name(&self) -> String;
     /// What no other bytes have: what is kept of it may be kept under this. Not for a message, as
     /// it may hold a signature.
     fn identity(&self) -> &str;
@@ -72,21 +71,19 @@ pub enum Lent<'a> {
     Elsewhere(&'a Arc<dyn RemoteVersion>),
 }
 
-impl<'a> Lent<'a> {
-    pub(crate) fn source(self) -> Source<'a> {
-        match self {
-            Self::Here(source) => source,
-            Self::Elsewhere(file) => Source::Remote(&**file),
-        }
-    }
-}
-
 impl OpenFile {
     pub fn lent(&self) -> Lent<'_> {
         match &self.from {
-            Place::Here { file, .. } => Lent::Here(Source::File(file)),
-            Place::Elsewhere { file, .. } => Lent::Elsewhere(file),
-            Place::Memory(table) => Lent::Here(Source::Held(table)),
+            Place::Elsewhere(file) => Lent::Elsewhere(file),
+            Place::Here { .. } | Place::Memory(_) => Lent::Here(self.source()),
+        }
+    }
+
+    pub fn source(&self) -> Source<'_> {
+        match &self.from {
+            Place::Here { file, .. } => Source::File(file),
+            Place::Elsewhere(file) => Source::Remote(&**file),
+            Place::Memory(table) => Source::Held(table),
         }
     }
 
@@ -97,7 +94,7 @@ impl OpenFile {
                 let now = file.metadata().and_then(|file| FileVersion::of(&file));
                 !now.is_ok_and(|now| now.same_bytes(version))
             }
-            Place::Elsewhere { .. } | Place::Memory(_) => false,
+            Place::Elsewhere(_) | Place::Memory(_) => false,
         }
     }
 

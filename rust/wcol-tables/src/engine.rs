@@ -220,7 +220,7 @@ impl Engine {
         let metadata = clock.lap();
 
         let (iceberg, objects): (Vec<_>, Vec<_>) = (found.into_iter())
-            .map(|found| (found.table, found.files))
+            .map(|found| (Arc::new(found.table), found.files))
             .unzip();
         let mut lakes = match objects.is_empty() {
             true => Vec::new(),

@@ -380,8 +380,9 @@ pub(crate) struct Steps {
 /// planned. Each graph, the last too, is one that `check` finds room for beside the bytes the steps
 /// hold, if one of fewer tasks has it ([`fewer`]).
 ///
-/// The steps that only spare time take memory: a job refused with them runs again from its start
-/// without.
+/// The steps that only spare time take memory, and may compute of rows that the query's joins drop,
+/// where a text may be no number: a job of which a step fails for either with them, or whose last
+/// graph has no room for its floors, runs again from its start without.
 pub(crate) fn run_steps(
     request: &PlanRequest,
     job: &JobPlan,
@@ -395,11 +396,11 @@ pub(crate) fn run_steps(
         run_each(job, plan, &check, &mut run_graph)
     };
     let ran = run(job, Extras::Planned);
-    let refused = match &ran {
+    let failed = match &ran {
         Ok(steps) => !steps.runs,
-        Err(why) => why.class() == ErrorClass::Refused,
+        Err(why) => matches!(why.class(), ErrorClass::Refused | ErrorClass::BadInput),
     };
-    if !refused || !has_extras(request)? {
+    if !failed || !has_extras(request)? {
         return ran;
     }
     drop(ran);

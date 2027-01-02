@@ -5,8 +5,9 @@
 use std::fmt;
 
 use rustc_hash::FxHashMap;
+use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{DictEntries, Entry, EntryKind, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
+use wcol_data::{DictEntries, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 use wcol_predicate::Bits;
 
 /// Rows by an integer key that no two of them share. They lie in the order of their keys, so that a
@@ -25,6 +26,8 @@ pub struct Found {
     pub present: Option<Vec<u8>>,
     /// The least and the greatest of its integers.
     range: Option<(i64, i64)>,
+    /// Its entry in the catalog of the step that read it.
+    pub typed: CatalogColumn,
 }
 
 pub enum FoundValues {
@@ -48,8 +51,8 @@ pub enum FoundValues {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LookupOf {
     pub key: u32,
-    /// Each with what it holds, which no rows would not tell.
-    pub columns: Vec<(u32, EntryKind)>,
+    /// Each with its entry in the step's catalog, which the looked-up column keeps.
+    pub columns: Vec<(u32, CatalogColumn)>,
     pub room: usize,
     /// The most rows the step gives: with more it was cut short.
     pub most_rows: usize,
@@ -119,7 +122,7 @@ impl Lookup {
         let places: Vec<_> = found.iter().filter_map(|&key| lookup.place(key)).collect();
         drop(found);
         lookup.columns = (columns.iter())
-            .map(|&(column, kind)| Found::of(batches, column, kind, &places))
+            .map(|(column, typed)| Found::of(batches, *column, typed, &places))
             .collect::<WcolResult<_>>()?;
         Ok(Some(lookup).filter(|lookup| lookup.bytes() <= room))
     }
@@ -197,17 +200,17 @@ fn column_of<'b, 'a>(columns: &'b [WcolColumn<'a>], id: u32) -> WcolResult<&'b W
 const MIXED: &str = "a lookup's column of two kinds of value";
 
 impl Found {
-    /// Column `column` of `batches`, which holds `kind`, and whose rows go to `places`.
+    /// Column `column` of `batches`, `typed` so, whose rows go to `places`.
     fn of(
         batches: &[OwnedWcolBatch],
         column: u32,
-        kind: EntryKind,
+        typed: &CatalogColumn,
         places: &[u32],
     ) -> WcolResult<Self> {
         let rows = places.len();
         let (mut present, mut range) = (vec![1; rows], None);
-        let values = match kind {
-            EntryKind::Int => {
+        let values = match typed.kind() {
+            ColumnKind::Number if !typed.physical.is_float() => {
                 let mut values = vec![0; rows];
                 let mut left = places;
                 for batch in batches {
@@ -229,7 +232,7 @@ impl Found {
                 }
                 FoundValues::Ints(values)
             }
-            EntryKind::Float => {
+            ColumnKind::Number => {
                 let mut values = vec![0.0; rows];
                 each_row(batches, column, places, |place, value| {
                     match value {
@@ -241,7 +244,7 @@ impl Found {
                 })?;
                 FoundValues::Floats(values)
             }
-            EntryKind::Bytes => match words(batches, column, places, &mut present)? {
+            ColumnKind::Text => match words(batches, column, places, &mut present)? {
                 Some(words) => words,
                 None => texts(batches, column, places, &mut present)?,
             },
@@ -251,6 +254,7 @@ impl Found {
             values,
             present: (!all).then_some(present),
             range,
+            typed: typed.clone(),
         })
     }
 

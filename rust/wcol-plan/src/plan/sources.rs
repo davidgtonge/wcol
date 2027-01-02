@@ -177,7 +177,7 @@ impl Sources {
                 name: &table.name,
                 columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
                 key: Box::new(|at| key_kind(&leaves[at])),
-                is_bytes: (leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
+                stored: leaves.iter().map(|leaf| leaf.physical).collect(),
                 #[cfg(feature = "trino")]
                 alike: leaves.iter().map(alike).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),

@@ -59,7 +59,7 @@ impl Make {
         Ok(match self {
             Self::Lookup(of) => Made::Lookup(Lookup::read(rows, of)?.map(Arc::new)),
             Self::Set(of) => Made::Set(of.read(rows)?),
-            &Self::Bits(of, nulls) => Made::Set(bits(rows, of, nulls)?.map(Answer::Ints)),
+            &Self::Bits(of, nulls) => Made::Set(bits(rows, of, nulls)?.map(set_of)),
         })
     }
 }
@@ -71,10 +71,18 @@ impl SetOf {
             return Ok(None);
         }
         if let Some(bits) = Bits::of(integers.iter().copied(), self.room) {
-            return Ok(Some(Answer::Ints(bits)));
+            return Ok(Some(set_of(bits)));
         }
         Ok((integers.len() as u64 <= self.listed)
             .then(|| Answer::Values(integers.into_iter().map(Value::Int).collect())))
+    }
+}
+
+/// The set that `bits` are: of none an empty list, as no value, and no NULL, is in that.
+fn set_of(bits: Bits) -> Answer {
+    match bits.count() {
+        0 => Answer::Values(Vec::new()),
+        _ => Answer::Ints(bits),
     }
 }
 

@@ -1,3 +1,4 @@
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::OwnedColumn;
 
 use super::*;
@@ -14,11 +15,25 @@ fn batch(columns: Vec<OwnedColumn>) -> OwnedWcolBatch {
     OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
+fn typed(physical: PhysicalType) -> CatalogColumn {
+    CatalogColumn {
+        name: "c".into(),
+        physical,
+        type_length: 0,
+        logical: Logical::None,
+        max_def: 1,
+        max_rep: 0,
+        null_free: false,
+    }
+}
+
 /// By column 0, holding `columns`.
 fn by_key(columns: &[u32]) -> LookupOf {
     LookupOf {
         key: 0,
-        columns: columns.iter().map(|&id| (id, EntryKind::Int)).collect(),
+        columns: (columns.iter())
+            .map(|&id| (id, typed(PhysicalType::Int64)))
+            .collect(),
         room: ROOM,
         most_rows: 100,
     }
@@ -92,9 +107,13 @@ fn rows_that_no_key_tells_apart_are_not_looked_up() {
 /// would of any.
 #[test]
 fn no_rows_are_found_in_none() {
-    let kinds = [EntryKind::Int, EntryKind::Float, EntryKind::Bytes];
+    let types = [
+        PhysicalType::Int32,
+        PhysicalType::Float,
+        PhysicalType::ByteArray,
+    ];
     let of = LookupOf {
-        columns: (1..).zip(kinds).collect(),
+        columns: (1..).zip(types.map(typed)).collect(),
         ..by_key(&[])
     };
     let lookup = Lookup::of(&[], &of).unwrap().unwrap();

@@ -84,6 +84,7 @@ pub use tested::tested;
 pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
 pub use values::written;
+use wcol_data::catalog::PhysicalType;
 
 /// The most values a set is listed as, for an IN to test.
 pub const MAX_LISTED: u64 = 65_536;
@@ -121,9 +122,8 @@ impl<'a> From<&'a str> for Sql<'a> {
 }
 
 /// What a query's rewrites know of a table before it is planned: its columns' names, its rows,
-/// and, by a column's place, what it is as a join's key, whether it is stored as bytes, whose MIN
-/// and MAX take a text's room in a group, and a bound on how many values it has, where the footers
-/// give one.
+/// and, by a column's place, what it is as a join's key, how its files store it, and a bound on how
+/// many values it has, where the footers give one.
 pub struct TableShape<'t> {
     pub name: &'t str,
     pub columns: Vec<&'t str>,
@@ -132,7 +132,7 @@ pub struct TableShape<'t> {
     pub alike: Vec<Alike>,
     /// `None` of a column no join takes as a key.
     pub key: Box<dyn Fn(usize) -> Option<KeyKind> + 't>,
-    pub is_bytes: Vec<bool>,
+    pub stored: Vec<PhysicalType>,
     pub rows: u64,
     /// Asked of a join's keys alone, as it reads the statistics of every row group.
     pub values: Box<dyn Fn(usize) -> Option<u64> + 't>,

@@ -12,7 +12,7 @@ use wcol_exec::program::result_columns::Print;
 use wcol_predicate::CmpOp;
 
 use super::fuse::conjuncts;
-use super::implied::{is_near, key_column};
+use super::implied::{column_of, is_near, key_column};
 use super::inline::Answer;
 use super::lower::same_name;
 use super::order_joins::{JoinGraph, Leaf};
@@ -149,13 +149,16 @@ pub(super) fn trees(joins: &JoinGraph<'_, '_>, graph_rows: u64) -> Vec<Option<(u
 
 /// Whether `own`, of leaf `from`, finds at most one row of `to` by its `key`, for all its footers
 /// tell: a column of integers with room for as many as there are rows, and not for many times more.
+/// `own` stands for `key` in what is computed of a match, so it has to be as wide.
 fn finds_one(own: &Expr<'_>, from: &Leaf<'_, '_>, key: &Expr<'_>, to: &Leaf<'_, '_>) -> bool {
     let is_key = key_column(key, to).is_some_and(|(kind, between)| {
         let holds = between.is_some_and(|between| between >= to.rows && is_near(between, to));
         kind == KeyKind::Integer && holds
     });
     let is_integer = key_column(own, from).is_some_and(|(kind, _)| kind == KeyKind::Integer);
-    is_key && is_integer && matches!(to.joined.source, Source::Named(_))
+    let stored = |expr, leaf| column_of(expr, leaf).map(|(shape, at)| shape.stored[at]);
+    let is_as_wide = stored(own, from) == stored(key, to);
+    is_key && is_integer && is_as_wide && matches!(to.joined.source, Source::Named(_))
 }
 
 /// Leaf `root` with the leaves that `by` has it look up, and those they do, as one JOIN after

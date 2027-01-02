@@ -31,7 +31,7 @@ use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_c
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
 use wcol_data::date::civil_from_days;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{Entry, EntryKind, WcolBatch, WcolColumn};
+use wcol_data::{Entry, WcolBatch, WcolColumn};
 use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::lookup::LookupOf;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
@@ -293,12 +293,14 @@ fn answer_lookup(
     if results.iter().any(|column| column.print == Print::Uuid) {
         return Ok(None);
     }
-    let others = || (0..results.len()).filter(|&at| at != key);
+    let typed = |id: u32| Some((id, scanned(&step.0)?.get(id as usize)?.clone()));
+    let others = (results.iter().enumerate()).filter(|(at, _)| *at != key);
+    let Some(columns) = others.map(|(_, result)| typed(result.column)).collect() else {
+        return Ok(None);
+    };
     let of = LookupOf {
         key: results[key].column,
-        columns: others()
-            .map(|at| (results[at].column, held_as(numbers[at])))
-            .collect(),
+        columns,
         room,
         most_rows,
     };
@@ -323,13 +325,15 @@ fn answer_lookup(
     Ok(Some(LookupTable { rows, columns }))
 }
 
-/// What a column holds that DuckDB computes as `number`, `None` of a text.
-fn held_as(number: Option<NumberKind>) -> EntryKind {
-    match number {
-        None => EntryKind::Bytes,
-        Some(NumberKind::Integer | NumberKind::Scaled) => EntryKind::Int,
-        Some(_) => EntryKind::Float,
-    }
+/// The catalog of the rows that the scans of `step` give: none of an answer from the footers.
+fn scanned(step: &ExecutionPlan) -> Option<&[CatalogColumn]> {
+    let ExecutionPlan::Graph(graph) = step else {
+        return None;
+    };
+    graph.tasks.iter().find_map(|task| match &task.program {
+        TaskProgram::Scan(scan) => Some(&scan.catalog[..]),
+        _ => None,
+    })
 }
 
 /// The values of `set`, which a join implies: `None` where the join runs without it, as no step of

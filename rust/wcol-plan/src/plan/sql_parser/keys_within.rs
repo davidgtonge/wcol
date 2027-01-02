@@ -5,7 +5,7 @@
 
 use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
-use super::nest_join::{named, tables_of};
+use super::nest_join::{named, reads_only, tables_of};
 use super::walk::visit_mut;
 use super::{Expr, Ident, Join, JoinKind, Joined, Names, Source, Stem, Written};
 use wcol_predicate::CmpOp;
@@ -13,8 +13,9 @@ use wcol_predicate::CmpOp;
 /// The tables of `inner`, a subquery in the WHERE of `outer`, joined to those of `outer`, on what
 /// both ask in their WHEREs: every row of `inner`'s that a row of `outer`'s reads is in it. The
 /// outer tables come last, each by its one of `outer_names` ([`names_of`]), as both may read one
-/// table. So does the table of a set that `outer` tests a key for: `inner`'s equal key is in it too. `None` where a
-/// name in `inner` may be of its own WITH.
+/// table. So does the table of a set that `outer` tests a key for: `inner`'s equal key is in it too.
+/// What `outer` asks of a table that is none of those is left out, as `inner` may have another of
+/// its name. `None` where a name in `inner` may be of its own WITH.
 pub(super) fn joined<'a>(
     inner: &Written<'a>,
     outer: &Written<'a>,
@@ -29,6 +30,8 @@ pub(super) fn joined<'a>(
     let mut asked = Vec::new();
     let mut renamed = Vec::new();
     let tables = inner_joined(&outer.from.source, outer.alias, &mut asked);
+    let joins_all = tables.len() == tables_of(&outer.from.source, outer.alias).len();
+    let of: Vec<_> = tables.iter().map(|(_, name)| *name).collect();
     for ((table, name), &new) in tables.into_iter().zip(outer_names) {
         renamed.push((name, new));
         source = beside(source, read(&Source::Named(table), Some(new)));
@@ -41,6 +44,7 @@ pub(super) fn joined<'a>(
     // A column that names no table is the only one's.
     let single = outer.name().and(renamed.first()).map(|(_, new)| *new);
     asked.extend(outer.where_.clone().map_or_else(Vec::new, conjuncts));
+    asked.retain(|test| joins_all || reads_only(test, &of));
     for mut test in asked {
         rename(&mut test, &[], &renamed, single);
         let Some((key, set, table)) = set_of(&test) else {

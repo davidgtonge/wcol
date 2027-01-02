@@ -8,7 +8,7 @@ use super::lower::same_name;
 use super::plan::has_aggregate;
 use super::quantiles::{has_quantile, has_spread};
 use super::walk::{children, visit_mut};
-use super::{AggFn, Expr, Function, Ident, OrderItem, Query, SelectItem, Source, Written};
+use super::{AggFn, Expr, Function, Ident, Name, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
 
 /// A grouped query of one source, its names unqualified: what fusion combines.
@@ -339,14 +339,16 @@ fn never_null(predicate: &Expr<'_>) -> bool {
 
 /// Whether `expr` reads nothing of a row but what `keys` are of it.
 pub(super) fn of_keys<'a>(expr: &Expr<'a>, keys: &[Expr<'a>]) -> bool {
-    let column = matches!(expr, Expr::Ident(_) | Expr::Qualified { .. });
+    let column = matches!(expr, Expr::Name(_));
     keys.contains(expr) || !column && children(expr).into_iter().all(|part| of_keys(part, keys))
 }
 
 /// Whether `name` is one of the group `keys`: a HAVING reads that key before an alias.
 pub(super) fn names_key(keys: &[Expr<'_>], name: Ident<'_>) -> bool {
     keys.iter().any(|key| match key {
-        Expr::Ident(column) | Expr::Qualified { column, .. } => same_name(*column, name),
+        Expr::Name(Name::Bare(column)) | Expr::Name(Name::Column { column, .. }) => {
+            same_name(*column, name)
+        }
         _ => false,
     })
 }
@@ -355,7 +357,7 @@ pub(super) fn names_key(keys: &[Expr<'_>], name: Ident<'_>) -> bool {
 /// aggregate reads the rows, whose columns no alias names.
 pub(super) fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: &[Expr<'a>]) {
     visit_mut(expr, &mut |expr| {
-        let Expr::Ident(name) = *expr else {
+        let Expr::Name(Name::Bare(name)) = *expr else {
             return !matches!(expr, Expr::Agg { .. });
         };
         let aliases =
@@ -376,12 +378,12 @@ pub(super) fn unalias<'a>(expr: &mut Expr<'a>, select: &[SelectItem<'a>], keys: 
 fn unqualify<'a>(expr: &mut Expr<'a>, name: Ident<'a>) -> bool {
     let mut plain = true;
     visit_mut(expr, &mut |expr| match *expr {
-        Expr::Qualified { table, column } if same_name(table, name) => {
-            *expr = Expr::Ident(column);
+        Expr::Name(Name::Column { table, column }) if same_name(table, name) => {
+            *expr = Expr::Name(Name::Bare(column));
             false
         }
         Expr::InQuery { ref query, .. } if query.most.is_some() => true,
-        Expr::Qualified { .. }
+        Expr::Name(Name::Column { .. })
         | Expr::Subquery(_)
         | Expr::InQuery { .. }
         | Expr::Exists { .. }

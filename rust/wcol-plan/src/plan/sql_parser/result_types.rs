@@ -246,8 +246,10 @@ impl<'a> Scope<'_, 'a> {
     fn of(&self, expr: &Expr<'a>) -> Result<Typed, PlanError> {
         Ok(Some(match expr {
             Expr::Null => return Ok(None),
-            Expr::Ident(name) => return self.column(None, *name),
-            Expr::Qualified { table, column } => return self.column(Some(*table), *column),
+            Expr::Name(name) => {
+                let (table, column) = name.settled()?;
+                return self.column(table, column);
+            }
             Expr::Int(value) => literal(*value),
             Expr::Number(_) => Float64,
             Expr::Ints(_) => Int64,

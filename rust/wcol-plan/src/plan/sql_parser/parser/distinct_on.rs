@@ -94,7 +94,10 @@ fn selected<'a>(key: &Expr<'a>, select: &[SelectItem<'a>]) -> Result<Expr<'a>, &
                 .expr
                 .clone()
         }
-        Expr::Ident(name) => named(*name).map_or(key, |item| &item.expr).clone(),
+        key if key.word().is_some() => {
+            let item = key.word().and_then(named);
+            item.map_or(key, |item| &item.expr).clone()
+        }
         key if reads_alias(key, &|name| named(name).is_some()) => {
             return Err("DISTINCT ON with an expression of a SELECT item's name")
         }
@@ -107,10 +110,6 @@ fn selected<'a>(key: &Expr<'a>, select: &[SelectItem<'a>]) -> Result<Expr<'a>, &
 }
 
 fn reads_alias(expr: &Expr<'_>, is_one: &impl Fn(Ident<'_>) -> bool) -> bool {
-    match expr {
-        Expr::Ident(name) => is_one(*name),
-        expr => children(expr)
-            .into_iter()
-            .any(|part| reads_alias(part, is_one)),
-    }
+    expr.word().is_some_and(is_one)
+        || (children(expr).into_iter()).any(|part| reads_alias(part, is_one))
 }

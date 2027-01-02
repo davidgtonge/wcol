@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::sql_parser::parse_query;
+use crate::plan::sql_parser::{parse, parse_query, settle, Written};
 use wcol_data::catalog::PhysicalType;
 
 /// 2026-12-28 17:13:42.194122.
@@ -23,8 +23,9 @@ fn read<'a>(
     now: Option<JobTime>,
     names: &'a Names,
 ) -> Result<Written<'a>, PlanError> {
-    let mut query = parse_query(sql).unwrap();
+    let mut query = parse(sql).unwrap();
     set_clock(&mut query, &[table()], now, Some(names))?;
+    settle(&mut query);
     Ok(query)
 }
 
@@ -95,9 +96,9 @@ fn a_reading_without_a_clock_is_refused() {
         "SELECT d FROM t WHERE d IN (SELECT current_date AS d)",
     ] {
         assert!(read(sql, None, &names).is_err(), "{sql}");
-        assert!(reads_clock(&mut parse_query(sql).unwrap()), "{sql}");
+        assert!(reads_clock(&mut parse(sql).unwrap()), "{sql}");
     }
-    assert!(!reads_clock(&mut parse_query("SELECT now FROM t").unwrap()));
+    assert!(!reads_clock(&mut parse("SELECT now FROM t").unwrap()));
 }
 
 #[test]

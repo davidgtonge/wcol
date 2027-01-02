@@ -9,7 +9,7 @@ use super::inline::has_window;
 use super::scalar::{correlated, named};
 use super::unnest::{column_of, derived, nests, resolve, Ctes};
 use super::walk::{visit_all, visit_mut};
-use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Stem, Window, Written};
+use super::{AggFn, BinOp, Expr, Ident, Name, Names, OrderItem, SelectItem, Stem, Window, Written};
 use wcol_exec::program::types::KeyOrder;
 use wcol_predicate::CmpOp;
 
@@ -19,7 +19,7 @@ pub(super) fn ranks<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Nam
     let Some(own) = resolve(&query.from.source, ctes).map(|read| &read.select[..]) else {
         return;
     };
-    let columns = own.iter().map(|item| item.name().map(Expr::Ident));
+    let columns = own.iter().map(|item| item.name().map(Expr::bare));
     let outer = query.name();
     let Some((outer, columns)) = outer.zip(columns.collect::<Option<Vec<_>>>()) else {
         return;
@@ -91,8 +91,7 @@ fn rank<'a>(
     let mut value = item.expr.clone();
     let mut counts = true;
     visit_mut(&mut value, &mut |expr| {
-        let own = matches!(expr, Expr::Ident(_) | Expr::Qualified { .. })
-            && outer_column(counted, outer, expr).is_none();
+        let own = matches!(expr, Expr::Name(_)) && outer_column(counted, outer, expr).is_none();
         let aggregate = matches!(expr, Expr::Agg { .. });
         match function(expr) {
             Some(function) => *expr = place(function, outer, &partition, &order, ranked, names),
@@ -116,27 +115,27 @@ fn place<'a>(
     names: &'a Names,
 ) -> Expr<'a> {
     let null = |column| {
-        Expr::is_null(Expr::Qualified {
+        Expr::is_null(Expr::Name(Name::Column {
             table: outer,
             column,
-        })
+        }))
     };
     let mut by = |upto: usize| {
         let name = names.made_up(Stem::Row, ranked.len());
         let part = |&(own, order): &(Ident<'a>, KeyOrder)| OrderItem {
-            expr: Expr::Ident(own),
+            expr: Expr::Name(Name::Bare(own)),
             order,
         };
         let window = Window::new(
             function.clone(),
-            partition.iter().copied().map(Expr::Ident).collect(),
+            partition.iter().copied().map(Expr::bare).collect(),
             order[..upto].iter().map(part).collect(),
         );
         ranked.push(SelectItem {
             expr: Expr::Window(Box::new(window)),
             alias: Some(name),
         });
-        Expr::binary(BinOp::Sub, Expr::Ident(name), Expr::Int(1))
+        Expr::binary(BinOp::Sub, Expr::Name(Name::Bare(name)), Expr::Int(1))
     };
     let none = (partition.iter().copied())
         .chain(order.first().map(|&(first, _)| first))

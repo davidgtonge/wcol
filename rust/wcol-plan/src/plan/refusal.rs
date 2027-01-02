@@ -146,7 +146,7 @@ impl From<sql_parser::PlanError> for WcolError {
             | sql_parser::PlanError::UnknownTable(_)
             | sql_parser::PlanError::AmbiguousColumn { .. }
             | sql_parser::PlanError::Invalid(_) => ErrorClass::BadInput,
-            sql_parser::PlanError::Bug(_) => ErrorClass::Bug,
+            sql_parser::PlanError::Bug(_) | sql_parser::PlanError::Unsettled(_) => ErrorClass::Bug,
         };
         WcolError::new(class, error.to_string())
     }

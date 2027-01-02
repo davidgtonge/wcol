@@ -119,8 +119,7 @@ pub(super) fn operand(expr: Expr<'_>) -> Expr<'_> {
 pub(super) fn is_number(expr: &Expr<'_>) -> bool {
     matches!(
         expr,
-        Expr::Ident(_)
-            | Expr::Qualified { .. }
+        Expr::Name(_)
             | Expr::ColumnOr { .. }
             | Expr::Found { .. }
             | Expr::Int(_)

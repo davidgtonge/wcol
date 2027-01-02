@@ -3,7 +3,7 @@
 
 use super::lower::same_name;
 use super::walk::{children, exprs, nested};
-use super::{Expr, Ident, Joined, Source, Written};
+use super::{Expr, Ident, Joined, Name, Source, Written};
 
 /// The column of a table, and that table, that `query`, or a query in it, tests by IN of nested query
 /// `id`: `None` where it tests anything else, or what it reads may be a WITH's.
@@ -41,8 +41,8 @@ fn column_of<'a>(query: &Written<'a>, expr: &Expr<'a>) -> Option<(Ident<'a>, Ide
         aliases.any(|alias| same_name(alias, name))
     };
     let (of, column) = match *expr {
-        Expr::Qualified { table, column } => (Some(table), column),
-        Expr::Ident(column) if !is_alias(column) => (None, column),
+        Expr::Name(Name::Column { table, column }) => (Some(table), column),
+        Expr::Name(Name::Bare(column)) if !is_alias(column) => (None, column),
         _ => return None,
     };
     let own = |source: &Source<'a>, alias: Option<Ident<'a>>| {

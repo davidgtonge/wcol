@@ -155,6 +155,8 @@ pub enum PlanError {
     Invalid(&'static str),
     /// What the planner's own steps never give one another: its bug, not the query's.
     Bug(&'static str),
+    /// [`Self::Bug`], of this name, which [`super::settle`] has passed over.
+    Unsettled(Box<str>),
 }
 
 /// An `aggregate` that needs numbers, the `value` it is of, each as the query wrote it, and what
@@ -196,6 +198,10 @@ impl fmt::Display for PlanError {
             }
             Self::Invalid(what) => write!(f, "invalid sql: {what}"),
             Self::Bug(what) => write!(f, "the planner: {what}"),
+            Self::Unsettled(name) => write!(
+                f,
+                "a bug in WCOL: its planner has not settled the name \"{name}\""
+            ),
         }
     }
 }

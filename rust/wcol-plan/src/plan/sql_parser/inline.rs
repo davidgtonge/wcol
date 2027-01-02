@@ -10,8 +10,8 @@ use super::lower::{lower, lower_one, same_name, Nested, Read};
 use super::plan::{has_aggregate, MICROS_PER_DAY};
 use super::walk::{children, exprs, nested};
 use super::{
-    CastKind, Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, Reads, SelectItem,
-    SetOp, Source, Subquery, Written,
+    CastKind, Cte, Expr, Ident, JoinKind, Name, Number, NumberKind, PlanError, Query, Reads,
+    SelectItem, SetOp, Source, Subquery, Written,
 };
 use wcol_data::date::civil_from_days;
 use wcol_predicate::Bits;
@@ -511,7 +511,9 @@ fn merges_table(query: &Query<'_>) -> bool {
 /// NULL in a row of no match, where the same expression of that row's NULLs may not be: a
 /// constant, a COALESCE. So its reader reads it from a step's table.
 fn computes(query: &Query<'_>) -> bool {
-    let plain = |item: &SelectItem<'_>| item.expr.is_star() || matches!(item.expr, Expr::Ident(_));
+    let plain = |item: &SelectItem<'_>| {
+        item.expr.is_star() || matches!(item.expr, Expr::Name(Name::Bare(_)))
+    };
     !query.select.iter().all(plain)
 }
 

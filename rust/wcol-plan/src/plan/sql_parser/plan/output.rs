@@ -73,20 +73,13 @@ fn number(expr: &Expr<'_>, column: Option<u32>, cols: &Columns<'_, '_>) -> Optio
 
 /// The name of the result column `item`: its alias, or its expression's name.
 fn item_name(item: &SelectItem<'_>, columns: &[Column<'_>]) -> String {
-    match (item.alias, &item.expr) {
+    match (item.alias, item.expr.column()) {
         (Some(alias), _) => alias.0.to_string(),
         // A column is named as the table names it, however the query spells it.
-        (
-            None,
-            Expr::Ident(Ident(name))
-            | Expr::Qualified {
-                column: Ident(name),
-                ..
-            },
-        ) => find_column(name, columns)
-            .map_or(*name, |id| columns[id as usize].name)
+        (None, Some(Ident(name))) => find_column(name, columns)
+            .map_or(name, |id| columns[id as usize].name)
             .to_string(),
-        (None, expr) => output_name(expr),
+        (None, None) => output_name(&item.expr),
     }
 }
 
@@ -111,8 +104,10 @@ pub(in crate::plan::sql_parser) fn unfiltered<'e, 'a>(mut arg: &'e Expr<'a>) -> 
 pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
     match expr {
         Expr::Star => "*".to_string(),
-        Expr::Ident(Ident(name)) => name.to_string(),
-        Expr::Qualified { table, column } => format!("{}.{}", table.0, column.0),
+        Expr::Name(name) => match name.parts() {
+            (Some(table), column) => format!("{}.{}", table.0, column.0),
+            (None, column) => column.0.to_string(),
+        },
         Expr::Int(value) => value.to_string(),
         Expr::Number(number) => number.double().unwrap_or_default().to_string(),
         Expr::Str(value) => format!("'{value}'"),

@@ -7,9 +7,7 @@ use super::{Expr, Join, Query, Source, Subquery, Written};
 /// queries aside.
 pub(super) fn visit_mut<'a>(expr: &mut Expr<'a>, visit: &mut impl FnMut(&mut Expr<'a>) -> bool) {
     if visit(expr) {
-        for child in children_mut(expr) {
-            visit_mut(child, visit);
-        }
+        each_child_mut(expr, &mut |child| visit_mut(child, visit));
     }
 }
 
@@ -130,8 +128,7 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         Expr::Star
         | Expr::StarBut(_)
         | Expr::StarOf { .. }
-        | Expr::Ident(_)
-        | Expr::Qualified { .. }
+        | Expr::Name(_)
         | Expr::Int(_)
         | Expr::Ints(_)
         | Expr::Number(_)
@@ -160,6 +157,14 @@ pub(super) fn size(expr: &Expr<'_>) -> usize {
 
 /// [`children`], to change in place.
 pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'a>> {
+    let mut children = Vec::new();
+    each_child_mut(expr, &mut |child| children.push(child));
+    children
+}
+
+/// Calls `visit` on each of [`children_mut`], without making a list of them. Every walk runs this one
+/// function, rather than a copy for its own `visit`, which keeps the Wasm modules small.
+fn each_child_mut<'e, 'a>(expr: &'e mut Expr<'a>, visit: &mut dyn FnMut(&'e mut Expr<'a>)) {
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
@@ -174,33 +179,47 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
         | Expr::ColumnOr {
             column: left,
             otherwise: right,
-        } => vec![left, right],
+        } => {
+            visit(left);
+            visit(right);
+        }
         Expr::Agg { arg: one, .. }
         | Expr::Not(one)
         | Expr::IsNull { left: one, .. }
         | Expr::Cast { expr: one, .. }
         | Expr::InQuery { left: one, .. }
-        | Expr::Found { key: one, .. } => vec![one],
+        | Expr::Found { key: one, .. } => visit(one),
         Expr::Between {
             left, low, high, ..
-        } => vec![left, low, high],
-        Expr::In { left, values, .. } => std::iter::once(&mut **left).chain(values).collect(),
-        Expr::Call { args, .. } => args.iter_mut().collect(),
+        } => {
+            visit(left);
+            visit(low);
+            visit(high);
+        }
+        Expr::In { left, values, .. } => {
+            visit(left);
+            values.iter_mut().for_each(visit);
+        }
+        Expr::Call { args, .. } => args.iter_mut().for_each(visit),
         Expr::Case {
             branches,
             otherwise,
-        } => (branches.iter_mut().flat_map(|(when, then)| [when, then]))
-            .chain(otherwise.as_deref_mut())
-            .collect(),
-        Expr::Window(window) => std::iter::once(&mut window.function)
-            .chain(&mut window.partition)
-            .chain(window.order.iter_mut().map(|item| &mut item.expr))
-            .collect(),
+        } => {
+            for (when, then) in branches {
+                visit(when);
+                visit(then);
+            }
+            otherwise.as_deref_mut().into_iter().for_each(visit);
+        }
+        Expr::Window(window) => {
+            visit(&mut window.function);
+            window.partition.iter_mut().for_each(&mut *visit);
+            (window.order.iter_mut()).for_each(|item| visit(&mut item.expr));
+        }
         Expr::Star
         | Expr::StarBut(_)
         | Expr::StarOf { .. }
-        | Expr::Ident(_)
-        | Expr::Qualified { .. }
+        | Expr::Name(_)
         | Expr::Int(_)
         | Expr::Ints(_)
         | Expr::Number(_)
@@ -209,7 +228,7 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
         | Expr::Subquery(_)
         | Expr::Exists { .. }
         | Expr::Null
-        | Expr::Resolved { .. } => Vec::new(),
+        | Expr::Resolved { .. } => {}
     }
 }
 
@@ -321,7 +340,7 @@ fn subqueries<'s, 'a>(expr: &'s mut Expr<'a>, found: &mut Vec<Nested<'s, 'a>>) {
             subqueries(left, found);
             found.push((Some(id), query));
         }
-        _ => (children_mut(expr).into_iter()).for_each(|child| subqueries(child, found)),
+        _ => each_child_mut(expr, &mut |child| subqueries(child, found)),
     }
 }
 

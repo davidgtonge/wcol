@@ -7,7 +7,6 @@
 
 use super::lexer::{Lexer, TokKind};
 use super::lower::same_name;
-use super::split::is_alias;
 use super::walk::{children, children_mut, exprs_mut, has_query, size, visit_queries};
 use super::{
     AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, MadeRows, Names as MadeUp,
@@ -112,8 +111,9 @@ impl<'c, 'a> Names<'c, 'a> {
         };
         for (at, SelectItem { expr, alias }) in aliased.iter().enumerate() {
             let Some(Ident(alias)) = alias else { continue };
-            let itself = matches!(expr, Expr::Ident(Ident(name))
-                | Expr::Qualified { column: Ident(name), .. } if name.eq_ignore_ascii_case(alias));
+            let itself = expr
+                .column()
+                .is_some_and(|name| same_name(name, Ident(alias)));
             let others = (aliased.iter().take(at)).filter_map(|item| Some(item.alias?.0));
             let mut names = columns.iter().map(|(name, _)| *name).chain(others);
             if starts_with_col(alias) {
@@ -149,7 +149,7 @@ impl<'c, 'a> Names<'c, 'a> {
     /// Whether a value of `expr` may be one of a column of `kind`, or computed from one.
     fn may_be(&self, expr: &Expr<'_>, kind: Alike) -> bool {
         match expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => self.is(name.0, kind),
+            Expr::Name(name) => self.is(name.column().0, kind),
             Expr::Agg {
                 func: AggFn::Count, ..
             } => false,
@@ -190,9 +190,7 @@ impl<'c, 'a> Names<'c, 'a> {
     /// Whether `expr`, already read, is a DOUBLE for certain.
     fn is_double(&self, expr: &Expr<'_>) -> bool {
         match expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
-                self.is_only(name.0, Alike::Double)
-            }
+            Expr::Name(name) => self.is_only(name.column().0, Alike::Double),
             Expr::Number(number) => number.is_double(),
             Expr::Cast { to, .. } => to.name.eq_ignore_ascii_case("double"),
             Expr::Agg {
@@ -217,9 +215,7 @@ impl<'c, 'a> Names<'c, 'a> {
     /// Whether `expr`, already read, is a DATE for certain.
     fn is_date(&self, expr: &Expr<'_>) -> bool {
         match expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
-                self.is_only(name.0, Alike::Date)
-            }
+            Expr::Name(name) => self.is_only(name.column().0, Alike::Date),
             Expr::Cast { to, .. } => to.name.eq_ignore_ascii_case("date"),
             Expr::Agg {
                 func: AggFn::Min | AggFn::Max | AggFn::AnyValue,
@@ -245,13 +241,12 @@ impl<'c, 'a> Names<'c, 'a> {
         if !sets.is_empty() {
             return Err("GROUPING SETS, a ROLLUP or a CUBE");
         }
-        let twice = |expr: &Expr<'a>| match *expr {
-            Expr::Ident(name) => {
-                let named =
-                    |item: &&SelectItem<'a>| item.name().is_some_and(|own| same_name(own, name));
-                is_alias(expr, select) && select.iter().filter(named).count() > 1
-            }
-            _ => false,
+        let twice = |expr: &Expr<'a>| {
+            expr.word().is_some_and(|name| {
+                let is = |own| same_name(own, name);
+                let named = select.iter().filter(|item| item.name().is_some_and(is));
+                select.iter().any(|item| item.alias.is_some_and(is)) && named.count() > 1
+            })
         };
         if order_by.iter().any(|item| twice(&item.expr)) {
             return Err("ORDER BY a name that two columns of its SELECT have");
@@ -300,8 +295,8 @@ impl<'c, 'a> Names<'c, 'a> {
     /// Make `expr` the one that means here what it means in Trino.
     fn read(&self, expr: &mut Expr<'a>) -> Check {
         match expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
-                if self.is(name.0, Alike::No) {
+            Expr::Name(name) => {
+                if self.is(name.column().0, Alike::No) {
                     return Err("a column of an unlike type");
                 }
             }

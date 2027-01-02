@@ -15,7 +15,7 @@ use super::inline::Answer;
 use super::lower::same_name;
 use super::order_joins::{JoinGraph, Leaf};
 use super::walk::{nested, nested_mut};
-use super::{Expr, Ident, Join, JoinKind, Joined, KeyKind, NumberKind, Source, Written};
+use super::{Expr, Ident, Join, JoinKind, Joined, KeyKind, Name, NumberKind, Source, Written};
 
 /// What a step read of a looked-up JOIN's right side: its rows, and the columns its reader names.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,8 +47,7 @@ pub(super) struct Found<'a> {
 pub(super) fn found<'a>(join: &Join<'a>) -> Option<Found<'a>> {
     let right = join.right.alias.filter(|_| join.looked_up)?;
     let mut rest = conjuncts(join.on.clone()?);
-    let is_right =
-        |expr: &Expr<'a>| matches!(expr, Expr::Qualified { table, .. } if same_name(*table, right));
+    let is_right = |expr: &Expr<'a>| matches!(expr, Expr::Name(Name::Column { table, .. }) if same_name(*table, right));
     let Expr::Compare {
         op: CmpOp::Eq,
         left,
@@ -62,7 +61,7 @@ pub(super) fn found<'a>(join: &Join<'a>) -> Option<Found<'a>> {
         false => (*right, *left),
     };
     match of {
-        Expr::Qualified { column, .. } if is_right(&of) => Some(Found {
+        Expr::Name(Name::Column { column, .. }) if is_right(&of) => Some(Found {
             key,
             of: column,
             rest,

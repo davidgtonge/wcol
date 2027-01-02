@@ -18,7 +18,8 @@ use super::lower::same_name;
 use super::nest_join::{names_tables, reads_only, tables, tables_of};
 use super::walk::{children, exprs_mut, ons_mut, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, MadeRows, Names, SetOpKind, Source, TableShape, Written,
+    Expr, Ident, Join, JoinKind, Joined, MadeRows, Name, Names, SetOpKind, Source, TableShape,
+    Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -222,7 +223,8 @@ fn factor<'a>(conditions: Vec<&mut Expr<'a>>, tables: &[Ident<'a>]) {
                 is_whole
                     || equates(shared, &names).is_some_and(|sides| {
                         let [(a, _), (b, _)] = sides;
-                        let is_column = |(_, side)| matches!(side, &Expr::Qualified { .. });
+                        let is_column =
+                            |(_, side)| matches!(side, &Expr::Name(Name::Column { .. }));
                         sets[a] != sets[b] && sides.into_iter().all(is_column)
                     })
             });
@@ -302,7 +304,7 @@ fn asked_of<'a>(table: Ident<'a>, either: &Expr<'a>) -> Option<Expr<'a>> {
 /// is now asked of before a join that may drop that row, and a scan can run it.
 pub(super) fn is_plain(test: &Expr<'_>) -> bool {
     match test {
-        Expr::Qualified { .. } | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => true,
+        Expr::Name(Name::Column { .. }) | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => true,
         // `DATE '1994-01-01'`: a constant, which planning folds or refuses.
         Expr::Cast { expr, .. } => matches!(**expr, Expr::Int(_) | Expr::Number(_) | Expr::Str(_)),
         Expr::Compare { .. }
@@ -743,7 +745,7 @@ fn equates<'e, 'a>(
 /// At most how many values `expr`, of `leaf` alone, has.
 fn values(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> f64 {
     let bound = match (expr, leaf.shape) {
-        (Expr::Qualified { column, .. }, Some(shape)) => (shape.columns.iter())
+        (Expr::Name(Name::Column { column, .. }), Some(shape)) => (shape.columns.iter())
             .position(|name| same_name(Ident(name), *column))
             .and_then(|at| (shape.values)(at)),
         _ => None,

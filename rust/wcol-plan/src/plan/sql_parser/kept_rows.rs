@@ -12,7 +12,7 @@ use super::nest_join::{nests_reader, tables_of};
 use super::plan::output_name;
 use super::split::{is_alias, nest};
 use super::walk::{children_mut, visit_mut};
-use super::{Expr, Ident, Names, PlanError, SelectItem, Stem, Written};
+use super::{Expr, Ident, Name, Names, PlanError, SelectItem, Stem, Written};
 
 /// `query` with its QUALIFY the WHERE of a reader of its rows, whose DISTINCT is its own; `None`
 /// where it has no QUALIFY, and no DISTINCT of a window.
@@ -75,7 +75,7 @@ pub(super) fn kept_rows<'a>(
                 let star = |upto: &&[SelectItem<'_>]| upto.iter().any(|i| i.expr == Expr::Star);
                 if let Some([before @ .., _]) = upto.filter(|upto| !star(upto)) {
                     let name = rows.select[before.len()].name();
-                    item.expr = name.map_or(Expr::Int(place), Expr::Ident);
+                    item.expr = name.map_or(Expr::Int(place), Expr::bare);
                 }
             }
             // The name alone is the alias's before a column's.
@@ -93,7 +93,7 @@ pub(super) fn kept_rows<'a>(
         false => (own.iter().filter_map(SelectItem::name))
             .zip(written)
             .map(|(name, written)| SelectItem {
-                expr: Expr::Ident(name),
+                expr: Expr::Name(Name::Bare(name)),
                 alias: (name != written).then_some(written),
             })
             .collect(),
@@ -124,18 +124,15 @@ impl<'a> Rows<'_, 'a> {
     /// `expr` over the rows: each window, aggregate, key and column in it read by name.
     fn read(&mut self, expr: &mut Expr<'a>) -> Result<(), PlanError> {
         let aliased = |item: &SelectItem<'a>| match (item.alias, &*expr) {
-            (Some(alias), Expr::Ident(name)) => same_name(alias, *name),
+            (Some(alias), Expr::Name(Name::Bare(name))) => same_name(alias, *name),
             _ => false,
         };
         if let Some(at) = self.query.select.iter().position(aliased) {
             return self.read_alias(at);
         }
-        let whole = matches!(
-            expr,
-            Expr::Window(_) | Expr::Agg { .. } | Expr::Ident(_) | Expr::Qualified { .. }
-        );
+        let whole = matches!(expr, Expr::Window(_) | Expr::Agg { .. } | Expr::Name(_));
         if whole || self.query.group_by.contains(expr) {
-            *expr = Expr::Ident(self.column(expr));
+            *expr = Expr::Name(Name::Bare(self.column(expr)));
             return Ok(());
         }
         (children_mut(expr).into_iter()).try_for_each(|part| self.read(part))
@@ -147,7 +144,7 @@ impl<'a> Rows<'_, 'a> {
     fn read_alias(&mut self, at: usize) -> Result<(), PlanError> {
         let item = &self.query.select[at];
         let named = |expr: &Expr<'a>| match *expr {
-            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
+            Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }) => {
                 item.alias.is_some_and(|alias| same_name(alias, name))
             }
             _ => false,
@@ -185,7 +182,7 @@ impl<'a> Rows<'_, 'a> {
     fn finish(mut self) -> Vec<SelectItem<'a>> {
         for at in self.windows {
             let item = &mut self.select[at];
-            let alias = item.alias.map(Expr::Ident);
+            let alias = item.alias.map(Expr::bare);
             visit_mut(&mut item.expr, &mut |expr| {
                 if let Expr::Window(window) = expr {
                     window.alias = alias.clone();

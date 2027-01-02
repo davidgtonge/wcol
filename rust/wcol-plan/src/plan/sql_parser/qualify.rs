@@ -12,7 +12,7 @@ use super::split::is_alias;
 use super::unnest::nests;
 use super::walk::{children, exprs, visit_mut};
 use super::{
-    is_with_schema, own_name, Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem,
+    is_with_schema, own_name, Expr, Ident, JoinKind, Name, Names, OrderItem, PlanError, SelectItem,
     SetOpKind, Source, Stem, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
@@ -159,10 +159,7 @@ fn qualify_in<'a: 't, 't>(
     let is_column = |name| !joined && scope.sides.iter().any(|side| side.has(name));
     if joined {
         for item in &mut query.select {
-            let column = matches!(
-                item.expr,
-                Expr::Star | Expr::Ident(_) | Expr::Qualified { .. }
-            );
+            let column = matches!(item.expr, Expr::Star | Expr::Name(_));
             if item.alias.is_none() && !column {
                 item.alias = Some(names.add(output_name(&item.expr)));
             }
@@ -186,7 +183,7 @@ fn qualify_in<'a: 't, 't>(
             let item = item.and_then(|at| query.select.get(at));
             let past = PlanError::Invalid("GROUP BY a position that SELECT does not have");
             *expr = item.ok_or(past)?.expr.clone();
-        } else if let (Expr::Ident(name), true, true) = (&*expr, known, spelled_out) {
+        } else if let (Expr::Name(Name::Bare(name)), true, true) = (&*expr, known, spelled_out) {
             if side_of(&scope, *name)?.is_some() {
                 continue;
             }
@@ -236,7 +233,7 @@ fn qualify_in<'a: 't, 't>(
         match selected(expr, &query.select).filter(|_| joined) {
             Some(column) => *expr = column.clone(),
             // Within a key, a name is a column's before it is an alias's.
-            None if (joined || twice) && !matches!(expr, Expr::Ident(_)) => {
+            None if (joined || twice) && !matches!(expr, Expr::Name(Name::Bare(_))) => {
                 naming.name(expr, &aliases, false)?;
                 spell_aliases(expr, &query.select, &[], &is_column);
             }
@@ -257,8 +254,8 @@ fn spell_aliases<'a>(
     is_column: &dyn Fn(Ident<'a>) -> bool,
 ) {
     visit_mut(expr, &mut |expr| {
-        if let Expr::Ident(name) = *expr {
-            let is_key = |key: &&Expr<'a>| matches!(key, Expr::Ident(column) | Expr::Qualified { column, .. } if same_name(*column, name));
+        if let Expr::Name(Name::Bare(name)) = *expr {
+            let is_key = |key: &&Expr<'a>| matches!(key, Expr::Name(Name::Bare(column)) | Expr::Name(Name::Column { column, .. }) if same_name(*column, name));
             let of_name =
                 |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, name));
             let mut named = select.iter().filter(of_name);
@@ -284,7 +281,7 @@ fn place_of(
     select: &[SelectItem<'_>],
     set_op: Option<&Side<'_, '_>>,
 ) -> Option<i64> {
-    let Expr::Ident(name) = *expr else {
+    let Expr::Name(Name::Bare(name)) = *expr else {
         return None;
     };
     let at = match set_op {
@@ -305,7 +302,7 @@ fn place_of(
 /// The column that name `expr`, an ORDER BY key, is where one item of `select` alone has it, and as
 /// no alias: that one, though two tables have a column of it.
 fn selected<'s, 'a>(expr: &Expr<'a>, select: &'s [SelectItem<'a>]) -> Option<&'s Expr<'a>> {
-    let Expr::Ident(name) = *expr else {
+    let Expr::Name(Name::Bare(name)) = *expr else {
         return None;
     };
     let named = |item: &&SelectItem<'a>| item.name().is_some_and(|own| same_name(own, name));
@@ -464,8 +461,8 @@ fn columns_of<'a: 't, 't>(
     }
     let items = names.add_all(columns).map(|column| SelectItem {
         expr: match table {
-            Some(table) => Expr::Qualified { table, column },
-            None => Expr::Ident(column),
+            Some(table) => Expr::Name(Name::Column { table, column }),
+            None => Expr::Name(Name::Bare(column)),
         },
         alias: None,
     });
@@ -650,7 +647,7 @@ fn joined_by<'a: 't, 't>(
             side.set_owner(column, joined);
         }
     }
-    let [left, right] = tables.map(|table| Box::new(Expr::Qualified { table, column }));
+    let [left, right] = tables.map(|table| Box::new(Expr::Name(Name::Column { table, column })));
     Ok(Expr::Compare {
         op: CmpOp::Eq,
         left,
@@ -681,7 +678,7 @@ impl<'a: 't, 't> Naming<'_, 'a, 't> {
                 return false;
             }
             match expr {
-                Expr::Ident(column) => {
+                Expr::Name(Name::Bare(column)) => {
                     let alias = aliases.iter().any(|alias| same_name(*alias, *column));
                     if alias && first {
                         return false;
@@ -689,14 +686,14 @@ impl<'a: 't, 't> Naming<'_, 'a, 't> {
                     match table_of(self.scope, *column, alias) {
                         Ok(Some(table)) => {
                             let column = *column;
-                            *expr = Expr::Qualified { table, column };
+                            *expr = Expr::Name(Name::Column { table, column });
                         }
                         Ok(None) => {}
                         Err(err) => named = Err(err),
                     }
                     false
                 }
-                Expr::Qualified { table, column } => {
+                Expr::Name(Name::Column { table, column }) => {
                     match called(self.scope, *table, *column) {
                         Ok(name) => *table = name,
                         Err(err) => named = Err(err),

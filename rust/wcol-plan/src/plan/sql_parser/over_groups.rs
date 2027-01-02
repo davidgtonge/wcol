@@ -17,8 +17,8 @@ use super::split::{is_alias, nest};
 use super::unnest::reads;
 use super::walk::{children, children_mut, nested_mut, visit_mut};
 use super::{
-    BinOp, CastKind, Expr, Function, Ident, Names, OrderItem, Query, SelectItem, Source, Stem,
-    Written,
+    BinOp, CastKind, Expr, Function, Ident, Name, Names, OrderItem, Query, SelectItem, Source,
+    Stem, Written,
 };
 
 /// `query`, and each query nested in it, with its groups [`apart`] where they must be.
@@ -130,8 +130,7 @@ impl<'q, 'a> Groups<'q, 'a> {
             || match expr {
                 Expr::Agg { .. }
                 | Expr::Star
-                | Expr::Ident(_)
-                | Expr::Qualified { .. }
+                | Expr::Name(_)
                 | Expr::Int(_)
                 | Expr::Number(_)
                 | Expr::Subquery(_) => true,
@@ -164,7 +163,10 @@ impl<'q, 'a> Groups<'q, 'a> {
     /// The SELECT item whose alias `name` is, unless the query groups by a column so named,
     /// which an expression reads first.
     fn aliased(&self, name: Ident<'a>) -> Option<&SelectItem<'a>> {
-        let grouped = self.keys.iter().any(|key| bare(key) == Expr::Ident(name));
+        let grouped = self
+            .keys
+            .iter()
+            .any(|key| bare(key) == Expr::Name(Name::Bare(name)));
         (self.select.iter())
             .find(|item| item.alias.is_some_and(|alias| same_name(alias, name)))
             .filter(|_| !grouped)
@@ -174,7 +176,7 @@ impl<'q, 'a> Groups<'q, 'a> {
     pub(super) fn spelled_out(&self, mut expr: Expr<'a>) -> Expr<'a> {
         visit_mut(&mut expr, &mut |expr| {
             let named = match *expr {
-                Expr::Ident(name) => self.aliased(name),
+                Expr::Name(Name::Bare(name)) => self.aliased(name),
                 _ => None,
             };
             if let Some(item) = named {
@@ -190,17 +192,17 @@ impl<'q, 'a> Groups<'q, 'a> {
     /// groups, read by name. `None` where it reads another column, or a name that may be an
     /// alias's or a column's, which only the table says.
     pub(super) fn read(&mut self, expr: &mut Expr<'a>) -> Option<()> {
-        if matches!(expr, Expr::Ident(name) if self.hidden(*name, expr)) {
+        if matches!(expr, Expr::Name(Name::Bare(name)) if self.hidden(*name, expr)) {
             return None;
         }
         // The halves of a sum past 64 bits, as no column of the groups holds it whole.
         let halved = || reads(expr, &is_high);
         if self.is_key(expr) || matches!(expr, Expr::Agg { .. }) || is_between(expr) || halved() {
-            *expr = Expr::Ident(self.column(expr)?);
+            *expr = Expr::Name(Name::Bare(self.column(expr)?));
             return Some(());
         }
         match expr {
-            Expr::Ident(_) | Expr::Qualified { .. } | Expr::Star | Expr::Exists { .. } => None,
+            Expr::Name(_) | Expr::Star | Expr::Exists { .. } => None,
             _ => (children_mut(expr).into_iter()).try_for_each(|part| self.read(part)),
         }
     }
@@ -247,13 +249,12 @@ impl<'q, 'a> Groups<'q, 'a> {
         let column = |item: &OrderItem<'a>| {
             let read = match &item.expr {
                 Expr::Int(at) => &outer.get(usize::try_from(*at).ok()?.checked_sub(1)?)?.expr,
-                Expr::Ident(name) => (outer.iter())
+                Expr::Name(Name::Bare(name)) => (outer.iter())
                     .find(|item| item.alias.is_some_and(|alias| same_name(alias, *name)))
                     .map_or(&item.expr, |item| &item.expr),
                 _ => return None,
             };
-            let group =
-                |item: &&SelectItem<'a>| item.name().map(Expr::Ident).as_ref() == Some(read);
+            let group = |item: &&SelectItem<'a>| item.name().map(Expr::bare).as_ref() == Some(read);
             self.inner.iter().find(group)
         };
         let columns = order.iter().map(column).collect::<Option<Vec<_>>>()?;
@@ -276,7 +277,7 @@ fn keys<'a>(query: &Written<'a>) -> Option<Vec<Expr<'a>>> {
     let mut keys = ungrouped_ordinals(query);
     let named: Vec<_> = (keys.iter())
         .filter_map(|key| {
-            let Expr::Ident(name) = key else {
+            let Expr::Name(Name::Bare(name)) = key else {
                 return None;
             };
             let named = |item: &&SelectItem<'a>| item.alias.is_some_and(|a| same_name(a, *name));
@@ -301,8 +302,8 @@ pub(super) fn ungrouped_ordinals<'a>(query: &Written<'a>) -> Vec<Expr<'a>> {
 pub(super) fn bare<'a>(expr: &Expr<'a>) -> Expr<'a> {
     let mut expr = expr.clone();
     visit_mut(&mut expr, &mut |expr| {
-        if let Expr::Qualified { column, .. } = *expr {
-            *expr = Expr::Ident(column);
+        if let Expr::Name(Name::Column { column, .. }) = *expr {
+            *expr = Expr::Name(Name::Bare(column));
         }
         true
     });

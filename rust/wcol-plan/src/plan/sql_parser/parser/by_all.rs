@@ -82,7 +82,7 @@ fn holds(expr: &Expr<'_>) -> Holds {
                 column: false,
             }
         }
-        Expr::Ident(_) | Expr::Qualified { .. } => {
+        Expr::Name(_) => {
             return Holds {
                 aggregate: false,
                 column: true,

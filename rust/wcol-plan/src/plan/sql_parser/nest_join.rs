@@ -8,7 +8,8 @@ use super::lower::same_name;
 use super::unnest::{derived, keep_names, reads};
 use super::walk::{children, exprs, exprs_mut, nested, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, Query, SelectItem, Source, Stem, Written,
+    Expr, Ident, Join, JoinKind, Joined, Name, Names, PlanError, Query, SelectItem, Source, Stem,
+    Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -71,7 +72,8 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
 
     let nested = names.fresh(Stem::Join);
     let aliases: Vec<_> = select.iter().filter_map(|item| item.alias).collect();
-    let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
+    let aliased =
+        |expr: &Expr<'a>| matches!(expr, Expr::Name(Name::Bare(name)) if named(*name, &aliases));
     keep_names(select, names);
     let exprs = (select.iter_mut().map(|item| &mut item.expr))
         .chain(on)
@@ -100,9 +102,9 @@ pub(super) fn names_tables(query: &Written<'_>) -> bool {
     let aliases: Vec<_> = (query.select.iter())
         .filter_map(|item| item.alias)
         .collect();
-    let is_bare = |expr: &Expr<'_>| reads(expr, &|expr| matches!(expr, Expr::Ident(_)));
+    let is_bare = |expr: &Expr<'_>| reads(expr, &|expr| matches!(expr, Expr::Name(Name::Bare(_))));
     let keys = (query.order_by.iter().map(|item| &item.expr))
-        .filter(|expr| !matches!(expr, Expr::Ident(name) if named(*name, &aliases)));
+        .filter(|expr| !matches!(expr, Expr::Name(Name::Bare(name)) if named(*name, &aliases)));
     !(query.select.iter().map(|item| &item.expr))
         .chain(&query.where_)
         .chain(&query.group_by)
@@ -133,8 +135,8 @@ pub(super) fn check_equated<'a>(query: &Written<'a>) -> Result<(), PlanError> {
             );
             let of = |side: &Joined<'a>| {
                 reads(expr, &|expr| match expr {
-                    Expr::Ident(_) => true,
-                    Expr::Qualified { table, .. } => named(*table, &tables(side)),
+                    Expr::Name(Name::Bare(_)) => true,
+                    Expr::Name(Name::Column { table, .. }) => named(*table, &tables(side)),
                     _ => false,
                 })
             };
@@ -174,7 +176,8 @@ pub(super) fn rows_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Resul
     // A query in this one may nest its own rows so, and read these.
     let nested = names.fresh(Stem::Apart);
     let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
-    let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
+    let aliased =
+        |expr: &Expr<'a>| matches!(expr, Expr::Name(Name::Bare(name)) if named(*name, &aliases));
     keep_names(&mut query.select, names);
     let exprs = exprs_mut(query).into_iter().filter(|expr| !aliased(expr));
     let columns = read_of(exprs, &inner, nested, names)?;
@@ -209,7 +212,7 @@ pub(super) fn nests_reader(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
 
 /// Whether `expr`, a subquery's in it aside, names a column of one of `tables`.
 fn names_one(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
-    matches!(expr, Expr::Qualified { table, .. } if named(*table, tables))
+    matches!(expr, Expr::Name(Name::Column { table, .. }) if named(*table, tables))
         || (children(expr).into_iter()).any(|child| names_one(child, tables))
 }
 
@@ -249,13 +252,13 @@ impl<'a> Read<'a> {
         let mut qualified = true;
         visit_mut(expr, &mut |expr| {
             match expr {
-                Expr::Ident(_) => qualified = false,
-                Expr::Qualified { table, .. } if named(*table, tables) => {
+                Expr::Name(Name::Bare(_)) => qualified = false,
+                Expr::Name(Name::Column { table, .. }) if named(*table, tables) => {
                     let column = self.column(expr);
-                    *expr = Expr::Qualified {
+                    *expr = Expr::Name(Name::Column {
                         table: self.nested,
                         column,
-                    };
+                    });
                 }
                 Expr::Subquery(query)
                 | Expr::InQuery { query, .. }
@@ -328,8 +331,7 @@ fn asks_only(conjunct: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
 /// around it that reads `around`.
 pub(super) fn names_outer(query: &Written<'_>, around: &[Ident<'_>]) -> bool {
     let own = [around, &tables_of(&query.from.source, query.alias)].concat();
-    let outer =
-        |expr: &Expr<'_>| matches!(expr, Expr::Qualified { table, .. } if !named(*table, &own));
+    let outer = |expr: &Expr<'_>| matches!(expr, Expr::Name(Name::Column { table, .. }) if !named(*table, &own));
     (exprs(query).into_iter()).any(|expr| reads(expr, &outer))
         || (nested(query).into_iter()).any(|nested| names_outer(nested, &own))
 }
@@ -337,8 +339,11 @@ pub(super) fn names_outer(query: &Written<'_>, around: &[Ident<'_>]) -> bool {
 /// Whether each name in `expr` is of a column of `tables`, and it reads no subquery.
 pub(super) fn reads_only(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
     match expr {
-        Expr::Qualified { table, .. } => named(*table, tables),
-        Expr::Ident(_) | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InQuery { .. } => false,
+        Expr::Name(Name::Column { table, .. }) => named(*table, tables),
+        Expr::Name(Name::Bare(_))
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InQuery { .. } => false,
         expr => children(expr)
             .into_iter()
             .all(|child| reads_only(child, tables)),

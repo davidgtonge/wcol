@@ -9,7 +9,7 @@
 use super::inline::{grouped, has_window};
 use super::split::{column, is_alias, nest};
 use super::walk::children_mut;
-use super::{Expr, Names, SelectItem, Stem, Written};
+use super::{Expr, Name, Names, SelectItem, Stem, Written};
 
 /// `query`'s windows, named `#w0`, `#w1`... in `names`, and each column its expressions read,
 /// nested in the query that computes its SELECT list and ORDER BY, which read them by name.
@@ -53,7 +53,7 @@ fn lift_reads<'a>(
     names: &'a Names,
 ) -> Option<()> {
     let name = match expr {
-        Expr::Ident(name) | Expr::Qualified { column: name, .. } => *name,
+        Expr::Name(Name::Bare(name)) | Expr::Name(Name::Column { column: name, .. }) => *name,
         Expr::Window(_) => {
             let lifted = inner.iter().filter(|item| has_window(&item.expr)).count();
             names.made_up(Stem::Window, lifted)
@@ -63,6 +63,6 @@ fn lift_reads<'a>(
                 .try_for_each(|part| lift_reads(part, inner, names))
         }
     };
-    *expr = Expr::Ident(column(expr, name, inner)?);
+    *expr = Expr::Name(Name::Bare(column(expr, name, inner)?));
     Some(())
 }

@@ -191,12 +191,10 @@ impl<'a> Parser<'a> {
                     std::mem::replace(&mut column, next),
                 ));
             }
-            Ok(Expr::Qualified {
-                table: self.table_in(&within, table.1),
-                column: column.1,
-            })
+            let table = self.table_in(&within, table.1);
+            Ok(Expr::written(Some(table), column.1))
         } else {
-            Ok(Expr::Ident(id))
+            Ok(Expr::written(None, id))
         }
     }
 

@@ -12,7 +12,9 @@ use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
 use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
-use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
+use crate::plan::sql_parser::{
+    AggFn, BinOp, CastKind, Expr, Function, Ident, Name, Over, SpreadOf,
+};
 use wcol_aggregate::Bound;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
@@ -242,7 +244,7 @@ pub(super) fn group_operand(
         Expr::Compare { op, left, right } => (ValueOp::Compare(*op), left, right),
         Expr::And(..) | Expr::Or(..) => return connected(expr, cols, groups),
         Expr::Call { function, args, .. } => return called(*function, args, cols, groups),
-        Expr::Ident(_) | Expr::Qualified { .. } => {
+        Expr::Name(_) => {
             return Err(PlanError::Unsupported(
                 "selected column is neither a key nor an aggregate",
             ))
@@ -649,12 +651,18 @@ fn agg_arg(expr: &Expr, cols: &mut Columns<'_, '_>) -> Result<Option<(u32, i8)>,
 
 fn offset_arg(expr: &Expr, columns: &[Column<'_>]) -> Option<(u32, i8)> {
     match expr {
-        Expr::Ident(_) => expr_to_col_id(expr, columns).map(|id| (id, 0)),
+        Expr::Name(Name::Bare(_)) => expr_to_col_id(expr, columns).map(|id| (id, 0)),
         Expr::Binary { op, left, right } => {
             let (id, offset) = match (op, left.as_ref(), right.as_ref()) {
-                (BinOp::Add, Expr::Ident(_), Expr::Int(k)) => (expr_to_col_id(left, columns)?, *k),
-                (BinOp::Sub, Expr::Ident(_), Expr::Int(k)) => (expr_to_col_id(left, columns)?, -*k),
-                (BinOp::Add, Expr::Int(k), Expr::Ident(_)) => (expr_to_col_id(right, columns)?, *k),
+                (BinOp::Add, Expr::Name(Name::Bare(_)), Expr::Int(k)) => {
+                    (expr_to_col_id(left, columns)?, *k)
+                }
+                (BinOp::Sub, Expr::Name(Name::Bare(_)), Expr::Int(k)) => {
+                    (expr_to_col_id(left, columns)?, -*k)
+                }
+                (BinOp::Add, Expr::Int(k), Expr::Name(Name::Bare(_))) => {
+                    (expr_to_col_id(right, columns)?, *k)
+                }
                 _ => return None,
             };
             if offset < i8::MIN as i64 || offset > i8::MAX as i64 {
@@ -672,7 +680,7 @@ fn expr_to_col_id(expr: &Expr, columns: &[Column<'_>]) -> Option<u32> {
 
 fn expr_to_col_name<'a>(expr: &'a Expr<'a>) -> Option<&'a str> {
     match expr {
-        Expr::Ident(Ident(name)) => Some(*name),
+        Expr::Name(Name::Bare(Ident(name))) => Some(*name),
         _ => None,
     }
 }

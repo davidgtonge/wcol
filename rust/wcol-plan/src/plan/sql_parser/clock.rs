@@ -45,12 +45,12 @@ impl Reading {
             ("transaction_timestamp", INSTANT),
             ("current_localtimestamp", LOCAL),
         ];
-        let (name, names) = match expr {
-            Expr::Ident(name) => (name, WORDS),
-            Expr::Call { name, args, .. } if args.is_empty() => (name, CALLS),
+        let (name, names) = match (expr.word(), expr) {
+            (Some(name), _) => (name, WORDS),
+            (None, Expr::Call { name, args, .. }) if args.is_empty() => (*name, CALLS),
             _ => return None,
         };
-        let known = names.iter().find(|(own, _)| same_name(Ident(own), *name));
+        let known = names.iter().find(|(own, _)| same_name(Ident(own), name));
         known.map(|(_, reading)| *reading)
     }
 
@@ -76,9 +76,10 @@ pub fn set_clock<'a>(
     visit_queries(query, &mut |query| names_given(query, &mut given));
     let columns = || tables.iter().flat_map(|table| &table.columns);
     let is_name = |expr: &Expr<'a>| {
-        matches!(expr, Expr::Ident(word)
-            if given.iter().any(|name| same_name(*name, *word))
-                || columns().any(|name| same_name(Ident(name), *word)))
+        expr.word().is_some_and(|word| {
+            given.iter().any(|name| same_name(*name, word))
+                || columns().any(|name| same_name(Ident(name), word))
+        })
     };
     // Few words are the clock's, and a table may have many columns to compare one with.
     let reading = |expr: &Expr<'a>| Reading::of(expr).filter(|_| !is_name(expr));
@@ -135,7 +136,7 @@ fn names_given<'a>(query: &Written<'a>, given: &mut Vec<Ident<'a>>) {
     let own = |item: &SelectItem<'a>| {
         let alias = item.alias?;
         let same = Reading::of(&item.expr)
-            .is_some_and(|own| Reading::of(&Expr::Ident(alias)) == Some(own));
+            .is_some_and(|own| Reading::of(&Expr::written(None, alias)) == Some(own));
         (!same).then_some(alias)
     };
     given.extend(query.select.iter().filter_map(own));

@@ -1,8 +1,8 @@
 use super::super::plan::output_name;
 use super::super::walk::nested;
 use super::super::{
-    parse_query, unnest, Expr, Ident, Join, Joined, KeyKind, PlanError, SelectItem, SetOpKind,
-    Source, TableShape, Written,
+    parse_query, unnest, Expr, Ident, Join, Joined, KeyKind, Name, PlanError, SelectItem,
+    SetOpKind, Source, TableShape, Written,
 };
 use wcol_data::catalog::PhysicalType;
 
@@ -581,7 +581,7 @@ fn united(sql: &str) -> Result<(bool, Vec<&str>, Vec<Written<'_>>), PlanError> {
     };
     assert_eq!(set_op.op, SetOpKind::UnionAll, "{sql}");
     let names = query.select.iter().map(|item| match item.expr {
-        Expr::Ident(Ident(name)) => name,
+        Expr::Name(Name::Bare(Ident(name))) => name,
         _ => "*",
     });
     let operands = set_op.operands.into_iter().map(|operand| *operand.query);

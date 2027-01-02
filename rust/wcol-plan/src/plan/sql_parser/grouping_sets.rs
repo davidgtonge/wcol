@@ -10,8 +10,8 @@ use super::split::is_alias;
 use super::unnest::{derived, keep_names};
 use super::walk::visit_mut;
 use super::{
-    AggFn, Cte, Expr, Function, Names, OrderItem, PlanError, SelectItem, SetOp, SetOpKind, Source,
-    Stem, Subquery, Written,
+    AggFn, Cte, Expr, Function, Name, Names, OrderItem, PlanError, SelectItem, SetOp, SetOpKind,
+    Source, Stem, Subquery, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -42,7 +42,7 @@ pub(super) fn grouping_sets<'a>(
     query.select = (groups.select.iter().zip(&written))
         .filter_map(|(item, written)| {
             Some(SelectItem {
-                expr: Expr::Ident(item.alias?),
+                expr: Expr::Name(Name::Bare(item.alias?)),
                 alias: written.alias,
             })
         })
@@ -61,7 +61,7 @@ pub(super) fn grouping_sets<'a>(
             groups.select.len() - 1
         });
         if let Some(name) = groups.select[at].alias {
-            *expr = Expr::Ident(name);
+            *expr = Expr::Name(Name::Bare(name));
         }
     }
     if let Some(having) = &mut groups.having {

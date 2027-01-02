@@ -1,6 +1,6 @@
 use super::super::CastKind;
 use super::*;
-use crate::plan::sql_parser::{parse_of, parse_query, NumberKind};
+use crate::plan::sql_parser::{parse, parse_of, parse_query, settle, NumberKind, Written};
 use wcol_data::error::ErrorClass;
 
 /// What begins as a literal, a name or a comment in SQL, and would end one.
@@ -37,6 +37,7 @@ fn read<'a>(text: &'a str, params: &'a Params, names: &'a Names) -> WcolResult<W
     let bound = bind(sql, names)?;
     let mut query = parse_of(text, &[], &[], bound, names)?;
     set_params(&mut query, Some(names));
+    settle(&mut query);
     Ok(query)
 }
 
@@ -101,7 +102,7 @@ fn a_parameter_may_stand_for_each_literal_of_the_feature_matrix() {
     for case in cases.lines() {
         let case: serde_json::Value = serde_json::from_str(case).unwrap();
         let sql = case["sql"].as_str().unwrap();
-        let Ok(expected) = parse_query(sql) else {
+        let Ok(expected) = parse(sql) else {
             continue;
         };
         let mut lexer = Lexer::new(sql);

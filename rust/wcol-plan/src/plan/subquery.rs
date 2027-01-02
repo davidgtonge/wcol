@@ -23,7 +23,7 @@ use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
     excluded, hashed, implied_most, left_out, listed, null_type, set_joined, subquery, tested,
-    Answer, CastKind, Expr, FoundColumn, Inlined, KeyKind, LookupTable, MostValues, Nesting,
+    Answer, CastKind, Expr, FoundColumn, Inlined, KeyKind, LookupTable, MostValues, Name, Nesting,
     NumberKind, Query, Reads, SelectItem, Value, Written, MAX_LISTED,
 };
 use crate::plan::table_files::TableFiles;
@@ -512,7 +512,8 @@ fn set_column<'s, 'q>(
     let (Some(table), [item]) = (set.from.table(), &set.select[..]) else {
         return Ok(None);
     };
-    let (Expr::Ident(column) | Expr::Qualified { column, .. }) = &item.expr else {
+    let (Expr::Name(Name::Bare(column)) | Expr::Name(Name::Column { column, .. })) = &item.expr
+    else {
         return Ok(None);
     };
     Ok(Some((sources.table(table.0)?, column.0)))

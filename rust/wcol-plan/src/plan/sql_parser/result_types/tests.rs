@@ -1,7 +1,8 @@
 use super::ResultType::*;
 use super::*;
 use crate::plan::sql_parser::{
-    inline, parse_query, plan_lowered, plan_query, Answer, Column, NumberKind, Numbers, Value,
+    inline, parse, parse_query, plan_lowered, plan_query, Answer, Column, NumberKind, Numbers,
+    Value,
 };
 use wcol_data::catalog::ColumnKind;
 
@@ -44,6 +45,14 @@ fn types(sql: &str) -> Vec<ResultType> {
         ("u", vec![("key", Int64), ("rate", RATE)]),
     ];
     result_types(&query, tables).unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+}
+
+/// A name that is not settled is of no type, though `t` has a column it reads as.
+#[test]
+fn a_name_that_is_not_settled_is_a_bug() {
+    let query = parse("SELECT small FROM t").unwrap();
+    let types = result_types(&query, vec![("t", columns())]);
+    assert_eq!(types, Err(PlanError::Unsettled("small".into())));
 }
 
 /// The type of `value` selected from `t`.

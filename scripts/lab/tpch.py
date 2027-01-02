@@ -5,7 +5,7 @@ Parquet footers kept, and its time is its own timer's, without its start. WCOL r
 process each time, and its time is the whole process's. The engines take turns, query by query, in
 an order that moves on by one. The fastest run counts. Every answer is compared with DuckDB's.
 """
-import json, math, os, re, subprocess, sys, time
+import atexit, http.client, json, math, os, re, subprocess, sys, time
 
 folder, duckdb, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
 wcol = dict(one.split("=", 1) for one in sys.argv[4:])
@@ -49,9 +49,52 @@ def duck_process(sql):
     return best, None
 
 
+SERVER = []
+
+
+def served(program, sql):
+    """WCOL as DuckDB is run: wcol-server stays open, a query runs once untimed, then RUNS times."""
+    if not SERVER:
+        args = [program, *SOURCES, "--listen", "127.0.0.1:8099", "--at-once", "1", "--heavy", str(1 << 50), "--threads", str(THREADS), "--memory", str(BYTES), "--row-cap", "0", "--time-limit", "900"]
+        SERVER.append(subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=open("server.err", "w")))
+        atexit.register(SERVER[0].terminate)
+        for _ in range(100):
+            time.sleep(0.1)
+            try:
+                http.client.HTTPConnection("127.0.0.1", 8099, timeout=5).connect(); break
+            except OSError:
+                pass
+    to, best, rows = http.client.HTTPConnection("127.0.0.1", 8099, timeout=900), math.inf, None
+    for at in range(runs + 1):
+        began = time.perf_counter()
+        to.request("POST", "/query", sql.encode()); got = to.getresponse(); body = got.read()
+        if got.status != 200:
+            return None, f"status {got.status}: {body[:160]}"
+        if at:
+            best = min(best, (time.perf_counter() - began) * 1000)
+    return best, json.loads(body)["rows"]
+
+
+NODE = []
+
+
+def in_node(script, sql):
+    """WCOL inside Node.js as DuckDB is run: one connection stays open, as `served`."""
+    if not NODE:
+        NODE.append(subprocess.Popen(["node", script, folder, str(THREADS), str(BYTES)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+        atexit.register(NODE[0].terminate)
+    NODE[0].stdin.write(json.dumps({"sql": sql, "runs": runs}) + "\n"); NODE[0].stdin.flush()
+    got = json.loads(NODE[0].stdout.readline())
+    return (None, got["failed"]) if "failed" in got else (got["ms"], got["rows"])
+
+
 def ours(program, sql):
     if program == "duckdb":
         return duck_process(sql)
+    if program.endswith("node.mjs"):
+        return in_node(program, sql)
+    if program.endswith("server"):
+        return served(program, sql)
     best, rows = math.inf, None
     for _ in range(runs):
         began = time.perf_counter()

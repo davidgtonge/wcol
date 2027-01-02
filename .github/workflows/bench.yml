@@ -23,6 +23,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
       - name: Data
         run: |
           cd "$RUNNER_TEMP"; lscpu | grep 'Model name'; df -h . | tail -1; mkdir -p spill sf; 
@@ -36,6 +39,8 @@ jobs:
           build() { (cd "$1/rust" && CARGO_TARGET_DIR="$RUNNER_TEMP/target-$2" cargo build --locked --release --config profile.release.strip=false --config 'profile.release.debug="line-tables-only"' -p wcol --features native --bin wcol 2>&1 | tail -1) && cp "$RUNNER_TEMP/target-$2/release/wcol" "$RUNNER_TEMP/wcol-$2" && rm -rf "$RUNNER_TEMP/target-$2"; }
           git worktree add -q "$RUNNER_TEMP/base" "${{ inputs.base }}"
           build "$RUNNER_TEMP/base" base; build "$GITHUB_WORKSPACE" new
+          (cd rust && CARGO_TARGET_DIR="$RUNNER_TEMP/target-server" cargo build --locked --release -p wcol-server 2>&1 | tail -1) && cp "$RUNNER_TEMP/target-server/release/wcol-server" "$RUNNER_TEMP/wcol-server" && rm -rf "$RUNNER_TEMP/target-server"
+          (cd rust && cargo build --locked --release -p wcol-nodejs 2>&1 | tail -1 && node ../nodejs/pack.js addon ../nodejs/node_modules && rm -rf target/release/deps)
           for one in ${{ inputs.also }}; do git worktree add -q "$RUNNER_TEMP/src-${one%%=*}" "${one#*=}"; build "$RUNNER_TEMP/src-${one%%=*}" "${one%%=*}"; done
           sha256sum "$RUNNER_TEMP"/wcol-*
           # A shared target directory once gave both the first one's code.
@@ -43,7 +48,7 @@ jobs:
       - name: Run
         run: |
           mv "$RUNNER_TEMP/sf" "$RUNNER_TEMP/sf${{ inputs.scale }}"
-          LAB_GIB=${{ inputs.gib }} TMPDIR="$RUNNER_TEMP/spill" python3 scripts/lab/tpch.py "$RUNNER_TEMP/sf${{ inputs.scale }}" "$RUNNER_TEMP/duckdb" ${{ inputs.runs }} duckprocess=duckdb base="$RUNNER_TEMP/wcol-base" $(for one in ${{ inputs.also }}; do echo "${one%%=*}=$RUNNER_TEMP/wcol-${one%%=*}"; done) new="$RUNNER_TEMP/wcol-new"
+          LAB_GIB=${{ inputs.gib }} TMPDIR="$RUNNER_TEMP/spill" python3 scripts/lab/tpch.py "$RUNNER_TEMP/sf${{ inputs.scale }}" "$RUNNER_TEMP/duckdb" ${{ inputs.runs }} duckprocess=duckdb base="$RUNNER_TEMP/wcol-base" $(for one in ${{ inputs.also }}; do echo "${one%%=*}=$RUNNER_TEMP/wcol-${one%%=*}"; done) new="$RUNNER_TEMP/wcol-new" server="$RUNNER_TEMP/wcol-server" node="$PWD/scripts/lab/node.mjs"
       - name: Trace
         if: always()
         run: |

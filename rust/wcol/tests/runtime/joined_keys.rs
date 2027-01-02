@@ -4,7 +4,7 @@
 #[path = "../common/temp.rs"]
 mod temp;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -328,13 +328,31 @@ fn a_side_with_null_keys_gives_all_its_keys_or_none() {
     for step in [3, 10_000] {
         let rows = of_few_keys(step);
         let (_paths, tables) = files(&format!("null-keys-{step}"), &rows);
+        let (big, small) = &rows;
         // Each key of the big table is the small one's whose value is its last digit.
-        let keys = rows.0.iter().filter_map(|(key, _)| *key);
-        let expected = serde_json::json!([[keys.filter(|key| key / step % 10 < 9).count()]]);
-        let sql = "SELECT COUNT(*) FROM big JOIN small ON big.k = small.k WHERE small.v < 9";
-        for memory in [1 << 30, 256 << 20] {
-            let found = answer(&tables, sql, memory);
-            assert_eq!(found, expected, "keys {step} apart, {memory} bytes");
+        let joined = big.iter().filter_map(|(key, _)| *key);
+        let joined = joined.filter(|key| key / step % 10 < 9).count();
+        let late = big.iter().filter(|(_, v)| *v >= 500);
+        let keys: HashSet<_> = late.map(|(key, _)| *key).collect();
+        let found = small
+            .iter()
+            .filter(|(key, v)| *v < 8 && key.is_some() && keys.contains(key));
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*) FROM big JOIN small ON big.k = small.k WHERE small.v < 9",
+                joined,
+            ),
+            (
+                "SELECT COUNT(*) FROM small WHERE small.v < 8 AND EXISTS \
+                 (SELECT 1 FROM big WHERE big.k = small.k AND big.v >= 500)",
+                found.count(),
+            ),
+        ] {
+            for memory in [1 << 30, 256 << 20] {
+                let found = answer(&tables, sql, memory);
+                let expected = serde_json::json!([[expected]]);
+                assert_eq!(found, expected, "{sql}, keys {step} apart, {memory} bytes");
+            }
         }
     }
 }

@@ -83,6 +83,17 @@ impl<'q, 'a> Columns<'q, 'a> {
         match expr {
             Expr::Ident(_) | Expr::Qualified { .. } => Ok(column_id(expr, self.table)?),
             Expr::Resolved { column, .. } => Ok(*column),
+            Expr::Found { key, rows, column } => {
+                let (key, of) = (self.resolve(key)?, rows.clone());
+                let place = self.add(ColumnExpr::Place { key, of })?;
+                let found = ColumnExpr::Found {
+                    place,
+                    of: rows.clone(),
+                    column: column.at,
+                };
+                let print = Some(column.print).filter(|print| *print != Print::Plain);
+                self.add_printed(found, print)
+            }
             Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
             // An integer, which is cast to any number it is beside, or a text by [`Self::text`].
             Expr::Null => self.null(CastKind::Int64),

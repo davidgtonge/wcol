@@ -27,6 +27,8 @@ use wcol_data::error::{WcolError, WcolResult};
 
 use self::driver::Driver;
 #[cfg(feature = "native")]
+use crate::tasks::join::JoinProgram;
+#[cfg(feature = "native")]
 use crate::tasks::scan::program::ScanProgram;
 use crate::transport::port_budget::Slots;
 use crate::transport::ports::{
@@ -111,6 +113,13 @@ impl StreamPoolSession {
         ports.validate()?;
         let driver = Driver::open(program, ports, budget_share, parts)?;
         Self::open(ports, driver)
+    }
+
+    /// Open the join `program` runs, the tables it looks rows up in shared with other tasks.
+    #[cfg(feature = "native")]
+    pub fn open_join(program: &JoinProgram, ports: PoolPorts, parts: RunParts) -> WcolResult<Self> {
+        ports.validate()?;
+        Self::open(ports, Driver::open_join(program, ports, parts)?)
     }
 
     /// Open the scan `program` runs, of `table` if it reads one in memory. What the program shares

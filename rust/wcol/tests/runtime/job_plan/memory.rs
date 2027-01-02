@@ -427,6 +427,52 @@ fn a_graph_over_the_budget_is_refused_with_its_floors() {
     ));
 }
 
+/// A join's large side waits for the keys that its small side sends where the budget has room for
+/// them, and sends every row where it has none: a graph that runs within its floors still does, and
+/// answers alike.
+#[test]
+fn a_join_without_room_for_the_keys_sent_runs_without_them() {
+    let file = big_fixture(200_000);
+    let sql = "SELECT COUNT(*) AS c FROM t JOIN (SELECT v FROM t WHERE v < 1000) AS s ON t.v = s.v";
+    let mut request = request(&json_body(sql, ""), &[&file], 2, BATCH_ROWS).unwrap();
+    request.job.hints.graph_rows = Some(wcol::native_job::LOCAL_GRAPH_ROWS);
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = plan_next(&request, &[]).unwrap()
+    else {
+        panic!("expected json");
+    };
+    let ExecutionPlan::Graph(graph) = &exec else {
+        panic!("expected a graph");
+    };
+    let keys = graph.sent_keys.expect("keys to tell the large side of");
+    assert_eq!((keys.least, keys.span), (0, 200_000));
+    for executor in executors() {
+        let floors = check_budget(&exec, executor, u64::MAX).unwrap();
+        let joined_bytes = |budget: u64| {
+            let run = run_native(&exec, &[Source::Memory(&file)], executor, budget, |_| {
+                Vec::new()
+            })
+            .unwrap();
+            let root = run.sinks[0].out.clone();
+            let json = result_json(&exec, &columns, root, row_cap).unwrap();
+            assert_eq!(json, r#"{"columns":["c"],"rows":[[1000]]}"#, "{executor:?}");
+            assert!(run.memory.peak <= budget, "{executor:?}: {:?}", run.memory);
+            let joins = graph.tasks.iter().zip(&run.tasks);
+            let joins = joins.filter(|(task, _)| matches!(task.program, TaskProgram::Join(_)));
+            joins.map(|(_, run)| run.input_bytes).sum::<u64>()
+        };
+        let [every, kept] = [floors, floors + (1 << 20)].map(joined_bytes);
+        assert!(kept * 20 < every, "{executor:?}: {kept} of {every}");
+    }
+}
+
 /// The host sizes each reducer's table to its share of the pool, what the floors leave of the
 /// budget, and a table grows from the pool up to its share, then spills (`docs/native-host.md`
 /// section 6): every table grown to its share draws no refusal, the rows are the same at any

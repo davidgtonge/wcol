@@ -21,9 +21,11 @@ members = [
   "wcol-remote",
   "wcol-aggregate",
   "wcol-parquet",
+  "wcol-snappy",
   "wcol-iceberg",
   "wcol-delta",
   "wcol-predicate",
+  "wcol-vortex",
 ]
 resolver = "2"
 
@@ -59,6 +61,8 @@ strip = true
 # finish in seconds rather than minutes, with overflow checks and debug assertions still on.
 [profile.dev.package.wcol-parquet]
 opt-level = 1
+[profile.dev.package.wcol-snappy]
+opt-level = 1
 [profile.dev.package.compact-parquet-thrift]
 opt-level = 1
 [profile.dev.package.miniz_oxide]
@@ -83,4 +87,8 @@ opt-level = 1
 [profile.dev.package.wcol-plan]
 opt-level = 1
 [profile.dev.package.wcol-predicate]
+opt-level = 1
+[profile.dev.package.wcol-vortex]
+opt-level = 1
+[profile.dev.package.fastlanes]
 opt-level = 1

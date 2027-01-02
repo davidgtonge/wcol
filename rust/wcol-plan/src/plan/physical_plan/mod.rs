@@ -275,6 +275,7 @@ pub fn lower_splits(
         row_group: split,
         rows,
         deleted: Default::default(),
+        constants: Default::default(),
         chunks: Vec::new(),
         origin: u64::from(split),
         weight: bytes,

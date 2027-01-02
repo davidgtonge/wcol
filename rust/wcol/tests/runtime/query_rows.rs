@@ -396,6 +396,23 @@ fn a_subquerys_sum_past_64_bits_is_a_column_by_its_digits() {
     }
 }
 
+/// A window's SUM of a DECIMAL is a DECIMAL too, exact past 64 bits of units, as the aggregate's
+/// is. The digits are DuckDB's. Python and JavaScript read the feature matrix's answers, where a
+/// DECIMAL is a double, so it is checked here.
+#[test]
+fn a_windows_decimal_sum_past_64_bits_is_by_its_digits() {
+    let window = "SELECT SUM(ABS(big)) OVER () AS s FROM hits LIMIT 1";
+    let (columns, given, odd) = rows(&open(DECIMALS, window).unwrap()).unwrap();
+    assert_eq!(
+        (columns[0].ty.print(), odd),
+        (Print::Decimal { scale: 2 }, None)
+    );
+    let aggregate = open(DECIMALS, "SELECT SUM(ABS(big)) AS s FROM hits").unwrap();
+    assert_eq!(given, rows(&aggregate).unwrap().1);
+    let answered = json(&open(DECIMALS, window).unwrap()).unwrap();
+    assert_eq!(answered["rows"][0][0], "305911659500000000.00");
+}
+
 const EVERY_ROW: &str = "SELECT WatchID, URL FROM hits";
 
 /// A run ends with an error, not a short answer, once its caller sets the flag.

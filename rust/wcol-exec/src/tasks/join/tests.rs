@@ -444,6 +444,7 @@ fn joined_rows_go_on_through_the_hash_exchange() {
     let send = RowSend::Hash {
         keys: vec![3],
         partitions: 4,
+        tells: None,
     };
     let mut task = JoinTask::open(&program(1, 2, 16, send), SLOT, RunParts::Any).unwrap();
     assert_eq!(task.ports(), 4);

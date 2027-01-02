@@ -158,6 +158,15 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
             push_var(out, u64::from(row - next));
             next = row + 1;
         }
+        push_var(out, group.constants.len() as u64);
+        for (column, value) in group.constants.iter() {
+            push_var(out, u64::from(*column));
+            out.push(u8::from(value.is_some()));
+            if let Some(value) = value {
+                push_u32(out, value.len() as u32);
+                out.extend_from_slice(value);
+            }
+        }
     }
 }
 
@@ -196,6 +205,13 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
                     row.ok_or(Malformed::Invalid("a deleted row past 32 bits"))
                 })?
             },
+            constants: cur
+                .var_list(|cur| {
+                    let column = cur.var_u32()?;
+                    let value = cur.option("constant's flag", |cur| Ok(cur.bytes()?.into()))?;
+                    Ok((column, value))
+                })?
+                .into(),
         })
     })?;
     Ok(RowGroups { groups, scan })
@@ -292,7 +308,9 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     push_export_columns(out, columns);
                     push_u32_list(out, partition_columns);
                 }
-                RowSend::Hash { keys, partitions } => {
+                RowSend::Hash {
+                    keys, partitions, ..
+                } => {
                     out.push(4);
                     push_u32_list(out, keys);
                     push_u32(out, *partitions);
@@ -355,6 +373,7 @@ pub(crate) fn decode_output(cur: &mut Cursor<'_>) -> Result<ScanOutput, Malforme
                 4 => RowSend::Hash {
                     keys: cur.list(Cursor::u32)?,
                     partitions: cur.u32()?,
+                    tells: None,
                 },
                 #[cfg(feature = "kmeans")]
                 3 => RowSend::Resident(crate::kernels::kmeans::KMeansConfig {

@@ -20,6 +20,15 @@ const MIB = 2 ** 20;
 const LONG = 'SELECT WatchID, URL, Title, Referer FROM hits';
 const long = (options) => query({ hits: [HITS, HITS] }, LONG, { threads: 4, ...options });
 
+/** As many rows, made faster than they are read: the next batch is there before the last is done. */
+const quick = (options) =>
+  query({ hits: [HITS, HITS] }, 'SELECT WatchID, RegionID FROM hits', { threads: 4, ...options });
+/** Keep JavaScript's thread for `ms`, as a reader that computes does. */
+const compute = (ms) => {
+  const until = performance.now() + ms;
+  while (performance.now() < until);
+};
+
 /** Whether nothing of a query is left: neither its threads nor its files. */
 async function assertQuiet(before) {
   assert.ok(await within(5, () => threads() <= before), `${threads()} threads, ${before} before`);
@@ -135,6 +144,44 @@ test('an abort while the reader is busy ends its next read at once', async (t) =
   assert.equal((await batches.next()).done, false);
   reader.abort(reason);
   await assert.rejects(Promise.race([batches.next(), soon()]), reason);
+  await assertQuiet(idle);
+});
+
+test('a timer has its turn between two batches', async () => {
+  let fired = 0;
+  const timer = setInterval(() => {
+    fired += 1;
+  }, 1);
+  let batches = 0;
+  for await (const _batch of quick().columns()) {
+    compute(5);
+    batches += 1;
+  }
+  const columns = fired;
+  await quick().all();
+  clearInterval(timer);
+  const said = `${columns} times in columns, ${fired - columns} in rows, of ${batches} batches`;
+  assert.ok(batches > 10 && Math.min(columns, fired - columns) > batches / 2, said);
+});
+
+test('a timeout ends a loop that never waits', async () => {
+  const timeout = { name: 'TimeoutError' };
+  let read = 0;
+  const columns = async () => {
+    for await (const { rows } of quick({ signal: AbortSignal.timeout(50) }).columns()) {
+      compute(20);
+      read += rows;
+    }
+  };
+  await assert.rejects(columns(), timeout);
+  assert.ok(read < 500_000, `${read} rows read in columns`);
+
+  read = 0;
+  const rows = async () => {
+    for await (const _row of quick({ signal: AbortSignal.timeout(50) })) read += 1;
+  };
+  await assert.rejects(rows(), timeout);
+  assert.ok(read < 1_000_000, `${read} rows read`);
   await assertQuiet(idle);
 });
 

@@ -39,7 +39,7 @@ use wcol_data::{holds_null, WcolBatch, WcolColumn};
 
 use super::Written;
 use crate::tasks::reduce::{
-    aggregate_error, combiner_config, frame_bytes, key_too_long, schema, Unsupported,
+    aggregate_error, combiner_config, frame_bytes, key_too_long, schema, text_too_long, Unsupported,
 };
 use crate::tasks::scan::program::Combine;
 use crate::tasks::scan::timings::{since, tick, Timings};
@@ -564,6 +564,7 @@ fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> WcolRes
 fn combine_error(error: CombineError) -> WcolError {
     match error {
         CombineError::KeyTooLong => key_too_long(),
+        CombineError::TextTooLong(most) => text_too_long(most),
         CombineError::Agg(why) => aggregate_error(why),
         CombineError::Flushing | CombineError::Internal(_) => {
             format!("the combiner failed: {error:?}").into()

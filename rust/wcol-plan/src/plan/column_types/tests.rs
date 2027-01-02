@@ -249,6 +249,7 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
         chunks,
         split_hints: Vec::new(),
         deleted: Vec::new(),
+        constants: Default::default(),
     }
 }
 

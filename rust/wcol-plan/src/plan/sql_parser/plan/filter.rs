@@ -82,6 +82,11 @@ pub(super) fn collect_filter(
             values,
             negated,
         } => {
+            // A value that is worked out, and no constant, is compared as `=` compares it.
+            if values.iter().any(worked_out) {
+                let any = any_of(&cols.once(left)?, values, *negated);
+                return collect_filter(&any, cols, out);
+            }
             let column = cols.resolve(left)?;
             // A subquery's rows may be none or hold a NULL. As SQL has it, IN of none holds for
             // no row and NOT IN of none for every row, NULL's too; with a NULL among them, IN
@@ -145,6 +150,35 @@ pub(super) fn collect_filter(
         _ => return Err(PlanError::Unsupported("predicate")),
     }
     Ok(())
+}
+
+/// `left [NOT] IN values` as what it is of `values`, some worked out: IN the others, or equal to
+/// one of those; NOT IN them, and unequal to each.
+fn any_of<'a>(left: &Expr<'a>, values: &[Expr<'a>], negated: bool) -> Expr<'a> {
+    let (op, link): (_, fn(Expr<'a>, Expr<'a>) -> Expr<'a>) = match negated {
+        true => (CmpOp::NotEq, both),
+        false => (CmpOp::Eq, either),
+    };
+    let (constant, worked_out): (Vec<_>, Vec<_>) =
+        values.iter().cloned().partition(|value| !worked_out(value));
+    let listed = (!constant.is_empty()).then(|| Expr::In {
+        left: Box::new(left.clone()),
+        values: constant,
+        negated,
+    });
+    let compared = worked_out
+        .into_iter()
+        .map(|value| Expr::compare(op, left.clone(), value));
+    listed
+        .into_iter()
+        .chain(compared)
+        .reduce(link)
+        .unwrap_or(Expr::Null)
+}
+
+/// Whether `value` of an IN list is worked out: neither a constant nor NULL.
+fn worked_out(value: &Expr<'_>) -> bool {
+    !value.is_null_literal() && !is_constant(value)
 }
 
 /// What holds where `left IS DISTINCT FROM right` does, or its opposite if `negated`: a comparison,

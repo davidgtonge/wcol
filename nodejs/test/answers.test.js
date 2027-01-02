@@ -1,13 +1,14 @@
-// Every query of the repository's lists, in both forms, against the JSON the `wcol` command
+// Every query of the repository's lists, in every form, against the JSON the `wcol` command
 // prints: the feature matrix, five randomized ClickBench runs, and ClickBench itself.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { tableFromIPC } from 'apache-arrow';
 import { TYPES } from '../examples/server.js';
 import { query } from '../index.js';
-import { CLICKBENCH, json, LIMITS, mayTie, same } from './expected.js';
+import { arrowColumns, CLICKBENCH, json, LIMITS, mayTie, same } from './expected.js';
 import { FEATURES } from './files.js';
 
 const ROOT = join(import.meta.dirname, '../..');
@@ -95,8 +96,21 @@ function cell(type, value) {
   return type === 'decimal' ? decimal(value) : value;
 }
 
-/** The answer in both forms, as the JSON's rows. */
-async function both({ sql, tables }) {
+/** A value of an Arrow table's column, as the JSON has it. `column` is what a batch says of it. */
+function stored(column, value) {
+  if (value === null) return null;
+  if (typeof value === 'boolean') return Number(value);
+  if (value instanceof Uint8Array) {
+    const bytes = Buffer.from(value);
+    if (column.type !== 'uuid') return bytes.toString();
+    return bytes.toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+  }
+  if (column.type === 'int53') return integer(value);
+  return printed({ ...column, values: [column.type === 'time' ? BigInt(value) : value] }, 0);
+}
+
+/** The answer in each form, as the JSON's rows. */
+async function forms({ sql, tables }) {
   const batches = await Array.fromAsync(query(tables, sql, LIMITS).columns());
   const columns = batches.flatMap(({ rows, columns }) =>
     Array.from({ length: rows }, (_, row) =>
@@ -108,7 +122,14 @@ async function both({ sql, tables }) {
   for await (const row of query(tables, sql, LIMITS)) {
     rows.push(Object.values(row).map((value, at) => cell(named[at], value)));
   }
-  return { names: batches[0].columns.map((column) => column.name), columns, rows };
+  const table = await tableFromIPC(query(tables, sql, LIMITS).arrow());
+  const stores = arrowColumns(table);
+  const arrow = Array.from({ length: table.numRows }, (_, row) =>
+    batches[0].columns.map((column, at) => stored(column, stores[at].values[row])),
+  );
+  const names = batches[0].columns.map((column) => column.name);
+  assert.deepStrictEqual(stores.map((column) => column.name), names);
+  return { names, columns, rows, arrow };
 }
 
 const lists = {
@@ -126,7 +147,7 @@ for (const [name, queries] of Object.entries(lists)) {
     });
     for (const asked of queries) {
       test(`${asked.id}`, async () => {
-        const [theirs, ours] = await Promise.allSettled([json(asked), both(asked)]);
+        const [theirs, ours] = await Promise.allSettled([json(asked), forms(asked)]);
         if (theirs.status === 'rejected') {
           assert.equal(ours.reason?.message, theirs.reason.message, asked.sql);
           assert.notEqual(ours.reason.code, 'WCOL_BUG', ours.reason.message);
@@ -138,15 +159,16 @@ for (const [name, queries] of Object.entries(lists)) {
         assert.equal(ours.status, 'fulfilled', `${asked.sql}: ${ours.reason?.message}`);
         assert.deepStrictEqual(ours.value.names, theirs.value.columns);
         const expected = theirs.value.rows;
-        const { rows, columns } = ours.value;
-        const equal = same(rows, expected) && same(columns, expected);
+        const { names: _, ...given } = ours.value;
+        const equal = Object.values(given).every((rows) => same(rows, expected));
         if (!equal && mayTie(asked.sql)) {
-          assert.deepStrictEqual([rows.length, columns.length], [expected.length, expected.length]);
+          for (const rows of Object.values(given)) assert.equal(rows.length, expected.length);
           ended.tied++;
           return;
         }
         const start = (value) => JSON.stringify(value).slice(0, 300);
-        assert.ok(equal, `${asked.sql}\n${start(rows)}\n${start(columns)}\n${start(expected)}`);
+        const said = Object.entries({ ...given, expected }).map(([of, rows]) => `${of}: ${start(rows)}`);
+        assert.ok(equal, [asked.sql, ...said].join('\n'));
         ended.answered++;
       });
     }

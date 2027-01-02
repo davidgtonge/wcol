@@ -6,6 +6,8 @@
 //! Sums and averages of doubles may differ in their last digits, as they do from run to run.
 
 use super::lexer::{Lexer, TokKind};
+use super::lower::same_name;
+use super::split::is_alias;
 use super::walk::{children, children_mut, exprs_mut, has_query, size, visit_queries};
 use super::{
     AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, MadeRows, Names as MadeUp,
@@ -233,6 +235,8 @@ impl<'c, 'a> Names<'c, 'a> {
             from,
             qualify,
             sets,
+            select,
+            order_by,
             ..
         } = &*query;
         if qualify.is_some() {
@@ -240,6 +244,17 @@ impl<'c, 'a> Names<'c, 'a> {
         }
         if !sets.is_empty() {
             return Err("GROUPING SETS, a ROLLUP or a CUBE");
+        }
+        let twice = |expr: &Expr<'a>| match *expr {
+            Expr::Ident(name) => {
+                let named =
+                    |item: &&SelectItem<'a>| item.name().is_some_and(|own| same_name(own, name));
+                is_alias(expr, select) && select.iter().filter(named).count() > 1
+            }
+            _ => false,
+        };
+        if order_by.iter().any(|item| twice(&item.expr)) {
+            return Err("ORDER BY a name that two columns of its SELECT have");
         }
         let mut sources = vec![&from.source];
         while let Some(source) = sources.pop() {

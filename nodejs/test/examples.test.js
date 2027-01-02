@@ -19,7 +19,10 @@ const example = (name) => join(import.meta.dirname, '../examples', name);
 async function served(t, tables) {
   const db = connect(tables, LIMITS);
   const server = serve(db).listen(0, '127.0.0.1');
-  t.after(() => Promise.all([server.close(), db.close()]));
+  t.after(() => {
+    server.close();
+    return db.close();
+  });
   await once(server, 'listening');
   return { server, url: `http://127.0.0.1:${server.address().port}/query` };
 }

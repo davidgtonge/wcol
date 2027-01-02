@@ -110,6 +110,9 @@ jobs:
           needs=$(objdump -T "$ADDON/wcol.node" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
           echo "$needs"
           [ "$(printf '%s\nGLIBC_2.28\n' "$needs" | sort -V | tail -1)" = GLIBC_2.28 ]
+      # `apache-arrow`, by which the tests read an answer. The packages above do without.
+      - name: Install what the tests need
+        run: npm ci --ignore-scripts
       - name: Tests
         run: node --test --test-reporter=spec nodejs/test/*.test.js
       - name: What an answer costs

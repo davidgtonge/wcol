@@ -1,12 +1,13 @@
 //! How many files the server may have open at once. Each connection is one, to a client or to where
 //! files are, and a process often starts with a limit of 1,024.
 
-use crate::remote::{PREFETCHES, REQUESTS, STORE_REQUESTS};
+use wcol_tables::remote::{PREFETCHES, REQUESTS, STORE_REQUESTS};
+
 use crate::server::CONNECTIONS;
 use crate::versions;
 
-/// The clients of a [`Remote`](crate::remote::Remote) that keep connections open: the lake's, S3's
-/// and the web's.
+/// The clients of a [`Remote`](wcol_tables::remote::Remote) that keep connections open: the lake's,
+/// S3's and the web's.
 const STORES: usize = 3;
 /// What the system takes for a limit: macOS none over it, though it may name none.
 #[cfg(unix)]

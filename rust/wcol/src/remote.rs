@@ -106,7 +106,7 @@ impl Stores {
         if !tables.current_here() {
             return Ok(false);
         }
-        let elsewhere: Vec<_> = tables.elsewhere().collect();
+        let elsewhere: Vec<_> = tables.elsewhere().flatten().collect();
         let current = concurrent::map(&elsewhere, REMOTE_READS, |file| file.is_current(until))?;
         Ok(current.into_iter().all(|current| current))
     }
@@ -178,10 +178,7 @@ fn parquet<S: Store + 'static>(
     let (file, footer) = open_parquet(client, file, keep, until)?;
     Ok(OpenFile {
         read: TableFile::Parquet(Arc::new(footer)),
-        from: Place::Elsewhere {
-            name: file.file.to_string(),
-            file: Box::new(file),
-        },
+        from: Place::Elsewhere(Arc::new(file)),
     })
 }
 
@@ -259,6 +256,10 @@ impl<S: Store> RangeRead for Ranges<S> {
 }
 
 impl<S: Store> RemoteVersion for Ranges<S> {
+    fn name(&self) -> String {
+        self.file.to_string()
+    }
+
     fn identity(&self) -> &str {
         self.file.identity()
     }

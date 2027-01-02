@@ -12,9 +12,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use serde::Deserialize;
 use wcol::package::{code, part_of_memory, Connection, PANICKED};
 use wcol::query::{Batch, Column};
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_host::run_native::NativeError;
 
+use crate::arrow;
 use crate::gate::{Gate, Values};
 use crate::napi::{Callback, Js};
 use crate::params::{values, Param};
@@ -30,9 +32,20 @@ pub struct Request {
     /// Threads that run it: a core each, if not said.
     threads: Option<usize>,
     memory: Memory,
-    /// How its answer goes to JavaScript.
-    form: Form,
+    form: Answer,
 }
+
+/// How an answer goes to JavaScript.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Answer {
+    Rows,
+    Columns,
+    Arrow,
+}
+
+/// The least memory a query may have: a task of it runs in no less.
+const LEAST_BYTES: u64 = 1 << 20;
 
 /// The memory a query runs within.
 #[derive(Deserialize)]
@@ -41,6 +54,26 @@ enum Memory {
     Bytes(u64),
     /// One of so many parts of what the process may use.
     Part(u64),
+}
+
+impl Memory {
+    /// It in bytes. A query of many at once may have been left next to nothing, which is no fault
+    /// of the query's own.
+    fn bytes(&self) -> WcolResult<u64> {
+        let bytes = match *self {
+            Self::Bytes(bytes) => bytes,
+            Self::Part(of) => part_of_memory(of)?,
+        };
+        if bytes < LEAST_BYTES {
+            let why = format!(
+                "each query has {bytes} bytes of memory, and needs {} MiB at the least: \
+                 raise `memory`, or lower the connection's `concurrency`",
+                LEAST_BYTES >> 20
+            );
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
+        Ok(bytes)
+    }
 }
 
 /// Run `request`'s query of `connection`, telling `to` its events, as far as `gate` lets it.
@@ -63,21 +96,23 @@ fn last(ran: WcolResult<()>) -> Vec<Js> {
 }
 
 fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let memory = match request.memory {
-        Memory::Bytes(bytes) => Ok(bytes),
-        Memory::Part(of) => part_of_memory(of),
-    };
-    let until = gate.until();
+    let memory = request.memory.bytes();
+    let until = Until::from(gate.stopped());
     let asked = connection.query(request.sql, request.threads, memory, &until);
     let (mut query, threads) = asked?;
     query.params = Some(values(request.params)?);
+    let form = match request.form {
+        Answer::Rows => Form::Rows,
+        Answer::Columns => Form::Columns,
+        Answer::Arrow => return arrow::stream(query, threads, gate, to),
+    };
     query.rows(threads, until.flag(), |columns| {
         to.call(vec!["columns".into(), Js::Text(describe(&columns))]);
         Ok(move |batch: Batch| {
             if !gate.pass() {
                 return Err(stopped());
             }
-            gate.put(batch_values(batch, &columns, request.form)?);
+            gate.put(batch_values(batch, &columns, form)?);
             to.call(vec!["batch".into()]);
             Ok(())
         })
@@ -87,7 +122,7 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
 /// How a query ends once its reader has stopped it: as the run does when it sees that first
 /// ([`NativeError::Cancelled`]), so that one stop has one failure, whichever thread meets it. It
 /// is no fault of WCOL's, and the same query may be run again.
-fn stopped() -> WcolError {
+pub fn stopped() -> WcolError {
     NativeError::Cancelled.into()
 }
 
@@ -103,7 +138,6 @@ fn batch_values(batch: Batch, columns: &[Column], form: Form) -> WcolResult<Valu
 
 #[cfg(test)]
 mod tests {
-    use wcol_data::error::ErrorClass;
     use wcol_data::{IntVec, OwnedColumn, OwnedData};
     use wcol_plan::plan::ResultType;
 
@@ -120,14 +154,14 @@ mod tests {
         let asked = request(asked).unwrap();
         assert_eq!((asked.sql.as_str(), asked.threads), ("SELECT 1", Some(2)));
         assert!(matches!(asked.memory, Memory::Bytes(4096)));
-        assert_eq!(asked.form, Form::Rows);
+        assert_eq!(asked.form, Answer::Rows);
 
         // `JSON.stringify` leaves out `threads` that is undefined.
         let asked =
             request(r#"{"sql":"","params":{},"memory":{"part":4},"form":"columns"}"#).unwrap();
         assert_eq!(asked.threads, None);
         assert!(matches!(asked.memory, Memory::Part(4)));
-        assert_eq!(asked.form, Form::Columns);
+        assert_eq!(asked.form, Answer::Columns);
     }
 
     #[test]
@@ -137,11 +171,11 @@ mod tests {
             .err()
             .unwrap()
             .contains("unknown field `limit`"));
-        let form = r#"{"sql":"","params":{},"memory":{"part":4},"form":"arrow"}"#;
+        let form = r#"{"sql":"","params":{},"memory":{"part":4},"form":"json"}"#;
         assert!(request(form)
             .err()
             .unwrap()
-            .contains("unknown variant `arrow`"));
+            .contains("unknown variant `json`"));
         let memory = r#"{"sql":"","params":{},"memory":4096,"form":"rows"}"#;
         assert!(request(memory).is_err());
         let negative = r#"{"sql":"","params":{},"memory":{"bytes":-1},"form":"rows"}"#;

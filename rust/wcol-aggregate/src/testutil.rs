@@ -244,7 +244,7 @@ impl Grouped {
         agg::Runs {
             groups: &self.groups,
             heads: &self.heads,
-            kept: Some(&self.kept),
+            kept: agg::Kept::Bits(&self.kept),
             start: self.start,
             end: self.end,
         }

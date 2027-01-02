@@ -1224,7 +1224,7 @@ impl<T: Value> Numbers<T> {
     fn gather(&mut self, codes: &Out<u64>) -> WcolResult<()> {
         self.out.clear();
         self.out
-            .gather(&self.dictionary, &codes.values, Some(&codes.present))
+            .gather(&self.dictionary, &codes.values, &codes.present)
     }
 }
 

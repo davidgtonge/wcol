@@ -6,7 +6,8 @@ mod make;
 mod support;
 
 use make::{Fb, File};
-use support::{footer, text};
+use support::{batches, footer, text, Run};
+use wcol_data::WcolColumn;
 
 const ROWS: usize = 4;
 
@@ -177,6 +178,100 @@ fn onpair_text_reads_with_codes_as_wide_as_a_token() {
     assert_eq!(read(on_pair(0)), Ok(expected.clone()));
     assert_eq!(read(on_pair(1)), Ok(expected));
     assert_refused(read(on_pair(2)), "codes wider than a token's number");
+}
+
+/// The numbers of a file whose one segment holds `root`, of type `ty`.
+fn read_numbers(ty: Fb, root: Fb, buffers: &[&[u8]]) -> Result<Vec<i64>, String> {
+    let segment = make::segment(root, buffers);
+    let file = File::of(ty, ROWS as u64, make::flat(ROWS as u64, 0), vec![segment]).bytes();
+    let mut rows = Vec::new();
+    batches(&file, &[0], &Run::default(), |batch| {
+        let WcolColumn::I64 { values, .. } = batch.column(0) else {
+            panic!("no numbers");
+        };
+        rows.extend((0..batch.rows).map(|row| values.get(row)));
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+/// What is added to numbers of eight bits wraps as they do, whatever they are lent as.
+#[test]
+fn a_frame_of_reference_wraps_at_its_types_width() {
+    // -128 as `sint64`, and what a writer adds it to: up to 255, as its type has them.
+    let root = make::node(
+        make::FRAME,
+        make::message(&[(3, 255)]),
+        vec![numbers(0)],
+        &[],
+    );
+    let read = read_numbers(make::i8_type(), root, &[&[0, 1, 128, 255]]);
+    assert_eq!(read, Ok(vec![-128, -127, 0, 127]));
+}
+
+#[test]
+fn a_numbers_code_past_its_dictionary_is_an_error() {
+    let of = |codes: [u8; ROWS]| {
+        let metadata = make::message(&[(1, 2)]);
+        let root = make::node(make::DICT, metadata, vec![numbers(0), numbers(1)], &[]);
+        read_numbers(make::u8_type(), root, &[&codes, &[7, 9]])
+    };
+    assert_eq!(of([0, 1, 1, 0]), Ok(vec![7, 9, 9, 7]));
+    assert_refused(of([0, 1, 2, 0]), "a code past its dictionary");
+}
+
+/// OnPair of four values of `codes`, two each, which are said to have so many bytes.
+fn on_pair_of(tokens: &[&str], codes: [u8; 8], lengths: [u8; ROWS]) -> File {
+    let metadata = make::message(&[(3, tokens.len() as u64), (4, 8)]);
+    let children = vec![numbers(1), numbers(2), numbers(3), numbers(4)];
+    let root = make::node(make::ONPAIR, metadata, children, &[0]);
+    let mut places = vec![0];
+    for token in tokens {
+        places.push(places[places.len() - 1] + token.len() as u8);
+    }
+    let bytes = tokens.concat();
+    let buffers = [
+        bytes.as_bytes(),
+        &places,
+        &codes,
+        &[0, 2, 4, 6, 8],
+        &lengths,
+    ];
+    one_segment(root, &buffers)
+}
+
+/// A token is copied 16 bytes at a time, which may be more than it has, or fewer.
+#[test]
+fn onpair_tokens_of_any_length_are_joined() {
+    let long = "a token that is longer than sixteen bytes";
+    let tokens = [long, "b", "exactly sixteen.", ""];
+    let codes = [0, 1, 1, 0, 2, 2, 3, 1];
+    let values =
+        [[long, "b"], ["b", long], [tokens[2], tokens[2]], ["", "b"]].map(|of| of.concat());
+    let lengths = [0, 1, 2, 3].map(|row: usize| values[row].len() as u8);
+    let read_back = read(on_pair_of(&tokens, codes, lengths)).expect("the values");
+    assert_eq!(read_back, values);
+
+    for row in 0..ROWS {
+        for wrong in [-1, 1] {
+            let mut lengths = lengths;
+            lengths[row] = lengths[row].wrapping_add_signed(wrong);
+            let why = "a value of another length than said";
+            assert_refused(read(on_pair_of(&tokens, codes, lengths)), why);
+        }
+    }
+    // So short that the next token would be copied past the bytes there are.
+    let mut short = lengths;
+    short[2] = 2;
+    short[3] = 0;
+    let why = "a value of another length than said";
+    assert_refused(read(on_pair_of(&tokens, codes, short)), why);
+
+    let past = [0, 1, 1, 0, 2, 2, 4, 1];
+    assert_refused(
+        read(on_pair_of(&tokens, past, lengths)),
+        "a code past the tokens",
+    );
 }
 
 /// `count` IDs, the first of `len` bytes.

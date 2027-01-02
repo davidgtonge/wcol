@@ -68,24 +68,42 @@ impl<T: Value> Out<T> {
     }
 
     /// Appends `source`'s rows that `rows` names, NULL where `valid` says so.
-    pub fn gather(&mut self, source: &Self, rows: &[u64], valid: Option<&[u8]>) -> WcolResult<()> {
-        self.values.reserve(rows.len());
-        self.present.reserve(rows.len());
-        for (i, &row) in rows.iter().enumerate() {
-            if valid.is_some_and(|valid| valid[i] == 0) {
-                self.fill(None, 1);
-                continue;
-            }
-            let row = usize_of(row)?;
-            let (Some(&value), Some(&present)) = (source.values.get(row), source.present.get(row))
-            else {
-                return Err(damaged("a code past its dictionary"));
-            };
-            self.values.push(value);
-            self.present.push(present);
+    pub fn gather(&mut self, source: &Self, rows: &[u64], valid: &[u8]) -> WcolResult<()> {
+        let len = source.values.len().min(source.present.len());
+        let past = |(&row, &valid): (&u64, &u8)| valid != 0 && row >= len as u64;
+        if rows.iter().zip(valid).any(past) {
+            return Err(damaged("a code past its dictionary"));
         }
+        // A NULL's code may be past the dictionary too.
+        let of = |row: u64| usize::try_from(row).unwrap_or(usize::MAX);
+        let values = rows.iter().map(|&row| source.values.get(of(row)));
+        (self.values).extend(values.map(|value| value.copied().unwrap_or_default()));
+        let present = rows
+            .iter()
+            .zip(valid)
+            .map(|(&row, &valid)| valid & source.present.get(of(row)).copied().unwrap_or_default());
+        self.present.extend(present);
         Ok(())
     }
+}
+
+/// Appends numbers of `ptype` of which each of `bits` has the low bytes, and zeros above them.
+pub(super) fn append<T: Value>(ptype: PType, bits: impl Iterator<Item = u64>, out: &mut Vec<T>) {
+    // Only a wider type has bits to tell a negative number by.
+    if !ptype.is_unsigned() && ptype.width() < size_of::<T>() {
+        out.extend(bits.map(|bits| T::from_bits(ptype.extend(bits))));
+    } else {
+        out.extend(bits.map(T::from_bits));
+    }
+}
+
+/// The bits of little-endian numbers of `N` bytes each.
+fn words<const N: usize>(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    bytes.chunks_exact(N).map(|held| {
+        let mut bits = [0; 8];
+        bits[..N].copy_from_slice(held);
+        u64::from_le_bytes(bits)
+    })
 }
 
 /// Appends rows `range` of the array `node`, of `ptype` (a boolean is `U8`), to `out`.
@@ -111,15 +129,13 @@ pub(crate) fn numbers<'a, T: Value>(
             if shape.len.checked_mul(width) != Some(buffer.len()) {
                 return Err(damaged("a buffer of another length than its array"));
             }
-            let mut bytes = [0; 8];
-            out.values.extend(
-                buffer[range.start * width..range.end * width]
-                    .chunks_exact(width)
-                    .map(|held| {
-                        bytes[..width].copy_from_slice(held);
-                        value(u64::from_le_bytes(bytes))
-                    }),
-            );
+            let bytes = &buffer[range.start * width..range.end * width];
+            match width {
+                1 => append(ptype, words::<1>(bytes), &mut out.values),
+                2 => append(ptype, words::<2>(bytes), &mut out.values),
+                4 => append(ptype, words::<4>(bytes), &mut out.values),
+                _ => append(ptype, words::<8>(bytes), &mut out.values),
+            }
             out.present.resize(start + rows, 1);
             set_validity(decoder, node, 0, shape, range, &mut out.present[start..])?;
         }
@@ -184,13 +200,20 @@ pub(crate) fn numbers<'a, T: Value>(
             };
             let child = decoder.child(node, 0)?;
             numbers(decoder, child, ptype, shape, range, out, cache)?;
-            for held in &mut out.values[start..] {
-                *held = value(held.to_bits().wrapping_add(reference));
+            let values = &mut out.values[start..];
+            if ptype.width() == size_of::<T>() {
+                for held in values {
+                    *held = T::from_bits(held.to_bits().wrapping_add(reference));
+                }
+            } else {
+                for held in values {
+                    *held = value(held.to_bits().wrapping_add(reference));
+                }
             }
         }
         Encoding::BitPacked => bitpacked::numbers(decoder, node, ptype, shape, range, out, cache)?,
         Encoding::RunEnd => {
-            let (runs, rows) = decoder.runs(node, range)?;
+            let (runs, lengths) = decoder.runs(node, range)?;
             let count = usize_of(Message(node.metadata).uint(2)?)?;
             let mut values = Out::default();
             let of = Shape {
@@ -199,7 +222,13 @@ pub(crate) fn numbers<'a, T: Value>(
             };
             let child = decoder.child(node, 1)?;
             numbers(decoder, child, ptype, of, runs, &mut values, cache)?;
-            out.gather(&values, &rows, None)?;
+            out.values.reserve(rows);
+            out.present.reserve(rows);
+            for (run, rows) in lengths.into_iter().enumerate() {
+                let rows = out.values.len() + rows;
+                out.values.resize(rows, values.values[run]);
+                out.present.resize(rows, values.present[run]);
+            }
         }
         Encoding::Dict => {
             // Each step of a search decodes one number, and of a dictionary would decode every
@@ -241,7 +270,7 @@ pub(crate) fn numbers<'a, T: Value>(
                 numbers(decoder, child, ptype, of, 0..len, &mut values, cache)?;
                 cache.insert(node.key(), values);
             }
-            out.gather(&cache[&node.key()], &codes.values, Some(&codes.present))?;
+            out.gather(&cache[&node.key()], &codes.values, &codes.present)?;
         }
         Encoding::Sparse => {
             let metadata = Message(node.metadata)

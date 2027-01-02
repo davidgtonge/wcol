@@ -189,16 +189,16 @@ if (missing.length) {
 }
 
 if (which === "node") {
-  // The user approves each raise. The last was on 2026-12-23, when CI measured 1,909,028 /
-  // 717,073 with ZSTD in every build. The gzip build, which CI does not make, has as much more
-  // as its decoder took then.
+  // The user approves each raise. The last was on 2027-01-02, for the joins that look a small table
+  // up in the scan, which take some 10,600 gzipped. The gzip build, which CI does not make, has as
+  // much more as its decoder took on 2026-12-23.
   //
   // CI's figure decides, from Binaryen 108 on Linux. A Mac with a newer one makes the module some
   // 11,000 bytes smaller. For a figure within 300 bytes of CI's, run this file's cargo,
   // `wasm-metadce` and `wasm-opt` commands in a Debian 12 container with the pinned Rust
   // (`apt-get install binaryen clang llvm`). Measure a change by the whole module: inlining moves
   // code between functions, so their own sizes do not add up to it.
-  const [budget, gzipBudget] = option === "gzip" ? [2_006_000, 769_000] : [1_960_000, 740_000];
+  const [budget, gzipBudget] = option === "gzip" ? [2_006_000, 779_000] : [1_960_000, 750_000];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);

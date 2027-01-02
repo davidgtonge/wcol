@@ -84,6 +84,19 @@ pub fn for_each_set<F: FnMut(usize)>(mask: &[u32], mut f: F) {
     }
 }
 
+/// `f` of each of `rows` rows that `selected` keeps (all without).
+#[inline]
+pub fn each_row(rows: usize, selected: Option<&[u32]>, mut f: impl FnMut(usize)) {
+    match selected {
+        Some(kept) => for_each_set(kept, |row| {
+            if row < rows {
+                f(row)
+            }
+        }),
+        None => (0..rows).for_each(f),
+    }
+}
+
 /// One bit per row (`1` = selected), packed little-endian into `u32` words:
 /// row `i` is bit `i & 31` of word `i >> 5`. Bits past `rows` are always zero.
 #[derive(Clone, Debug, PartialEq, Eq)]

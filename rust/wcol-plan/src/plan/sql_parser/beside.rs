@@ -531,6 +531,7 @@ fn joined<'a>(
         },
         on: conjunction(on),
         swapped: false,
+        looked_up: false,
     }));
     query.alias = None;
 }

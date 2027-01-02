@@ -72,10 +72,17 @@ impl GraphMemory {
     pub(crate) fn set(&self) -> usize {
         self.graph / SET_PART
     }
+
+    /// What the rows that a JOIN's other side looks up may take, held once as a set is.
+    pub(crate) fn lookup(&self) -> usize {
+        self.graph / LOOKUP_PART
+    }
 }
 
 /// The part of its host's memory that a set may take: one in so many bytes.
 const SET_PART: usize = 32;
+/// The same of a table that a graph's scans look rows up in.
+const LOOKUP_PART: usize = 8;
 
 /// The fewest rows a fingerprint query reads, unless a job says
 /// ([`PhysicalPlannerConfig::fingerprint_rows`]). Its second graph costs 4 to 11 ms whatever

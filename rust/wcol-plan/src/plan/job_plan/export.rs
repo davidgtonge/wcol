@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use super::tables::job_tables;
-use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
+use super::{next_graph, Gave, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
 use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{bind_partition_columns, ExportFiles, ExportTo, JobRequest, NamedObject};
@@ -25,7 +25,7 @@ use wcol_parquet::Codec;
 /// The next graph of a Parquet export.
 pub(super) fn plan_export(
     host: &PlanRequest,
-    steps: &[&[u8]],
+    steps: &[Gave<'_>],
     config: PhysicalPlannerConfig,
 ) -> WcolResult<JobPlan> {
     let request = &host.job.request;
@@ -64,6 +64,7 @@ pub(super) fn plan_export(
             let step = destination.graph(exec, columns, group_bytes);
             return Ok(JobPlan::Parquet(Stage::Step, step));
         }
+        Next::Made(exec, make) => return Ok(JobPlan::Made(exec, make)),
         // The pick carries the export's output plan, as the read-back does.
         Next::Pick(exec, columns, group_bytes) => {
             let step = destination.graph(destination.late(exec)?, columns, group_bytes);

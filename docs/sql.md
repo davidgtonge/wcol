@@ -24,7 +24,7 @@ In a join, a column needs no table's name if only one table has it. If two have 
 
 Where a nested or `WITH` query has two columns of one name, as `SELECT *` of a join often does, its reader knows the second as `id_1` and the third as `id_2`.
 
-Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves. Where every table is a local file and a small one is filtered, WCOL may read that one first, and again in the join, to skip the big table's rows that match none of its keys.
+Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves. Where every table is a local file and a small one is filtered, WCOL may read that one first, to skip the big table's rows that match none of its keys. If it has one row for each whole-number key, as a table of customers does, WCOL keeps it in memory and looks each of the big table's rows up there.
 
 Refused:
 

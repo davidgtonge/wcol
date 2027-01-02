@@ -173,6 +173,7 @@ impl Columns<'_, '_> {
             }
             Expr::Call { function, args, .. } => self.call_kind(*function, args),
             Expr::Resolved { kind, .. } => *kind,
+            Expr::Found { column, .. } => column.number.unwrap_or(Integer),
             Expr::ColumnOr { column, otherwise } => self.greatest_kind([&**column, &**otherwise]),
             Expr::Ident(_) | Expr::Qualified { .. } => {
                 column_id(expr, self.table).map_or(Integer, |id| self.held_as(id))

@@ -132,6 +132,16 @@ impl ScanInput {
         }
     }
 
+    /// Whether neighbouring units lie partly in the same bytes, as a Vortex file's splits do: a scan
+    /// that reads both reads those once.
+    pub fn units_share_bytes(&self) -> bool {
+        match self {
+            #[cfg(feature = "vortex")]
+            Self::Vortex(_) => true,
+            _ => false,
+        }
+    }
+
     /// Its Parquet row groups: none of any other format.
     pub fn row_groups(&self) -> &[IngestGroup] {
         self.parquet().map_or(&[], |parquet| &parquet.groups)

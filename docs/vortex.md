@@ -25,7 +25,10 @@ them into the batches that every scan lends. From there the query runs as over P
 **Splits** have up to 131,072 rows, and more in a file of over 33 million. Columns have chunks of
 their own, often of other lengths, so a split ends where a cut divides the fewest bytes of the
 columns read: at the end of every column's chunk if there is such a place, in the second half of the
-split. A chunk that is cut is read by both scans, and each decodes only its own rows of it.
+split. Each scan is planned splits that lie next to each other and keeps to them, so it reads a
+chunk that is cut between two of them once. One that has read its own takes the later half of those
+that the scan with the most has left. A chunk that is cut between two scans is read by both, and
+each decodes only its own rows of it.
 
 **A filter goes first.** The columns that `WHERE` tests are decoded one after another, each for the
 rows that the tests before it left, and numbers before text. The other columns are decoded for the

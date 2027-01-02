@@ -9,7 +9,7 @@ use crate::plan::physical_plan::{
     MAX_GAP_BYTES, MAX_REQUEST_BYTES, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
-use crate::plan::scans::{best_first, node_scans, scan_output, sharing, top_k_ranges};
+use crate::plan::scans::{best_first, node_scans, scan_output, sharing, top_k_ranges, Deal};
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -283,12 +283,17 @@ pub(crate) fn node_programs(
             .binary_search_by_key(&(row_group, leaf), |chunk| (chunk.row_group, chunk.leaf))
             .map_or(0, |at| footer.chunks[at].pages.weight())
     };
+    let deal = match &table.files {
+        #[cfg(feature = "vortex")]
+        TableFiles::Vortex(_) => Deal::AsPlanned,
+        _ => Deal::ByCost(&cost),
+    };
     let columns = plan.columns.len();
     let list = (plan.scans.values())
         .map(|scan| listed_bytes(&scan.groups, columns) + groups_bytes(&scan.groups))
         .sum();
     let sharing = sharing(config, plan.scans.len(), list);
-    let scans = node_scans(&plan.scans, &cost, sharing)?;
+    let scans = node_scans(&plan.scans, deal, sharing)?;
     let memory = config.memory.map(|memory| match plan.shape {
         Shape::Parts { .. } => memory.row_scan(),
         _ => memory.scans / scans.len().max(1),

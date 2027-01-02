@@ -45,6 +45,16 @@ pub struct NodeScan {
 /// What decoding one column chunk costs, for ordering scan work: `(source, row group, leaf)`.
 pub type ChunkCost<'a> = dyn Fn(u16, u32, u32) -> u64 + 'a;
 
+/// How units are dealt to the queues of the scans that share them.
+#[derive(Clone, Copy)]
+pub enum Deal<'a> {
+    /// The dearest first, back and forth across the scans.
+    ByCost(&'a ChunkCost<'a>),
+    /// Each scan those planned for it, in order: where neighbours lie partly in the same bytes.
+    #[cfg(feature = "vortex")]
+    AsPlanned,
+}
+
 /// The scans of a table that share their units, so that one that runs out takes another's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sharing {
@@ -88,13 +98,13 @@ pub fn sharing(config: &PhysicalPlannerConfig, scans: usize, list: usize) -> Sha
 /// queues those per scan and hands each claim the front of the fullest queue. A unit is the row
 /// groups one scan's fetches join.
 ///
-/// Queues are dealt by cost (`chunk_cost`), most expensive first and snaking across the scans,
-/// so queue fronts are the heaviest work left: heavy units start early on whichever scan asks,
-/// and the last units handed out are the cheapest. No scan starts a long unit once the others
-/// are idle, and a slow scan does not keep the heavy units its plan held.
+/// Queues are dealt by `deal`. By cost, the most expensive unit goes first, snaking across the
+/// scans, so queue fronts are the heaviest work left: heavy units start early on whichever scan
+/// asks, and the last units handed out are the cheapest. No scan starts a long unit once the
+/// others are idle, and a slow scan does not keep the heavy units its plan held.
 pub fn node_scans(
     planned: &BTreeMap<NodeId, Scan>,
-    chunk_cost: &ChunkCost,
+    deal: Deal<'_>,
     sharing: Sharing,
 ) -> WcolResult<Vec<NodeScan>> {
     if planned.is_empty() {
@@ -137,7 +147,11 @@ pub fn node_scans(
             .collect();
         groups.sort_by_key(|group| (group.source, group.row_group));
         let units = claim_units_of(&shared, &groups);
-        let queues = deal_by_cost(&units, &groups, members.len(), chunk_cost);
+        let queues = match deal {
+            Deal::ByCost(cost) => deal_by_cost(&units, &groups, members.len(), cost),
+            #[cfg(feature = "vortex")]
+            Deal::AsPlanned => deal_as_planned(&units, &groups, &shared),
+        };
         for (at, queue) in members.into_iter().zip(queues) {
             let scan = &mut scans[at];
             scan.groups.clone_from(&groups);
@@ -197,6 +211,20 @@ fn deal_by_cost(
     for (turn, (_, id)) in costed.into_iter().enumerate() {
         let (round, at) = (turn / scans, turn % scans);
         queues[if round % 2 == 0 { at } else { scans - 1 - at }].push(id);
+    }
+    queues
+}
+
+/// `units` of `groups`, in order, each to the queue of the one of `scans` that it was planned for.
+#[cfg(feature = "vortex")]
+fn deal_as_planned(units: &[ClaimUnit], groups: &[IngestGroup], scans: &[&Scan]) -> Vec<Vec<u32>> {
+    let place = |group: &IngestGroup| (group.source, group.row_group);
+    let owners: BTreeMap<(u16, u32), usize> = (scans.iter().enumerate())
+        .flat_map(|(at, scan)| scan.groups.iter().map(move |group| (place(group), at)))
+        .collect();
+    let mut queues = vec![Vec::new(); scans.len()];
+    for unit in units {
+        queues[owners[&place(&groups[unit.id as usize])]].push(unit.id);
     }
     queues
 }

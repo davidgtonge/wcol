@@ -103,7 +103,7 @@ fn each_scan_lists_all_the_row_groups_it_may_claim() {
             assert_eq!((chunk.codec, chunk.length), (1, 64));
         }
     }
-    let scans = node_scans(&plan.scans, &|_, _, _| 0, Sharing::Object).unwrap();
+    let scans = node_scans(&plan.scans, Deal::ByCost(&|_, _, _| 0), Sharing::Object).unwrap();
     assert_eq!(scans.len(), 2);
     let units = vec![
         ClaimUnit {
@@ -174,7 +174,7 @@ fn of_two_files() -> BTreeMap<NodeId, Scan> {
 #[test]
 fn a_scan_of_several_objects_claims_nothing_unless_its_tables_scans_share() {
     let planned = of_two_files();
-    let scans = node_scans(&planned, &|_, _, _| 1, Sharing::Object).unwrap();
+    let scans = node_scans(&planned, Deal::ByCost(&|_, _, _| 1), Sharing::Object).unwrap();
     assert_eq!(scans[2].groups, planned[&NodeId(2)].groups);
     assert!(scans[2].claim_units.is_empty() && scans[2].own_units.is_empty());
     for scan in &scans[..2] {
@@ -187,7 +187,7 @@ fn a_scan_of_several_objects_claims_nothing_unless_its_tables_scans_share() {
 /// of the other's.
 #[test]
 fn a_tables_scans_share_the_units_of_all_its_files() {
-    let scans = node_scans(&of_two_files(), &|_, _, _| 1, Sharing::Table).unwrap();
+    let scans = node_scans(&of_two_files(), Deal::ByCost(&|_, _, _| 1), Sharing::Table).unwrap();
     let at = |scan: &NodeScan| -> Vec<(u16, u32)> {
         let groups = scan.groups.iter();
         groups
@@ -223,7 +223,7 @@ fn a_tables_scans_share_the_units_of_all_its_files() {
 fn a_scan_alone_claims_nothing() {
     let planned = BTreeMap::from([(NodeId(0), scan_of(0, 0..2, &[]))]);
     for sharing in [Sharing::Table, Sharing::Object] {
-        let scans = node_scans(&planned, &|_, _, _| 1, sharing).unwrap();
+        let scans = node_scans(&planned, Deal::ByCost(&|_, _, _| 1), sharing).unwrap();
         assert!(scans[0].claim_units.is_empty() && scans[0].own_units.is_empty());
     }
 }
@@ -255,7 +255,7 @@ fn fetches_whose_bytes_overflow_are_bad_input() {
     }
     let err = node_scans(
         &BTreeMap::from([(NodeId(3), scan)]),
-        &|_, _, _| 1,
+        Deal::ByCost(&|_, _, _| 1),
         Sharing::Object,
     )
     .unwrap_err();
@@ -265,7 +265,7 @@ fn fetches_whose_bytes_overflow_are_bad_input() {
 
 #[test]
 fn a_table_of_no_row_groups_scans_nothing_on_the_first_slot() {
-    let scans = node_scans(&BTreeMap::new(), &|_, _, _| 0, Sharing::Table).unwrap();
+    let scans = node_scans(&BTreeMap::new(), Deal::ByCost(&|_, _, _| 0), Sharing::Table).unwrap();
     let [scan] = &scans[..] else {
         panic!("{scans:?}");
     };
@@ -285,7 +285,7 @@ fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
     // By cost: 3 (9), 0 (5), {1, 2} (4), 4 (1), 5 (1). Dealt 0, 1, 1, 0, 0: each scan
     // starts on a heavy unit, though scan 0 planned all three.
     let cost = |_: u16, row_group: u32, _: u32| [5, 2, 2, 9, 1, 1][row_group as usize];
-    let scans = node_scans(&planned, &cost, Sharing::Object).unwrap();
+    let scans = node_scans(&planned, Deal::ByCost(&cost), Sharing::Object).unwrap();
     let units = |scan: &NodeScan| -> Vec<Vec<u32>> {
         scan.claim_units
             .iter()
@@ -302,6 +302,22 @@ fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
     // Each scan can decode every unit it may claim, by the same places.
     for scan in &scans {
         assert_eq!(row_groups(&scan.groups), [0, 1, 2, 3, 4, 5]);
+    }
+}
+
+/// Units whose neighbours share bytes stay where they were planned, in order, whatever they cost.
+#[cfg(feature = "vortex")]
+#[test]
+fn scans_dealt_what_was_planned_for_them_keep_neighbouring_units() {
+    let planned = BTreeMap::from([
+        (NodeId(0), scan_of(0, 0..3, &[])),
+        (NodeId(1), scan_of(0, 3..5, &[])),
+    ]);
+    let scans = node_scans(&planned, Deal::AsPlanned, Sharing::Table).unwrap();
+    let queues: Vec<&[u32]> = scans.iter().map(|scan| &scan.own_units[..]).collect();
+    assert_eq!(queues, [&[0, 1, 2][..], &[3, 4]]);
+    for scan in &scans {
+        assert_eq!(scan.claim_units.len(), 5);
     }
 }
 

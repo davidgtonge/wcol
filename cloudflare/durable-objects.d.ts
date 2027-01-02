@@ -20,6 +20,7 @@ interface DurableObjectStorage {
   get(key: string): Promise<unknown>;
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<boolean>;
+  put(key: string, value: unknown, options: { allowUnconfirmed?: boolean }): Promise<void>;
   deleteAll(): Promise<void>;
   setAlarm(scheduledTime: number | Date, options?: { allowUnconfirmed?: boolean }): Promise<void>;
   deleteAlarm(options?: { allowUnconfirmed?: boolean }): Promise<void>;

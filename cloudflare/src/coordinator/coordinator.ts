@@ -6,7 +6,9 @@ import { liveSnapshot } from "./live-status.ts";
 import { graphJobStatus, isGraphJob, recoverGraphJob, submitGraphJob } from "./submit.ts";
 import { boundStorage, type JobStore, type LiveAttempt, type Liveness } from "./context.ts";
 import type { GraphJobEnv } from "./env.ts";
-import { jobLimits, parseJobRequest } from "./job-request.ts";
+import { jobLimits, parseJobRequest, type JobRequest } from "./job-request.ts";
+import { isSharedJob } from "../job-id.ts";
+import { apartKey, idempotencyKey, jobKey, readIdempotencyRow } from "./record.ts";
 import { jobSettings } from "./settings.ts";
 import { noteBeat } from "./renewal.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
@@ -22,14 +24,16 @@ function requireOutput(env: ShardCoordinatorEnv): asserts env is ShardCoordinato
 }
 
 /**
- * One coordinator per job: plans the `POST /jobs` body (docs/job-api.md) and runs
- * it as a graph on node Durable Objects. Its storage is bounded status records.
+ * Runs one job at a time: its own, or as the shared coordinator one after another. It plans the
+ * `POST /jobs` body (docs/job-api.md) and runs it as a graph on node Durable Objects. Its
+ * storage is bounded status records.
  */
 export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
   private readonly router = createRouter();
   /** Scan work queues for this job's attempts. In memory: an attempt ends if this object restarts. */
   private readonly work: WorkQueues = new Map();
   private readonly live = new Map<string, LiveAttempt>();
+  private readonly admitting = new Set<JobRequest>();
   private readonly storing = new Map<string, Promise<unknown>>();
   /** Each running attempt's last heartbeat. In memory: an attempt ends if this object restarts. */
   private readonly liveness: Liveness = new Map();
@@ -77,9 +81,9 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
       getAlarm: () => storage.getAlarm(),
       deleteAlarm: () => storage.deleteAlarm(),
       waitUntil: (promise: Promise<unknown>) => this.state.waitUntil(promise),
-      list: (prefix: string) => storage.list({ prefix }),
       work: this.work,
       live: this.live,
+      admitting: this.admitting,
       storing: this.storing,
       liveness: this.liveness,
       wasm: this.wasm,
@@ -97,10 +101,23 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
     noteBeat(this.liveness, attemptKey(params.jobId, params.attempt));
   }
 
-  /** Drop this object's SQLite database and alarm so a recovery alarm cannot restart a job. */
-  async purgeStorage(): Promise<{ ok: true }> {
-    await this.state.storage.deleteAlarm().catch(() => undefined);
-    await this.state.storage.deleteAll();
+  /**
+   * Drop `jobId`, so that a recovery alarm cannot restart it: with this object's SQLite database
+   * and alarm if the object is that job's own, and else with every row that names it: without its
+   * record the alarm finds no job, and its attempt commits nothing.
+   */
+  async purgeJob(jobId: string): Promise<{ ok: true }> {
+    const { storage } = this.state;
+    if (isSharedJob(jobId)) {
+      await storage.delete(jobKey(jobId));
+      await storage.delete(apartKey(jobId));
+      for (const [key, row] of await storage.list({ prefix: idempotencyKey("") })) {
+        if (readIdempotencyRow(row)?.jobId === jobId) await storage.delete(key);
+      }
+      return { ok: true };
+    }
+    await storage.deleteAlarm().catch(() => undefined);
+    await storage.deleteAll();
     return { ok: true };
   }
 

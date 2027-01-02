@@ -38,7 +38,7 @@ script_name = "wcol-coordinator"
 
 # Hash reducers in containers, for jobs that ask (`"reducers": "container"`). The
 # `durable_object` policy provisions nothing until a reducer starts its container; the class
-# picks the instance size and destroys the container once its output is read.
+# picks the instance size, and keeps the container a while for the next job's reducer.
 [[durable_objects.bindings]]
 name = "WCOL_REDUCER_CONTAINER"
 class_name = "WcolReducer"
@@ -85,3 +85,6 @@ renamed_classes = [{ from = "WcolReducerContainer", to = "WcolReducer" }]
 [vars]
 # New coordinators and nodes are created in the data bucket's region (wcol-hits-exports: EEUR).
 WCOL_DO_LOCATION_HINT = "eeur"
+# How long an idle reducer container waits for the next query, in seconds; 0: it stops with its
+# query. A waiting container is billed for its memory and disk.
+WCOL_CONTAINER_IDLE_SECONDS = "300"

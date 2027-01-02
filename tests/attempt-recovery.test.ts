@@ -11,6 +11,7 @@ import {
   type OpenJob,
   type JobDescriptor,
   jobKey,
+  LAST_JOB_KEY,
   MAX_ATTEMPTS,
   outputsKey,
   RENEW_MS,
@@ -68,7 +69,7 @@ describe("decideRetry", () => {
  * be made to fail, or to take the object with it (`gone`). `pending` holds what it was asked to keep running.
  */
 function coordinator(initial: OpenJob) {
-  const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)]]);
+  const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)], [LAST_JOB_KEY, initial.jobId]]);
   const objects = new Map<string, string | Uint8Array>();
   const pending: Promise<unknown>[] = [];
   const store = {
@@ -147,9 +148,6 @@ function coordinator(initial: OpenJob) {
     },
     waitUntil(promise: Promise<unknown>) {
       pending.push(promise);
-    },
-    async list(prefix: string) {
-      return new Map([...rows].filter(([key]) => key.startsWith(prefix)));
     },
     wasm: { reset() {} },
     liveness: new Map(),

@@ -17,6 +17,8 @@ pub enum Route {
     Status,
     Progress,
     Stop,
+    /// Run the program again in place of this process.
+    Restart,
     /// Open the reducer with this many input ports.
     Start {
         inputs: u32,
@@ -79,6 +81,7 @@ pub fn route(method: Method, target: &str) -> Result<Route, Refused> {
         (Method::Get, "/status") => Ok(Route::Status),
         (Method::Get, "/progress") => Ok(Route::Progress),
         (Method::Post, "/stop") => Ok(Route::Stop),
+        (Method::Post, "/restart") => Ok(Route::Restart),
         (Method::Post, "/start") => start_inputs(query)
             .map(|inputs| Route::Start { inputs })
             .ok_or(Refused::BadStart),
@@ -289,6 +292,7 @@ mod tests {
         assert_eq!(route(Method::Get, "/status"), Ok(Route::Status));
         assert_eq!(route(Method::Get, "/progress?since=3"), Ok(Route::Progress));
         assert_eq!(route(Method::Post, "/stop"), Ok(Route::Stop));
+        assert_eq!(route(Method::Post, "/restart"), Ok(Route::Restart));
         assert_eq!(route(Method::Get, "/output"), Ok(Route::Output));
         assert_eq!(route(Method::Put, "/input/7"), Ok(Route::Input(7)));
         assert_eq!(route(Method::Post, "/absent/0"), Ok(Route::Absent(0)));

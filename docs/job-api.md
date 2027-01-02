@@ -34,7 +34,7 @@ Each request to `/jobs` starts a job. A small job answers at once, as here. A lo
 | `sources` | Each table's name, and the files it is made of |
 | `sql` | The query. [Queries](queries.md) shows what it may hold |
 | `output` | `{ "format": "json" }`, or [a Parquet output](transform.md) |
-| `jobId` | Your own name for the job: up to 64 letters, digits, `_` and `-`. Without it, WCOL makes one up |
+| `jobId` | Your own name for the job: up to 64 letters, digits, `_` and `-`, and not `shared_` first. Without it, WCOL makes one up |
 | `idempotencyKey` | Any text that is yours alone, so that [a repeated request](#send-a-request-again) does not start a second job |
 
 There are a few [settings](#tuning) too. Most jobs do not need them.
@@ -121,7 +121,7 @@ A job that fails, or is run again, can leave files that no snapshot lists, in th
 
 ## Follow a job
 
-A job for JSON has 10 seconds to answer in the same request. After that, and always for Parquet, the request returns `202` with the job's id, and the job goes on. `GET /jobs/{jobId}` says how it is doing:
+A job for JSON has 10 seconds to answer in the same request. After that, and always for Parquet, the request returns `202` with the job's id, and the job goes on. `GET /jobs/{jobId}` says how it is doing, by the id in the answer or by your own:
 
 ```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
@@ -133,8 +133,10 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 ```
 
 ```json
-{"jobId":"regions","kind":"parquet","state":"accepted"}
+{"jobId":"shared_regions","kind":"parquet","state":"accepted"}
 ```
+
+An id that starts with `shared_` is of a job that runs on [the objects that jobs share](deploy.md#after-a-query). A job that comes while another runs there has objects of its own, and its id stays as you gave it.
 
 ```sh
 until curl -s "$WCOL_URL/jobs/regions" -H "Authorization: Bearer $WCOL_API_TOKEN" |
@@ -144,7 +146,7 @@ do sleep 1; done
 
 ```json
 {
-  "jobId": "regions",
+  "jobId": "shared_regions",
   "state": "completed",
   "error": null
 }
@@ -223,7 +225,7 @@ curl -s "$WCOL_URL/admin/shutdown" -H "x-wcol-shutdown: $WCOL_SHUTDOWN_SECRET" \
 ```
 
 ```json
-{"jobIds":["regions"],"errors":0}
+{"jobIds":["shared_regions","regions"],"errors":0}
 ```
 
 Name the jobs. Without `jobIds`, this stops every job that has files in the bucket. Files that a job has written stay there.

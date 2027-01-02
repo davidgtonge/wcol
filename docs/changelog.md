@@ -2,6 +2,10 @@
 
 What each release changed for the people who use it. [The releases](https://github.com/davidgtonge/wcol/releases) on GitHub have the programs, and longer notes on the older versions. WCOL is still experimental.
 
+## Not released yet
+
+- **Cloudflare: a query that follows another does not wait for containers to start.** Queries one after another use the same Durable Objects, and containers wait 5 minutes for the next query before they stop. [`WCOL_CONTAINER_IDLE_SECONDS`](deploy.md#settings) sets the time, and waiting containers cost money: `0` stops them with their query, as before. A query that overlaps another has objects of its own. **The id in an answer may now start with `shared_`.** Your own id finds the job as well.
+
 ## v0.3.0
 
 1 January 2027. WCOL's engine is on crates.io, for programs in Rust. This release also puts right a wrong answer that v0.2.4 can give with little memory, so move to it if you use v0.2.4. Two kinds of query that were refused now run.

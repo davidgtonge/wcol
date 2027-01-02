@@ -1,3 +1,4 @@
+import { isSharedJob } from "../job-id.ts";
 import { createNodeWasm, objectWasm, type ObjectWasm } from "../wasm.ts";
 import { emptyHashIngress, type GraphDoLocationHint, type GraphTaskEnv, type GraphTaskNode, type HashIngressHolder, type ReducerNode } from "./types.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
@@ -64,13 +65,16 @@ function deployTime(id: string): number | null {
   return Number.isFinite(at) ? at : null;
 }
 
-/** The Durable Object name of plan slot `slot` in one job attempt: fresh objects per attempt. */
-export function graphSlotObjectName(jobId: string, attempt: number, slot: number): string {
-  return `graph:${jobId}:a${attempt}:s${slot}`;
+/**
+ * The Durable Object name of plan slot `slot` in one job attempt: fresh objects per attempt, or
+ * for a job on the shared objects, those of every such job of deploy `deployId`.
+ */
+export function graphSlotObjectName(jobId: string, attempt: number, slot: number, deployId: string | undefined): string {
+  return `${isSharedJob(jobId) ? `shared:${deployId ?? ""}` : `graph:${jobId}`}:a${attempt}:s${slot}`;
 }
 
 export function graphNodeStub(env: GraphTaskEnv, jobId: string, attempt: number, slot: number): GraphTaskNode {
-  const id = env.WCOL_NODE.idFromName(graphSlotObjectName(jobId, attempt, slot));
+  const id = env.WCOL_NODE.idFromName(graphSlotObjectName(jobId, attempt, slot, env.WCOL_DEPLOY_ID));
   return env.WCOL_NODE.get(id, doLocation(env)) as unknown as GraphTaskNode;
 }
 
@@ -91,7 +95,7 @@ export function reducerStub(
     case "container": {
       const containers = env.WCOL_REDUCER_CONTAINER;
       if (!containers) throw new WcolError("bug", "container reducers need the WCOL_REDUCER_CONTAINER binding");
-      const id = containers.idFromName(graphSlotObjectName(jobId, attempt, slot));
+      const id = containers.idFromName(graphSlotObjectName(jobId, attempt, slot, env.WCOL_DEPLOY_ID));
       return containers.get(id, doLocation(env)) as unknown as ReducerNode;
     }
   }
@@ -214,6 +218,7 @@ export type EndReason =
   | "concat finished"
   | "abortAttempt"
   | "lease expired"
+  | "a later job came"
   | "storage purged";
 
 export type SessionEnd = AttemptGraph & {

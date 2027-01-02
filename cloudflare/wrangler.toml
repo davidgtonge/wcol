@@ -49,10 +49,11 @@ bucket_name = "wcol-hits-exports"
 tag = "v1"
 new_sqlite_classes = ["WcolCoordinator"]
 
-# Every job attempt runs on fresh `graph:{job}:a{attempt}:s{slot}` objects. A fixed pool of
-# reused names was tried and removed: Cloudflare kept reused objects in the isolates they
-# already lived in, so each run packed the same work into fewer isolates (249, 235, 215
-# over three ladder runs) and more of it failed as "overloaded" or out of memory.
+# Jobs one after another run on the same objects (`src/node/session.ts`), and each attempt has
+# others. An earlier fixed pool was removed: Cloudflare kept reused objects in the isolates they
+# already lived in, so each run packed the same work into fewer isolates (249, 235, 215 over
+# three ladder runs) and more of it failed as "overloaded" or out of memory. A later build with
+# such a pool ran ClickBench three times over (22 December 2026, 129 runs) with no retry.
 [vars]
 # New coordinators and nodes are created in the data bucket's region (wcol-hits-exports: EEUR).
 WCOL_DO_LOCATION_HINT = "eeur"

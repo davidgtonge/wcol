@@ -173,6 +173,8 @@ export type GraphTaskEnv = R2Env & {
   WCOL_RESIDENT_MEMORY_BYTES?: string;
   /** Set per deploy on both workers (scripts/deploy-worker.ts). */
   WCOL_DEPLOY_ID?: string;
+  /** How long an idle reducer container of the shared objects is kept (`kept-container.ts`). Default 300; 0: not at all. */
+  WCOL_CONTAINER_IDLE_SECONDS?: string;
   /** Optional first-create placement for graph slot objects (Wrangler var). */
   WCOL_DO_LOCATION_HINT?: string;
 };

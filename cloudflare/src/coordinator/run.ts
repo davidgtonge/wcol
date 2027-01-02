@@ -53,7 +53,8 @@ function registerLive(ctx: GraphJobContext, jobId: string, attempt: number, prep
     coordinatorColo: null,
     sourceBytes: prepared.descriptor.sources.reduce((sum, source) => sum + source.size, 0),
   };
-  // One coordinator per job, so this holds that job's latest attempt only.
+  // One job at a time, so this holds the last one's latest attempt only.
+  ctx.live.clear();
   ctx.live.set(jobId, entry);
   void coloOnce().then((colo) => {
     entry.coordinatorColo = colo;

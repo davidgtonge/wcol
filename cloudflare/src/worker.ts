@@ -4,8 +4,8 @@ import { parseShutdownRequest, shutdownAuthorized, shutdownJobs } from "./admin-
 import { WcolCoordinator, type ShardCoordinatorEnv } from "./coordinator/coordinator.ts";
 import { sameSecret } from "./digest.ts";
 import { badRequest, errorJson, json, parseJsonObject } from "./http.ts";
-import { JOB_ID, jobIdFor } from "./job-id.ts";
-import { doLocation } from "./node/session.ts";
+import { CLIENT_JOB_ID, jobIdFor } from "./job-id.ts";
+import { askJob, submitJob } from "./job-objects.ts";
 import consoleHtml from "../dist/console.html";
 
 /** Recorded console runs by query name, bundled by `scripts/build-workers.ts`. */
@@ -27,17 +27,6 @@ export type CoordinatorEnv = ShardCoordinatorEnv & {
 
 /** A job request is SQL and a few options; anything larger is refused before it is parsed. */
 const MAX_BODY_BYTES = 256 * 1024;
-
-/** A job's coordinator Durable Object, which serves that job's `/jobs` routes. */
-function coordinatorFor(
-  env: CoordinatorEnv,
-  jobId: string,
-  options?: { locationHint?: string },
-): { fetch(url: string, init?: RequestInit): Promise<Response> } {
-  return env.WCOL_COORDINATOR.get(env.WCOL_COORDINATOR.idFromName(jobId), options) as {
-    fetch(url: string, init?: RequestInit): Promise<Response>;
-  };
-}
 
 /**
  * Whether a `/jobs` request carries the API token. A Worker without a token refuses every
@@ -83,23 +72,18 @@ function consolePage(): Response {
   });
 }
 
-/** `POST /jobs`: name the job, then hand it to its own coordinator. */
-async function submitJob(env: CoordinatorEnv, request: Request): Promise<Response> {
+/** `POST /jobs`: name the job, then hand it to a coordinator. */
+async function postJob(env: CoordinatorEnv, request: Request): Promise<Response> {
   const body = await objectBody(request);
   if (body.kind === "refused") return body.response;
   const payload = body.value;
   const requested = payload.jobId;
-  if (requested !== undefined && !(typeof requested === "string" && JOB_ID.test(requested))) {
-    return badRequest("jobId must match [A-Za-z0-9_-]{1,64}");
+  if (requested !== undefined && !(typeof requested === "string" && CLIENT_JOB_ID.test(requested))) {
+    return badRequest("jobId must match [A-Za-z0-9_-]{1,64} and not start with shared_");
   }
   const idempotencyKey = typeof payload.idempotencyKey === "string" ? payload.idempotencyKey : undefined;
   const jobId = typeof requested === "string" ? requested : await jobIdFor(idempotencyKey);
-  // A new job's coordinator is created here: near the bucket, with its scans.
-  return coordinatorFor(env, jobId, doLocation(env)).fetch("http://do/jobs", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...payload, jobId }),
-  });
+  return submitJob(env, jobId, payload);
 }
 
 async function route(request: Request, env: CoordinatorEnv, url: URL): Promise<Response> {
@@ -114,16 +98,15 @@ async function route(request: Request, env: CoordinatorEnv, url: URL): Promise<R
   if (url.pathname.startsWith("/jobs") && !(await apiAuthorized(env, request))) {
     return badRequest("unauthorized: send Authorization: Bearer <WCOL_API_TOKEN>", 401);
   }
-  if (url.pathname === "/jobs" && request.method === "POST") return submitJob(env, request);
+  if (url.pathname === "/jobs" && request.method === "POST") return postJob(env, request);
   const live = /^\/jobs\/([^/]+)\/live$/.exec(url.pathname)?.[1];
   if (live !== undefined && request.method === "GET") {
-    const jobId = decodeURIComponent(live);
-    return coordinatorFor(env, jobId).fetch(`http://do/jobs/live?jobId=${encodeURIComponent(jobId)}`);
+    return askJob(env, decodeURIComponent(live), "/jobs/live");
   }
   if (url.pathname.startsWith("/jobs/") && request.method === "GET") {
     const jobId = url.pathname.slice("/jobs/".length);
     if (!jobId || jobId.includes("/")) return badRequest("not found", 404);
-    return coordinatorFor(env, jobId).fetch(`http://do/jobs?jobId=${encodeURIComponent(jobId)}`);
+    return askJob(env, jobId, "/jobs");
   }
   if (url.pathname === "/version" && request.method === "GET") {
     // The deploy script waits for this to report the new deploy before it returns.

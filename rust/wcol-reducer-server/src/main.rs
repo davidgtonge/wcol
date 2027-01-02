@@ -17,6 +17,9 @@
 //! - `GET /progress`: the reducer's passes so far that made progress, moving data or serving
 //!   spill ([`Events::passes`]); the host beats for the reducer while it rises.
 //! - `POST /stop`: exit now; the container stops with the process.
+//! - `POST /restart`: run this program again in place of this process, for the container's next
+//!   reducer. Never answered: the process that took the request is gone, and the new one's
+//!   `/status` is `idle`.
 //! - `GET /health`: liveness.
 
 #![forbid(unsafe_code)]
@@ -26,6 +29,8 @@ mod protocol;
 
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -186,11 +191,22 @@ fn answer(state: &Arc<State>, route: Route, body: &mut dyn Read) -> Result<Reply
             text(200, &passes.to_string())
         }
         Route::Stop => std::process::exit(0),
+        Route::Restart => text(500, &format!("not restarted: {}", restart())),
         Route::Start { inputs } => start(state, inputs, body)?,
         Route::Output => output(state)?,
         Route::Input(port) => claim(state, port)?.input(state, body),
         Route::Absent(port) => claim(state, port)?.absent(),
     })
+}
+
+/// Run this program again in place of this process, whatever its reducer is doing: its memory,
+/// threads, connections and spill (files with no names) go, and the process id, which the
+/// container ends with, stays. Returns only why it could not.
+fn restart() -> io::Error {
+    match std::env::current_exe() {
+        Ok(program) => Command::new(program).exec(),
+        Err(error) => error,
+    }
 }
 
 fn start(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<Reply, Refused> {

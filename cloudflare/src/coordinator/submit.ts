@@ -12,6 +12,7 @@ import { sinkTaskIds, sinksToReplay } from "../../../src/runtime/coordinator/job
 import { classOf, messageOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
 import { badRequest, errorJson, failureOf, json } from "../http.ts";
+import { RUN_APART } from "../job-objects.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { acceptedAt, jobLimits, refuseUrlSources, withContainerReducers, type JobRequest } from "./job-request.ts";
 import {
@@ -43,13 +44,17 @@ import {
   decideRetry,
   errorMessage,
   type GraphJobRecord,
+  apartKey,
   idempotencyKey,
+  LAST_JOB_KEY,
   type OpenJob,
   jobHasEnded,
   jobKey,
   LEASE_MS,
   modelKey,
   outputsKey,
+  type IdempotencyRow,
+  readIdempotencyRow,
   readJobRecord,
   requireJobRecord,
   shouldArmAlarm,
@@ -119,13 +124,11 @@ async function runClaimedAttempt(
 
 // --- alarm recovery ----------------------------------------------------------------------------
 
-/** The job this coordinator holds: one coordinator per job. */
-async function storedJob(ctx: GraphJobContext): Promise<GraphJobRecord | undefined> {
-  for (const value of (await ctx.list("graph-job:")).values()) {
-    const record = readJobRecord(value);
-    if (record) return record;
-  }
-  return undefined;
+/** The job this coordinator has yet to end, if there is one. */
+async function openJob(ctx: GraphJobContext): Promise<OpenJob | undefined> {
+  const last = await ctx.store.get(LAST_JOB_KEY);
+  const record = typeof last === "string" ? readJobRecord(await ctx.store.get(jobKey(last))) : undefined;
+  return record && !jobHasEnded(record) ? record : undefined;
 }
 
 /** The objects the job's earlier attempt recorded as written (`durableOutputs`), by the task that wrote them. */
@@ -197,8 +200,8 @@ async function completeLostPublication(ctx: GraphJobContext, record: OpenJob): P
  * commits what survived or runs the graph again.
  */
 export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
-  const record = await storedJob(ctx);
-  if (!record || jobHasEnded(record)) {
+  const record = await openJob(ctx);
+  if (!record) {
     await ctx.deleteAlarm().catch(() => {});
     return;
   }
@@ -279,17 +282,6 @@ async function planReducers(
   const groupBytes = plan.kind === "json" || plan.kind === "parquet" ? (plan.groupBytes?.bytes ?? 0) : 0;
   const reducers = chooseReducers(request.reducers, groupBytes);
   return { prepared: reducers.runtime === "container" ? await planFor(reducers) : nodePlan, reducers };
-}
-
-/** What an idempotency key holds: the job it started, and the request that started it. */
-type IdempotencyRow = { jobId: string; fingerprint: string };
-
-/** Storage boundary: a key's row, or undefined where the key is free. */
-function readIdempotencyRow(value: unknown): IdempotencyRow | undefined {
-  if (value == null) return undefined;
-  const { jobId, fingerprint } = value as Partial<IdempotencyRow>;
-  if (typeof jobId !== "string" || typeof fingerprint !== "string") throw new WcolError("bug", "idempotency row is invalid");
-  return { jobId, fingerprint };
 }
 
 /** The job that holds a request's idempotency key or job id, and the request that job was started with, where it is recorded. */
@@ -375,6 +367,7 @@ async function insertJob(ctx: GraphJobContext, record: GraphJobRecord, claim: { 
     const named = await txn.get(jobKey(jobId));
     if (named != null) return { by: "job id", jobId, fingerprint: requireJobRecord(named).requestFingerprint };
     await txn.put(jobKey(jobId), record);
+    await txn.put(LAST_JOB_KEY, jobId);
     if (key) await txn.put(idempotencyKey(key), { jobId, fingerprint } satisfies IdempotencyRow);
     await txn.setAlarm(record.createdAt + ALARM_MS);
     return undefined;
@@ -515,13 +508,33 @@ async function answerAccepted(ctx: GraphJobContext, job: AcceptedJob): Promise<R
   return json({ jobId, kind: "json", state: "running" }, 202);
 }
 
+/**
+ * Whether this coordinator has `request` to admit: no other job is open here or being admitted,
+ * or the job it names is here already. One refused is refused for good, so that the job it
+ * becomes elsewhere is not run here as well. Call it with `request` among `ctx.admitting`.
+ */
+async function takesJob(ctx: GraphJobContext, request: JobRequest): Promise<boolean> {
+  const { jobId } = request;
+  // Before any await: of two requests that come together, the second finds the first.
+  const contested = [...ctx.admitting].some((other) => other.jobId !== jobId);
+  if (await ctx.store.get(apartKey(jobId))) return false;
+  if ((await ctx.store.get(jobKey(jobId))) != null) return true;
+  if (!contested && !(await openJob(ctx))) return true;
+  await ctx.store.put(apartKey(jobId), true);
+  return false;
+}
+
 /** `POST /jobs`: admit the request as a job, or find the one it repeats, and answer HTTP. */
 export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest): Promise<Response> {
   let admission: Admission;
+  ctx.admitting.add(request);
   try {
+    if (!(await takesJob(ctx, request))) return new Response(null, { status: RUN_APART });
     admission = await admitJob(ctx, request);
   } catch (error) {
     return errorJson(failureOf(error));
+  } finally {
+    ctx.admitting.delete(request);
   }
   switch (admission.kind) {
     case "conflict":

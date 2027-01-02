@@ -10,6 +10,7 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { WcolCoordinator } from "../../cloudflare/src/coordinator/coordinator.ts";
 import { jobKey } from "../../cloudflare/src/coordinator/record.ts";
 import { WcolNode } from "../../cloudflare/src/node/node.ts";
+import { askJob, submitJob } from "../../cloudflare/src/job-objects.ts";
 import { WcolReducer } from "../../cloudflare/src/node/reducer-container.ts";
 import { installCoordinatorWasm, installNodeWasm, instantiateWorkerWasm } from "../../cloudflare/src/wasm.ts";
 import type { R2GetOptions, R2PutOptions } from "../../src/runtime/host/ports/r2-bucket.ts";
@@ -142,6 +143,8 @@ export function nativeContainers(spillRoot: string) {
   };
   return {
     container,
+    /** How many have been started. */
+    started: () => children.size,
     stop() {
       for (const child of children) child.kill();
     },
@@ -197,7 +200,6 @@ function coordinatorState(waitUntil: WaitUntil): DurableObjectState {
   const storage = {
     ...store,
     transaction: <T>(run: (txn: typeof store) => Promise<T>) => run(store),
-    list: async () => new Map(rows),
     getAlarm: async () => null,
     deleteAlarm: async () => {},
     deleteAll: async () => rows.clear(),
@@ -210,9 +212,12 @@ type Alarms = Map<string, number>;
 
 /** A node or container-reducer object's state. */
 function taskState(name: string, alarms: Alarms, waitUntil: WaitUntil, container?: unknown): DurableObjectState {
+  const rows = new Map<string, unknown>();
   return {
     id: { toString: () => name },
     storage: {
+      get: async (key: string) => rows.get(key),
+      put: async (key: string, value: unknown) => void rows.set(key, value),
       setAlarm: async (at: number) => void alarms.set(name, at),
       getAlarm: async () => alarms.get(name) ?? null,
       deleteAlarm: async () => void alarms.delete(name),
@@ -324,6 +329,16 @@ export function inProcessCluster(
     async submit(body: Record<string, unknown> & { jobId: string }) {
       const request = new Request("http://coordinator/jobs", { method: "POST", body: JSON.stringify(body) });
       const response = await coordinators.get(body.jobId).fetch(request);
+      return { status: response.status, body: JSON.parse(await response.text()) as Record<string, unknown> };
+    },
+    /** `POST /jobs` as the front Worker takes it: on the shared objects if they are free. */
+    async post(body: Record<string, unknown> & { jobId: string }) {
+      const response = await submitJob({ WCOL_COORDINATOR: coordinators as never }, body.jobId, body);
+      return { status: response.status, body: JSON.parse(await response.text()) as Record<string, unknown> };
+    },
+    /** `GET /jobs/:id` as the front Worker takes it. */
+    async ask(jobId: string) {
+      const response = await askJob({ WCOL_COORDINATOR: coordinators as never }, jobId, "/jobs");
       return { status: response.status, body: JSON.parse(await response.text()) as Record<string, unknown> };
     },
     /** The job's recovery alarm, as it fires. */

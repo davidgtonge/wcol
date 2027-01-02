@@ -7,7 +7,7 @@
 
 import { createLimiter } from "../../src/runtime/concurrency.ts";
 import { sameSecret } from "./digest.ts";
-import { JOB_ID, jobIdsUnder } from "./job-id.ts";
+import { coordinatorName, isSharedJob, JOB_ID, jobIdsUnder, sharedJobId } from "./job-id.ts";
 import { graphSlotObjectName } from "./node/session.ts";
 import type { R2Env, R2OutputBucket } from "./r2.ts";
 import { raceTimeout, type Timed } from "./timeout.ts";
@@ -17,6 +17,7 @@ export type ShutdownEnv = Partial<R2Env> & {
   WCOL_COORDINATOR: DurableObjectNamespace;
   WCOL_REDUCER_CONTAINER?: DurableObjectNamespace;
   WCOL_SHUTDOWN_SECRET?: string;
+  WCOL_DEPLOY_ID?: string;
 };
 
 type AbortParams = { jobId: string; executionAttempt: number; error?: string };
@@ -28,7 +29,7 @@ type NodeStub = {
 
 type ReducerStub = { abortAttempt(params: AbortParams): Promise<unknown> };
 
-type CoordinatorStub = { purgeStorage(): Promise<{ ok: true }> };
+type CoordinatorStub = { purgeJob(jobId: string): Promise<{ ok: true }> };
 
 export type ShutdownJobRequest = {
   /** Explicit job ids. If omitted/empty, discover the ids under `_jobs/` in OUTPUT. */
@@ -122,6 +123,8 @@ function outcome<T>(timed: Timed<T>): { state: "ok" | "timeout" | "error"; error
 async function shutdownNode(env: ShutdownEnv, name: string, params: AbortParams, timeoutMs: number): Promise<ShutdownTargetResult> {
   const stub = env.WCOL_NODE.get(env.WCOL_NODE.idFromName(name)) as unknown as NodeStub;
   const aborted = outcome(await raceTimeout(stub.abortAttempt(params), timeoutMs));
+  // A shared node may serve another job by now: only the attempt's own work stops.
+  if (isSharedJob(params.jobId)) return { name, kind: "node", abort: aborted.state, ...(aborted.error ? { error: aborted.error } : {}) };
   const purgedTimed = await raceTimeout(stub.purgeStorage(), timeoutMs);
   const purged = outcome(purgedTimed);
   const error = [aborted.error, purged.error].filter(Boolean).join("; ");
@@ -142,8 +145,8 @@ async function shutdownReducer(namespace: DurableObjectNamespace, name: string, 
 }
 
 async function shutdownCoordinator(env: ShutdownEnv, jobId: string, timeoutMs: number): Promise<ShutdownTargetResult> {
-  const stub = env.WCOL_COORDINATOR.get(env.WCOL_COORDINATOR.idFromName(jobId)) as unknown as CoordinatorStub;
-  const purged = outcome(await raceTimeout(stub.purgeStorage(), timeoutMs));
+  const stub = env.WCOL_COORDINATOR.get(env.WCOL_COORDINATOR.idFromName(coordinatorName(jobId))) as unknown as CoordinatorStub;
+  const purged = outcome(await raceTimeout(stub.purgeJob(jobId), timeoutMs));
   return { name: `coordinator:${jobId}`, kind: "coordinator", purge: purged.state, ...(purged.error ? { error: purged.error } : {}) };
 }
 
@@ -156,9 +159,10 @@ export async function shutdownJobs(env: ShutdownEnv, request: ShutdownJobRequest
   const timeoutMs = request.timeoutMs ?? 5_000;
   const bucket = env.OUTPUT;
   const keysUnder = (prefix: string) => (bucket ? listKeys(bucket, prefix) : Promise.resolve([]));
-  // Discovery lists every job's records once; explicit ids list only their own.
+  // Discovery lists every job's records once; explicit ids list only their own. A client's id
+  // may name a job on the shared objects or one on its own: both are told.
   const everything = request.jobIds?.length ? null : await keysUnder("_jobs/");
-  const jobIds = everything ? jobIdsUnder(everything) : [...new Set(request.jobIds)];
+  const jobIds = everything ? jobIdsUnder(everything) : [...new Set(request.jobIds?.flatMap((id) => (isSharedJob(id) ? [id] : [sharedJobId(id), id])))];
 
   const targets: Target[] = [];
   for (const jobId of jobIds) {
@@ -168,7 +172,7 @@ export async function shutdownJobs(env: ShutdownEnv, request: ShutdownJobRequest
       // No records: still try a small default range (a few reducers and scans).
       const effective = slots.length > 0 ? slots : Array.from({ length: 16 }, (_, i) => i);
       for (const slot of effective) {
-        targets.push({ kind: "slot", name: graphSlotObjectName(jobId, attempt, slot), jobId, executionAttempt: attempt });
+        targets.push({ kind: "slot", name: graphSlotObjectName(jobId, attempt, slot, env.WCOL_DEPLOY_ID), jobId, executionAttempt: attempt });
       }
     }
     targets.push({ kind: "coordinator", jobId });

@@ -24,9 +24,9 @@ how to run it in a container.
 ## Where to start
 
 - **`server::Server`** takes requests, and gives each query its turn.
-- **`engine::Engine`** plans and runs one query, on [`wcol`](../wcol)'s native host.
-- **`tables`** says what tables there are. `versions.rs` looks at whether their files changed.
-- **`remote`** reads files elsewhere through the cache.
+- **`versions.rs`** looks every few seconds at whether the tables' files changed.
+- **[`wcol-tables`](../wcol-tables)** keeps the tables open, and plans and runs one query, reading
+  files elsewhere through the cache.
 
 It is built on most of the other crates: [the crate map](../../docs/crate-layout.md) lists them. Its
 Rust library is for the program itself, its tests and its examples, and promises no stable

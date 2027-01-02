@@ -425,6 +425,24 @@ fn a_side_of_no_rows_has_columns_of_their_own_types() {
     assert_eq!(found, serde_json::json!([[0, null, null]]));
 }
 
+/// An alias alone in ORDER BY is the result it names, though an earlier one has that name and the
+/// join, of sides this large, looks one up or groups the other first.
+#[test]
+fn a_join_is_ordered_by_the_result_its_alias_names() {
+    let (_paths, tables) = files("ordered", &tables(1, 1, false));
+    let of = "FROM big JOIN small ON big.k = small.k";
+    for sql in [
+        format!("SELECT small.v, big.v AS {{}} {of} ORDER BY {{}} DESC, 1 LIMIT 5"),
+        format!(
+            "SELECT small.v, SUM(big.v) AS {{}} {of} GROUP BY small.v ORDER BY {{}} DESC LIMIT 5"
+        ),
+    ] {
+        let [named, apart] =
+            ["v", "w"].map(|alias| answer(&tables, &sql.replace("{}", alias), 1 << 30));
+        assert_eq!(named, apart, "{sql}");
+    }
+}
+
 /// Each of `big`'s keys comes eight times, so a grouped join's rows are grouped by it first
 /// (`plan/sql_parser/group_first.rs`): as many of `small`'s rows as have a key meet its group, and
 /// the rows of no key, or of one that the other side lacks, none.

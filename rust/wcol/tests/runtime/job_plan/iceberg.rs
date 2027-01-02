@@ -30,7 +30,7 @@ fn iceberg_answer_by(
         batch_rows: 1024,
         job: wcol_plan::plan::job::parse_job(&body).unwrap(),
         files: footers.into_iter().map(TableFile::Parquet).collect(),
-        iceberg: vec![IcebergTable::parse(table.as_bytes()).unwrap()],
+        iceberg: vec![Arc::new(IcebergTable::parse(table.as_bytes()).unwrap())],
         append: None,
         statistics: Vec::new(),
         min_bytes_per_node: None,

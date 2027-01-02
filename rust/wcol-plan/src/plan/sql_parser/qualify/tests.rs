@@ -1,4 +1,5 @@
-use super::super::{parse_query, KeyKind, Names, TableShape};
+use super::super::order_joins::tests::arranged;
+use super::super::{parse_query, unnest, KeyKind, Names, TableShape};
 use super::*;
 use wcol_data::catalog::PhysicalType;
 
@@ -90,18 +91,157 @@ fn a_subquerys_column_of_an_unnamed_query_is_named_with_it() {
 fn an_alias_is_not_a_column() {
     qualifies(
         "SELECT x + 1 AS both, COUNT(*) AS n FROM a, b GROUP BY x ORDER BY both, n",
-        "SELECT a.x + 1 AS both, COUNT(*) AS n FROM a, b GROUP BY a.x ORDER BY both, n",
+        "SELECT a.x + 1 AS both, COUNT(*) AS n FROM a, b GROUP BY a.x ORDER BY 1, 2",
     );
     // An aggregate reads columns alone.
     qualifies(
         "SELECT SUM(x) AS x FROM a, b HAVING SUM(x) > 1 AND x > 2 ORDER BY SUM(x), x",
-        "SELECT SUM(a.x) AS x FROM a, b HAVING SUM(a.x) > 1 AND SUM(a.x) > 2 ORDER BY SUM(a.x), x",
+        "SELECT SUM(a.x) AS x FROM a, b HAVING SUM(a.x) > 1 AND SUM(a.x) > 2 ORDER BY SUM(a.x), 1",
     );
     // GROUP BY names a column first, then an alias, which is its expression.
     qualifies(
         "SELECT x + 1 AS y, x + 2 AS n, COUNT(*) AS c FROM a, b GROUP BY y, n",
         "SELECT a.x + 1 AS y, a.x + 2 AS n, COUNT(*) AS c FROM a, b GROUP BY b.y, a.x + 2",
     );
+}
+
+/// An alias alone in ORDER BY is the place of its item, whatever else has its name, and as a part of
+/// a key, in an aggregate or in a window it is none.
+#[test]
+fn an_alias_alone_in_order_by_is_its_place() {
+    qualifies(
+        "SELECT x, ak AS x FROM a ORDER BY X DESC NULLS FIRST, a.x, x + 0",
+        "SELECT x, ak AS x FROM a ORDER BY 2 DESC NULLS FIRST, a.x, x + 0",
+    );
+    qualifies(
+        "SELECT x, SUM(y) AS x, ROW_NUMBER() OVER (ORDER BY x) AS r FROM a, b GROUP BY x ORDER BY SUM(x), x",
+        "SELECT a.x, SUM(b.y) AS x, ROW_NUMBER() OVER (ORDER BY a.x) AS r FROM a, b GROUP BY a.x \
+         ORDER BY SUM(a.x), 2",
+    );
+    // In each query for itself.
+    qualifies(
+        "WITH w AS (SELECT x, ak AS n FROM a ORDER BY n LIMIT 1) \
+         SELECT ak FROM a WHERE ak IN (SELECT bk AS y FROM b ORDER BY y LIMIT 2)",
+        "WITH w AS (SELECT x, ak AS n FROM a ORDER BY 2 LIMIT 1) \
+         SELECT ak FROM a WHERE ak IN (SELECT bk AS y FROM b ORDER BY 1 LIMIT 2)",
+    );
+}
+
+/// Of two items of one alias, ORDER BY names the last, as does DISTINCT ON, which reads its rows in
+/// that order.
+#[test]
+fn an_alias_given_twice_is_the_last_ones() {
+    qualifies(
+        "SELECT ak AS n, x AS n, ak AS m FROM a ORDER BY n DESC, m",
+        "SELECT ak AS n, x AS n, ak AS m FROM a ORDER BY 2 DESC, 3",
+    );
+    qualifies(
+        "SELECT DISTINCT ON (n) ak AS n, x AS n FROM a ORDER BY n, ak",
+        "SELECT ak AS n, x AS n FROM a \
+         QUALIFY row_number() OVER (PARTITION BY x ORDER BY x, ak) = 1 ORDER BY 2, ak",
+    );
+}
+
+/// The place counts the columns of a `*` before it, as the table has them.
+#[test]
+fn a_star_before_an_alias_is_counted_by_its_columns() {
+    qualifies(
+        "SELECT *, ak + 1 AS x FROM a ORDER BY x",
+        "SELECT ak, x, both, ak + 1 AS x FROM a ORDER BY 4",
+    );
+    qualifies(
+        "SELECT x, a.*, bk AS x FROM a, b ORDER BY x DESC",
+        "SELECT a.x, a.ak, a.x, a.both, b.bk AS x FROM a, b ORDER BY 5 DESC",
+    );
+    qualifies(
+        "SELECT * EXCLUDE (x), ak + 1 AS x FROM a ORDER BY x",
+        "SELECT ak, both, ak + 1 AS x FROM a ORDER BY 3",
+    );
+    // Nothing tells how many columns this one has.
+    let unknown = "SELECT *, k + 1 AS x FROM elsewhere ORDER BY x";
+    qualifies(unknown, unknown);
+}
+
+/// Of a set operation's two columns of one name, ORDER BY names the first, and not the one that the
+/// query it may be rewritten as has as an alias.
+#[test]
+fn a_name_of_a_set_operation_is_its_first_column_of_it() {
+    for (op, order) in [
+        ("INTERSECT", "1"),
+        ("EXCEPT", "1"),
+        ("UNION", "1"),
+        ("UNION ALL", "x"),
+    ] {
+        let sql = format!("SELECT x, ak AS x FROM a {op} SELECT x, ak FROM a ORDER BY");
+        qualifies(&format!("{sql} x"), &format!("{sql} {order}"));
+    }
+}
+
+/// Each rewrite that gives the SELECT items their own names as aliases, and so may give an earlier
+/// one the alias that ORDER BY has, leaves it the place of the item it had.
+#[test]
+fn no_rewrite_orders_by_another_result_of_the_same_name() {
+    let given = "supplier, nation WHERE sn = nk AND nr = 7";
+    let of_groups = format!(
+        "SELECT sn, SUM(sk) AS {{}} FROM {given} GROUP BY sn \
+         HAVING SUM(sk) > (SELECT SUM(sk) FROM {given}) ORDER BY {{}} LIMIT 9"
+    );
+    for (own, sql) in [
+        // Joins' rows grouped first ([`super::super::group_first`]) and once
+        // ([`super::super::groups_once`]).
+        (
+            "cn",
+            "SELECT cn, SUM(od) AS {} FROM orders, customer WHERE ck = oc GROUP BY cn \
+             ORDER BY {} DESC LIMIT 9",
+        ),
+        ("sn", &of_groups),
+        // [`super::super::nest_join`]: of three tables, of one looked up and beside an EXISTS.
+        (
+            "nr",
+            "SELECT nr, od AS {} FROM orders, customer, nation WHERE ck = oc AND cn = nk \
+             ORDER BY {} LIMIT 9",
+        ),
+        (
+            "cn",
+            "SELECT cn, od AS {} FROM orders, customer WHERE ck = oc ORDER BY {} LIMIT 9",
+        ),
+        (
+            "cn",
+            "SELECT cn, EXISTS (SELECT 1 FROM supplier WHERE sk = ck) AS {} FROM orders, customer \
+             WHERE ck = oc ORDER BY {} LIMIT 9",
+        ),
+        // [`super::super::one_row`], and a join of two queries' groups, which is one's.
+        (
+            "cn",
+            "SELECT cn, top - ck AS {} FROM customer, (SELECT MAX(sk) AS top FROM supplier) m \
+             ORDER BY {}",
+        ),
+        (
+            "cn",
+            "SELECT g.cn, h.n AS {} FROM (SELECT cn, COUNT(*) AS n FROM customer GROUP BY cn) g \
+             JOIN (SELECT cn, MAX(ck) AS n FROM customer GROUP BY cn) h ON g.cn = h.cn ORDER BY {}",
+        ),
+        // One table's groups.
+        (
+            "cn",
+            "SELECT cn, COUNT(*) AS {} FROM customer GROUP BY ROLLUP (cn) ORDER BY {} DESC",
+        ),
+        (
+            "cn",
+            "SELECT cn, MEDIAN(ck) AS {} FROM customer GROUP BY cn ORDER BY {}",
+        ),
+        (
+            "cn",
+            "SELECT t.cn, CASE WHEN COUNT(*) > 3 THEN SUM(ck) END AS {} FROM customer t \
+             GROUP BY t.cn ORDER BY {}",
+        ),
+    ] {
+        let (sql, names) = (sql.replace("{}", own), Names::default());
+        let query = unnest(arranged(&sql, &names), &[], &names).expect(&sql);
+        let named: Vec<_> = query.select.iter().map(|item| item.alias).collect();
+        assert_eq!(named, [Some(Ident(own)); 2], "{sql}");
+        assert_eq!(query.order_by[0].expr, Expr::Int(2), "{sql}");
+    }
 }
 
 /// What nests a JOIN's sides could not tell an alias from a column of theirs.
@@ -119,7 +259,7 @@ fn an_alias_read_after_a_joins_groups_is_its_expression() {
         "SELECT COUNT(*) AS y FROM a, b GROUP BY b.y HAVING b.y > 1",
     );
     // A query is run once.
-    let query = "SELECT (SELECT MAX(z) FROM c) AS m FROM a, b ORDER BY m + 1";
+    let query = "SELECT (SELECT MAX(z) FROM c) AS m FROM a, b ORDER BY m + 1, 1";
     qualifies(query, query);
 }
 

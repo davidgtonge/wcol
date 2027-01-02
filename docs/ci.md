@@ -130,13 +130,13 @@ The `@wcol/node` npm package (`nodejs/`) and its add-on for each platform. `add-
 Linux against glibc 2.28, the oldest that Node.js 22 runs on, and keeps them as artifacts. Then
 its tests run (`npm run test:nodejs` on your machine):
 
-- every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows and in
-  typed arrays, each value against the `wcol` command's JSON;
+- every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows, in
+  typed arrays and as Arrow that `apache-arrow` reads, each value against the `wcol` command's JSON;
 - what a query holds: its threads, files and memory when it is unread, read slowly, left early,
   aborted, or forgotten;
 - files in S3 and at URLs, from a server that the tests start themselves;
-- a connection's queue, and files that change under it. The example server gets ClickBench's 43
-  queries at once, and no two may run at the same time.
+- a connection's queue, for one query at a time and for several, and files that change under it. The
+  example server gets ClickBench's 43 queries at once, and no two may run at the same time.
 
 On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in JavaScript each
 way, and `nodejs/test/connection-cost.js` what a connection saves a query. `install` runs the

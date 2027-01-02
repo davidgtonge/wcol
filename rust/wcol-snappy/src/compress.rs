@@ -238,32 +238,48 @@ fn write_len(mut len: u32, mut out: &mut [u8]) -> Written<'_> {
 /// Write `len` bytes, 4 or more, as copies of those `offset` before them.
 #[inline(always)]
 fn write_copy(offset: u32, mut len: u32, mut out: &mut [u8]) -> Written<'_> {
-    let [low, high, ..] = offset.to_le_bytes();
+    if len > 64 {
+        (len, out) = write_copies_of_64(offset, len, out)?;
+    }
+    // A tag's length is above its kind: less one with an offset of two bytes, and less four with
+    // one of 11 bits, whose upper three are above the length.
+    let both = (offset << 8) + (len << 2);
+    let far = both - 2;
+    if len >= 12 {
+        return write_copy_of(far, 3, out);
+    }
+    // Numbers in no order repeat at any offset, so a branch on it would be mispredicted.
+    let near = offset < 1 << 11;
+    let element = select_unpredictable(near, both + (offset >> 8 << 5) - 15, far);
+    write_copy_of(element, select_unpredictable(near, 2, 3), out)
+}
+
+/// Write all of `len` bytes, more than 64, but the last 4 to 64 as copies: how many are left.
+#[cold]
+#[inline(never)]
+fn write_copies_of_64(
+    offset: u32,
+    mut len: u32,
+    mut out: &mut [u8],
+) -> Result<(u32, &mut [u8]), CompressError> {
     while len > 64 {
         // The last copy has 4 bytes too, the least that two bytes say.
         let part = (len - 4).min(64);
-        out = write(&[(part as u8 - 1) << 2 | 2, low, high], out)?;
+        out = write_copy_of(offset << 8 | (part - 1) << 2 | 2, 3, out)?;
         len -= part;
     }
-    if len >= 12 {
-        return write(&[(len as u8 - 1) << 2 | 2, low, high], out);
-    }
-    // Two bytes say an offset of 11 bits. Numbers in no order repeat at any offset, so a branch on
-    // it would be mispredicted: both tags are made, and four bytes written where there is room.
-    let near = offset < 1 << 11;
-    let tag = select_unpredictable(
-        near,
-        offset >> 8 << 5 | (len - 4) << 2 | 1,
-        (len - 1) << 2 | 2,
-    );
-    let size = select_unpredictable(near, 2, 3);
-    let element = (offset << 8 | tag).to_le_bytes();
+    Ok((len, out))
+}
+
+/// Write the low `size` bytes of `element`, as four where there is room.
+#[inline(always)]
+fn write_copy_of(element: u32, size: usize, out: &mut [u8]) -> Written<'_> {
     match out.first_chunk_mut() {
         Some(room) => {
-            *room = element;
+            *room = element.to_le_bytes();
             Ok(&mut out[size..])
         }
-        None => write(&element[..size], out),
+        None => write(&element.to_le_bytes()[..size], out),
     }
 }
 
